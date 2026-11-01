@@ -14,6 +14,12 @@
 //! 1000x1000 = 1,000,000 faces ("1m"), as a history-less mesh object in component mode.
 //! Face index = i * N + j, edge (i,j)-(i,j+1) runs around the minor circle.
 //!
+//! Also benched: select/all_invert (select all/invert in component mode), topo/build (one
+//! `PolyMesh::topo()` adjacency build), topo/repeat (10 back-to-back `topo()` calls on the
+//! unchanged mesh), undo/xform_checkpoint_undo (checkpoint, change the node's translate, undo;
+//! asserted to restore the translate), deform/bend (`deformers::apply("bend")` on all torus
+//! points) and tris/per_face (`triangulate_face` for every face, serially).
+//!
 //! Seeds (so every op does real work):
 //!   select/loop, select/ring  one edge mid-mesh; the loop is a minor circle (N edges), the ring
 //!                             a major circle (N edges). Asserted to grow the selection.
@@ -24,6 +30,8 @@
 //! and are reset to the seed outside the timed section (`BatchSize::PerIteration`).
 
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
+use inca_core::math::DMat4;
+use inca_core::deformers;
 use inca_core::mesh::{epair, op_extrude_faces, ExtrudeParams, PolyMesh};
 use inca_core::primitives::torus;
 use inca_core::scene::{CompMode, CompSel, Scene, SelMode};
@@ -94,6 +102,19 @@ fn bench_size(c: &mut Criterion, label: &str, n: usize, patch_side: usize, sampl
             )
         });
     }
+    g.bench_function(format!("all_invert/{label}"), |b| {
+        {
+            let mut f = fx.borrow_mut();
+            f.set(CompMode::Face, CompSel::default());
+            selection::all_components(&mut f.scene, true);
+            assert_eq!(f.scene.comp_sel(&f.id).f.len(), n * n, "all_invert did not select every face");
+        }
+        b.iter_batched(
+            || fx.borrow_mut().set(CompMode::Face, CompSel::default()),
+            |()| selection::all_components(&mut fx.borrow_mut().scene, black_box(true)),
+            BatchSize::PerIteration,
+        )
+    });
     g.bench_function(format!("grow/{label}"), |b| {
         {
             let mut f = fx.borrow_mut();
@@ -143,9 +164,8 @@ fn bench_size(c: &mut Criterion, label: &str, n: usize, patch_side: usize, sampl
     tune(&mut g);
     // The stacks are emptied before every iteration, so the timed `checkpoint` never hits the
     // `undo_limit` cap. In a long session the stack is full and each checkpoint also runs
-    // `undo_stack.remove(0)`. Its memmove is trivial, but it drops the evicted snapshot (a whole
-    // serialized scene) inside the call. These numbers are therefore a lower bound on a full
-    // stack. Benching at the cap isn't feasible at 1m (100 snapshots would not fit in RAM).
+    // `undo_stack.pop_front()`, dropping the evicted snapshot inside the call. Snapshots share
+    // meshes through `Arc`, so that drop only frees what no other state still uses.
     let clear = || {
         let mut f = fx.borrow_mut();
         f.scene.undo_stack.clear();
@@ -159,7 +179,7 @@ fn bench_size(c: &mut Criterion, label: &str, n: usize, patch_side: usize, sampl
             let mut f = fx.borrow_mut();
             f.scene.checkpoint("sanity");
             assert_eq!(f.scene.undo().as_deref(), Some("sanity"));
-            // the restore must rebuild the full mesh (load keeps node ids)
+            // the restore must bring back the full mesh under the same node id
             assert_eq!(f.scene.node(&f.id).and_then(|nd| nd.mesh()).map(|m| m.mesh.f.len()), Some(n * n), "undo did not restore the mesh");
         }
         b.iter_batched(
@@ -171,6 +191,77 @@ fn bench_size(c: &mut Criterion, label: &str, n: usize, patch_side: usize, sampl
             },
             BatchSize::PerIteration,
         )
+    });
+    g.bench_function(format!("xform_checkpoint_undo/{label}"), |b| {
+        let setup = || {
+            clear();
+            let mut f = fx.borrow_mut();
+            let id = f.id.clone();
+            f.scene.node_mut(&id).unwrap().xf.t = [0.0; 3];
+        };
+        let run = || {
+            let mut f = fx.borrow_mut();
+            let id = f.id.clone();
+            f.scene.checkpoint("bench");
+            f.scene.node_mut(&id).unwrap().xf.t = [1.0, 2.0, 3.0];
+            f.scene.undo()
+        };
+        setup();
+        assert_eq!(run().as_deref(), Some("bench"), "undo returned nothing");
+        {
+            let f = fx.borrow();
+            let nd = f.scene.node(&f.id).unwrap();
+            assert_eq!(nd.xf.t, [0.0; 3], "undo did not restore the translate");
+            assert_eq!(nd.mesh().map(|m| m.mesh.f.len()), Some(n * n));
+        }
+        b.iter_batched(setup, |()| run(), BatchSize::PerIteration)
+    });
+    g.finish();
+
+    let mut g = c.benchmark_group("topo");
+    tune(&mut g);
+    g.bench_function(format!("build/{label}"), |b| {
+        let f = fx.borrow();
+        assert!(!f.pm.topo().edges.is_empty());
+        b.iter(|| black_box(&f.pm).topo())
+    });
+    g.bench_function(format!("repeat/{label}"), |b| {
+        let f = fx.borrow();
+        assert!(!f.pm.topo().edges.is_empty());
+        b.iter(|| {
+            for _ in 0..10 {
+                black_box(black_box(&f.pm).topo());
+            }
+        })
+    });
+    g.finish();
+
+    let mut g = c.benchmark_group("deform");
+    tune(&mut g);
+    g.bench_function(format!("bend/{label}"), |b| {
+        let f = fx.borrow();
+        let mut a = deformers::defaults("bend");
+        a.insert("curvature".into(), serde_json::json!(0.3));
+        let mut chk = f.pm.v.clone();
+        deformers::apply("bend", &mut chk, DMat4::IDENTITY, DMat4::IDENTITY, &a);
+        assert!(chk.iter().zip(&f.pm.v).any(|(x, y)| x != y), "bend did not move any point");
+        b.iter_batched(
+            || f.pm.v.clone(),
+            |mut pts| {
+                deformers::apply("bend", &mut pts, DMat4::IDENTITY, DMat4::IDENTITY, black_box(&a));
+                pts
+            },
+            BatchSize::PerIteration,
+        )
+    });
+    g.finish();
+
+    let mut g = c.benchmark_group("tris");
+    tune(&mut g);
+    let per_face = |pm: &PolyMesh| (0..pm.f.len()).map(|fi| pm.triangulate_face(fi)).collect::<Vec<_>>();
+    g.bench_function(format!("per_face/{label}"), |b| {
+        let f = fx.borrow();
+        b.iter(|| per_face(black_box(&f.pm)))
     });
     g.finish();
 }
