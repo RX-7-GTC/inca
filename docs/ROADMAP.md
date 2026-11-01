@@ -22,6 +22,11 @@ Baseline (2026-11-01, release, criterion median, closed all-quad torus):
 | normals/corner | 167 ms | 2.34 s |
 | undo/checkpoint | 370 ms | 6.6 s |
 | undo/checkpoint_undo | 1.13 s | 23.5 s |
+| undo/xform_checkpoint_undo | 1.14 s | n/a |
+| select/all_invert | 6.7 ms | n/a |
+| topo/build | 42 ms | n/a |
+| topo/repeat (10 calls) | 420 ms | n/a |
+| deform/bend | 4.9 ms | n/a |
 
 Selection and extrude cost almost nothing to change with selection size. Whole-mesh clone + `topo()` rebuild dominates. Run: `cargo bench -p inca-core --bench mesh_kernel -- 100k` (the full suite takes ~18 min, and the 1M cases need ~10 GB RAM).
 
