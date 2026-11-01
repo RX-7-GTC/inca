@@ -715,6 +715,7 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
                     app.restore_view_cameras(cameras);
                     app.echo("redo;");
                     app.last_result = format!("// Redo: {l}");
+                    app.smooth_cache.clear();
                     app.sync_camera_names();
                 }
                 None => app.last_result = "// Warning: There are no more commands to redo.".into(),

@@ -282,7 +282,7 @@ pub struct IncaApp {
     pub gpu_rs: Option<eframe::egui_wgpu::RenderState>,
     /// Last known name of each camera node, so undo/redo can retarget viewport cameras.
     camera_names: HashMap<String, String>,
-    pub smooth_cache: HashMap<String, (u64, inca_core::mesh::PolyMesh)>,
+    pub smooth_cache: HashMap<String, (u64, std::sync::Arc<inca_core::mesh::PolyMesh>)>,
     /// Per-node mesh statistics (verts, edges, faces, tris, uvs) cached by node revision.
     /// The edge count needs the whole edge topology, so `Scene::poly_count` on every frame is
     /// far too slow for heavy meshes (the JS app caches `PolyMesh.topo`).
@@ -994,7 +994,7 @@ impl IncaApp {
         let r = self.exec_mel(src, true);
         if self.s.rev == before {
             // nothing changed (a query or an error): drop the empty undo step
-            self.s.undo_stack.pop();
+            self.s.undo_stack.pop_back();
         }
         r
     }

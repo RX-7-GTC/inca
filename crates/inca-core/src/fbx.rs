@@ -1263,7 +1263,7 @@ pub fn export_fbx(s: &Scene, sel_only: bool) -> Vec<u8> {
         match &nd.shape {
             Shape::Mesh(m) => {
                 let skin = s.history_find(&id, "skinCluster").and_then(|i| s.history_node(&id, i));
-                let pm = if skin.is_some() { crate::skin::bind_mesh(s, m) } else { m.mesh.clone() };
+                let pm = if skin.is_some() { crate::skin::bind_mesh(s, m) } else { PolyMesh::clone(&m.mesh) };
                 let pm = &pm;
                 let mut slots = vec![m.material.clone()];
                 for f in pm.fm.iter().flatten().flatten() {
