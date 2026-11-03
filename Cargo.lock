@@ -1995,6 +1995,7 @@ dependencies = [
  "glam 0.32.1",
  "gltf",
  "image",
+ "inca-mesh",
  "indexmap",
  "libc",
  "rapier3d",
