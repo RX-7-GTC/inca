@@ -126,14 +126,14 @@ fn bench_all(c: &mut Criterion) {
     tune(&mut g);
     for (name, ring) in [("loop", false), ("ring", true)] {
         old_set(&mut fx.scene.borrow_mut(), &fx.id, CompMode::Edge, old_seed_edge());
-        selection::loops(&mut fx.scene.borrow_mut(), ring);
+        selection::old::loops(&mut fx.scene.borrow_mut(), ring);
         assert!(fx.scene.borrow().comp_sel(&fx.id).e.len() >= N);
         assert!(ops::loops(&fx.km, &kernel_edge_seed(&fx.km), ring).ones().count() >= N);
 
         g.bench_function(format!("{name}/old"), |b| {
             b.iter_batched(
                 || old_set(&mut fx.scene.borrow_mut(), &fx.id, CompMode::Edge, old_seed_edge()),
-                |()| selection::loops(&mut fx.scene.borrow_mut(), black_box(ring)),
+                |()| selection::old::loops(&mut fx.scene.borrow_mut(), black_box(ring)),
                 BatchSize::PerIteration,
             )
         });
@@ -149,14 +149,14 @@ fn bench_all(c: &mut Criterion) {
     }
     {
         old_set(&mut fx.scene.borrow_mut(), &fx.id, CompMode::Face, old_seed_patch(&fx.patch));
-        selection::grow(&mut fx.scene.borrow_mut(), false);
+        selection::old::grow(&mut fx.scene.borrow_mut(), false);
         assert!(fx.scene.borrow().comp_sel(&fx.id).f.len() > fx.patch.len());
         let seed = kernel_patch_seed(&fx.km, &fx.patch);
         assert!(ops::grow_faces(&fx.km, &seed).ones().count() > fx.patch.len());
         g.bench_function("grow/old", |b| {
             b.iter_batched(
                 || old_set(&mut fx.scene.borrow_mut(), &fx.id, CompMode::Face, old_seed_patch(&fx.patch)),
-                |()| selection::grow(&mut fx.scene.borrow_mut(), black_box(false)),
+                |()| selection::old::grow(&mut fx.scene.borrow_mut(), black_box(false)),
                 BatchSize::PerIteration,
             )
         });
