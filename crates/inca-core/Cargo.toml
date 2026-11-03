@@ -31,3 +31,7 @@ criterion = { version = "0.5", default-features = false, features = ["cargo_benc
 [[bench]]
 name = "mesh_kernel"
 harness = false
+
+[[bench]]
+name = "kernel_vs_old"
+harness = false
