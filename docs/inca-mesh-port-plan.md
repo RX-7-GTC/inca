@@ -1,6 +1,7 @@
 # inca-mesh port plan: PolyMesh consumer inventory
 
 Status: inventory written for the kernel port (2026-11-01). Line numbers are from the working tree at that date and drift as files change; re-grep before relying on one.
+Wave 3 (2026-11-03): read-only selection queries and the `.e[N]` lookups in `commands.rs` run on the Scene's cached kernel view (`Scene::kernel_mesh`). See section 7 and "Scene integration" in `docs/inca-mesh.md`.
 Facts below come from grepping `crates/inca-core/src` and `crates/inca/src`; nothing is guessed. "Hot path" means run per frame, per pointer event, or per history re-evaluation.
 
 ## 0. Legend
@@ -208,11 +209,16 @@ Face and vertex index stability:
 
 ## 7. Switch status
 
-Nothing is switched. `inca-mesh` and the conversion (`crates/inca-core/src/kernel.rs`) exist and are tested against the PolyMesh code (`crates/inca-core/tests/kernel_ops.rs`, `kernel_derived.rs`), and `crates/inca-core/benches/kernel_vs_old.rs` times old against kernel. Every consumer listed above still runs on `PolyMesh`.
+Wave 3 (inca-core): read-only consumers use the cached kernel view (`Scene::kernel_mesh_exact`) and `inca_mesh::ops` where a kernel port is equivalent. They fall back to the PolyMesh code (`topo()`) when `to_kernel` dropped faces with out-of-range vertices, when the selection names something the kernel has no id for, and for the 3.0 behaviour the ports do not have (see "Accepted differences" in `docs/inca-mesh.md`). The kernel ports of derived data and of `op_extrude_faces` / `op_extrude_edges` exist and match, but are not used yet.
 
 | Consumer | Status |
 |---|---|
-| derived data (face and corner normals, triangulation) | kernel version exists and matches bit for bit; not used |
-| selection queries (`edge_loop`, `edge_ring`, `face_loop`, `grow`, `border`, `loops`) | kernel ports exist and match; not used. `convert` and `add_face_loop` match only partly (see "Accepted differences" in `docs/inca-mesh.md`: 3.0 changed the old behaviour) |
-| `op_extrude_faces`, `op_extrude_edges` | kernel ports exist and match; not used |
-| everything else | unchanged |
+| `selection.rs`: `convert` (Edge/Face to Vertex, Face to Edge, Edge to Face, and Vertex to Edge/Face when a complete edge or face exists; only when a view is cached, except Vertex to Edge, which builds it), `grow` (and shrink), `add_face_loop` / `remove_face_loop` (adjacent-face loop), `loops` (loop and ring) | switched; the old code is `selection::old`, used as the fallback and as the test reference |
+| `selection.rs`: `border`, `all_components`, `convert` to the active mode, vertex sets with no complete edge or face (incident fallback), `face_path` (non-adjacent faces), curve CVs | not switched: PolyMesh code, same as 3.0 (`border` and `all_components` measured no faster on the kernel, and slower on the first call after an edit) |
+| `selection::face_loop(pm, topo, ..)` | kept as the PolyMesh version (public API); the scene functions use `ops::face_loop` |
+| `commands.rs`: `parse_component` edge count, `component_names`, `op_edges`, `transform_cmd` component move, `select` | switched via `Scene::edge_names` |
+| `commands.rs`: polyBevel border edges, multi-cut edge ordering | not switched (inputs to mutating ops) |
+| `maya.rs:write_mesh`, `ops.rs` polyBevel default edges, `primitives.rs` | not switched (cold, or run on meshes that are not scene nodes) |
+| derived data (face and corner normals, triangulation), `op_extrude_faces`, `op_extrude_edges` | kernel versions exist and match; not used |
+| app (`crates/inca`): viewport buffers, HUD, overlays | not switched (separate change) |
+| all mutating ops | unchanged; editing through the kernel is a later wave |
