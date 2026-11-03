@@ -1,7 +1,9 @@
 //! Equivalence of the kernel ports in `inca_mesh::ops` with the PolyMesh originals: edge loops and
 //! rings, face loops, grow/shrink, border, component conversion, `loops`, `add_face_loop`, and face and
-//! edge extrusion. Inputs go through `to_kernel`; kernel ids are mapped back through the handles
-//! (vertex and face ids are PolyMesh indices) and `topo_edge_order` (`.e[N]`).
+//! edge extrusion. The PolyMesh originals of the scene-level selection functions live on as
+//! `selection::old`; `scene_selection_matches_old` runs the public ones (cached kernel view plus
+//! fallback) against them. Inputs go through `to_kernel`; kernel ids are mapped back through the
+//! handles (vertex and face ids are PolyMesh indices) and `topo_edge_order` (`.e[N]`).
 //!
 //! Cases: every fixture in `src/testdata/meshes/` (except `face_out_of_range_vertex`: the PolyMesh code
 //! indexes `v` out of range and panics, and the lenient conversion drops the bad face, so the inputs
@@ -284,7 +286,7 @@ fn grow_shrink_convert_border_loops_match() {
             assert_eq!(to_comp(&k, &ks), *cs);
             for shrink in [false, true] {
                 for mode in [CompMode::Vertex, CompMode::Edge, CompMode::Face] {
-                    let Some(want) = run_scene(&mut s, &id, mode, cs, |s| selection::grow(s, shrink)) else {
+                    let Some(want) = run_scene(&mut s, &id, mode, cs, |s| selection::old::grow(s, shrink)) else {
                         skipped += 1;
                         continue;
                     };
@@ -317,7 +319,7 @@ fn grow_shrink_convert_border_loops_match() {
                     CompMode::Edge => CompSel { e: cs.e.clone(), ..Default::default() },
                     CompMode::Face => CompSel { f: cs.f.clone(), ..Default::default() },
                 };
-                let Some(want) = run_scene(&mut s, &id, from, &only, |s| selection::convert(s, to)) else {
+                let Some(want) = run_scene(&mut s, &id, from, &only, |s| selection::old::convert(s, to)) else {
                     skipped += 1;
                     continue;
                 };
@@ -346,7 +348,7 @@ fn grow_shrink_convert_border_loops_match() {
                 continue;
             }
             for ring in [false, true] {
-                let Some(mut want) = run_scene(&mut s, &id, CompMode::Edge, cs, |s| selection::loops(s, ring)) else {
+                let Some(mut want) = run_scene(&mut s, &id, CompMode::Edge, cs, |s| selection::old::loops(s, ring)) else {
                     skipped += 1;
                     continue;
                 };
@@ -360,7 +362,7 @@ fn grow_shrink_convert_border_loops_match() {
                 n += 1;
             }
         }
-        let want = run_scene(&mut s, &id, CompMode::Edge, &CompSel::default(), selection::border).unwrap();
+        let want = run_scene(&mut s, &id, CompMode::Edge, &CompSel::default(), selection::old::border).unwrap();
         let mut got = Selection::for_mesh(&k.m);
         got.edges = ops::border_edges(&k.m);
         assert_eq!(to_comp(&k, &got), want, "{}: border", c.name);
@@ -369,7 +371,7 @@ fn grow_shrink_convert_border_loops_match() {
             for face in sample(stored.f.len(), 12) {
                 s.comp_mode = Some(CompMode::Face);
                 s.comp.insert(id.clone(), cs.clone());
-                let Some(ok) = old(|| selection::add_face_loop(&mut s, &id, face)) else {
+                let Some(ok) = old(|| selection::old::add_face_loop(&mut s, &id, face)) else {
                     skipped += 1;
                     continue;
                 };
@@ -393,6 +395,83 @@ fn grow_shrink_convert_border_loops_match() {
     }
     eprintln!("selection ops: {n} calls compared, {skipped} skipped (old panicked), {non_edge_ring_pairs} non-edge ring pairs dropped, {face_path_fallbacks} add_face_loop calls that use 3.0's face_path fallback and {convert_fallbacks} vertex-convert calls that use 3.0's fallback not compared");
     assert!(n > 3_000);
+}
+
+/// Every public `selection` entry point, run through the Scene (cached kernel view plus fallback),
+/// against `selection::old` on an identical scene: the same `CompSel`, comp mode and return value.
+/// Also covers selections the kernel cannot hold (stale indices, non-edge and unordered pairs) and
+/// the fixture with out-of-range face vertices, which both take the old path.
+#[test]
+fn scene_selection_matches_old() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let (mut n, mut skipped) = (0usize, 0usize);
+    let mut cases: Vec<Case> = corpus();
+    let bad = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/meshes/face_out_of_range_vertex.json");
+    cases.push(Case { name: "face_out_of_range_vertex".into(), p: serde_json::from_str(&std::fs::read_to_string(bad).unwrap()).unwrap(), big: false });
+    for c in cases {
+        let (mut s, id, stored) = scene_of(&c.p);
+        let (mut t, tid, _) = scene_of(&c.p);
+        let kernel_ok = s.kernel_mesh_exact(&id).is_some();
+        assert_eq!(kernel_ok, try_to_kernel(&c.p).is_ok(), "{}: exact kernel view", c.name);
+        let mut sels = if kernel_ok {
+            let k = K::new(&stored);
+            selections(&k, &stored, &mut rng)
+        } else {
+            vec![CompSel::default(), CompSel { v: [0].into(), f: [0].into(), ..Default::default() }]
+        };
+        if c.big {
+            sels.retain(|x| x.v.len() + x.e.len() + x.f.len() < 2_000);
+        }
+        // components the kernel has no id for
+        let (nv, nf) = (stored.v.len() as u32, stored.f.len());
+        sels.push(CompSel { v: [nv, nv + 5].into(), e: [(0, nv), (1, 0)].into(), f: [nf, nf + 9].into() });
+        if let Some(&(a, b)) = stored.topo().edges.first() {
+            sels.push(CompSel { v: [a].into(), e: [(a, b), (b.max(a), a.min(b))].into(), f: [0].into() });
+        }
+        let modes = [CompMode::Vertex, CompMode::Edge, CompMode::Face];
+        let mut check = |what: String, mode: CompMode, cs: &CompSel, f: &dyn Fn(&mut Scene, &str) -> bool, g: &dyn Fn(&mut Scene, &str) -> bool| {
+            t.comp_mode = Some(mode);
+            t.comp.insert(tid.clone(), cs.clone());
+            let Some(want) = old(|| g(&mut t, &tid)) else {
+                skipped += 1;
+                return;
+            };
+            s.comp_mode = Some(mode);
+            s.comp.insert(id.clone(), cs.clone());
+            // a warm view, so the cases that only use a cached one take the kernel path too
+            let _ = s.kernel_mesh_exact(&id);
+            let got = f(&mut s, &id);
+            assert_eq!(got, want, "{}: {what}: return value", c.name);
+            assert_eq!(s.comp_sel(&id), t.comp_sel(&tid), "{}: {what}", c.name);
+            assert_eq!(s.comp_mode, t.comp_mode, "{}: {what}: mode", c.name);
+            n += 1;
+        };
+        for cs in &sels {
+            for mode in modes {
+                for b in [false, true] {
+                    check(format!("grow {mode:?} shrink {b}"), mode, cs, &|s, _| (selection::grow(s, b), true).1, &|s, _| (selection::old::grow(s, b), true).1);
+                    check(format!("all {mode:?} invert {b}"), mode, cs, &|s, _| (selection::all_components(s, b), true).1, &|s, _| (selection::old::all_components(s, b), true).1);
+                }
+                for from in modes {
+                    check(format!("convert {from:?} to {mode:?}"), from, cs, &|s, _| (selection::convert(s, mode), true).1, &|s, _| (selection::old::convert(s, mode), true).1);
+                }
+            }
+            if !(c.big && cs.e.len() > 64) {
+                for ring in [false, true] {
+                    check(format!("loops ring {ring}"), CompMode::Edge, cs, &|s, _| (selection::loops(s, ring), true).1, &|s, _| (selection::old::loops(s, ring), true).1);
+                }
+            }
+            if cs.f.len() < 200 {
+                for face in sample(nf + 2, 8) {
+                    check(format!("add_face_loop({face})"), CompMode::Face, cs, &|s, id| selection::add_face_loop(s, id, face), &|s, id| selection::old::add_face_loop(s, id, face));
+                    check(format!("remove_face_loop({face})"), CompMode::Face, cs, &|s, id| selection::remove_face_loop(s, id, face), &|s, id| selection::old::remove_face_loop(s, id, face));
+                }
+            }
+        }
+        check("border".into(), CompMode::Edge, &CompSel::default(), &|s, _| (selection::border(s), true).1, &|s, _| (selection::old::border(s), true).1);
+    }
+    eprintln!("scene selection: {n} calls compared, {skipped} skipped (old panicked)");
+    assert!(n > 20_000, "{n}");
 }
 
 // ---------------------------------------------------------------- extrusion

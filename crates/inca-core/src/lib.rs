@@ -33,3 +33,4 @@ pub mod dynamics;
 pub mod maya;
 pub mod fbx;
 pub mod hik;
+pub use inca_mesh;
