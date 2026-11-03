@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+inca-mesh = { path = "../inca-mesh" }
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
