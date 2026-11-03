@@ -349,7 +349,10 @@ pub struct Node {
     pub passthrough: Map<String, Value>,
     /// Maya-style published interface attributes: public name -> bound plug
     pub published: IndexMap<String, PublishedAttr>,
-    /// bumped whenever the shape's geometry changes (GPU caches key on it)
+    /// Bumped whenever the shape's geometry changes: GPU buffers, the smooth preview and
+    /// [`Scene::kernel_mesh`] key on `(id, rev)`. New nodes and undo-restored nodes take
+    /// [`fresh_rev`], so a node's rev never goes back and an `(id, rev)` pair names one geometry
+    /// for the whole process, across undo, File > New and File > Open.
     pub rev: u64,
 }
 
@@ -367,6 +370,14 @@ pub struct PublishedAttr {
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
+}
+
+/// A rev above every rev handed out before in this process: a new epoch in the high 32 bits
+/// (revs grow by small steps from their epoch, far below 2^32). Used for new nodes and for
+/// restored nodes whose mesh changed, so caches keyed on `(id, rev)` survive scene resets.
+pub fn fresh_rev() -> u64 {
+    static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    (EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1) << 32
 }
 
 impl Node {
@@ -698,8 +709,8 @@ pub struct Scene {
     pub undo_stack: VecDeque<Snapshot>,
     pub redo_stack: VecDeque<Snapshot>,
     pub undo_limit: usize,
-    /// Count of undo/redo restores (not saved, not part of a snapshot). Restored nodes get
-    /// `rev = undo_epoch << 32`, above any rev they had before (see [`Scene::undo`]).
+    /// Count of undo/redo restores (not saved, not part of a snapshot). Restored revs come from
+    /// the process-wide [`fresh_rev`], not from this count (see [`Scene::undo`]).
     pub undo_epoch: u64,
     /// Edit Pivot's custom world orientation: the selection it belongs to and the quaternion.
     /// Tool state included in undo snapshots, not written to scene files.
@@ -716,6 +727,94 @@ pub struct Scene {
     pub version: String,
     /// simulation state (not saved)
     pub dynamics: crate::dynamics::Dynamics,
+    /// kernel views of mesh nodes (not saved, not part of a snapshot; see [`Scene::kernel_mesh`])
+    kernel: KernelCache,
+}
+
+/// `.e[N]` names of one mesh ([`Scene::edge_names`]): edge `N` is `EdgeId(N)` of the exact kernel
+/// view, or `topo().edges[N]`.
+pub enum EdgeNames {
+    Kernel(Arc<inca_mesh::Mesh>),
+    Topo(Arc<crate::mesh::Topo>),
+}
+
+impl EdgeNames {
+    /// Number of edges.
+    pub fn count(&self) -> usize {
+        match self {
+            EdgeNames::Kernel(k) => k.n_edges(),
+            EdgeNames::Topo(t) => t.edges.len(),
+        }
+    }
+    /// The vertex pair `(low, high)` of `.e[i]`.
+    pub fn at(&self, i: usize) -> Option<(u32, u32)> {
+        match self {
+            EdgeNames::Kernel(k) => (i < k.edge_capacity()).then(|| {
+                let (a, b) = k.edge_pair(inca_mesh::EdgeId::new(i));
+                (a.0, b.0)
+            }),
+            EdgeNames::Topo(t) => t.edges.get(i).copied(),
+        }
+    }
+    /// The `N` of the edge between `a` and `b` (either order).
+    pub fn index(&self, a: u32, b: u32) -> Option<usize> {
+        match self {
+            EdgeNames::Kernel(k) => Some(k.find_edge(inca_mesh::VertId(a), inca_mesh::VertId(b))).filter(|e| e.is_valid()).map(|e| e.idx()),
+            EdgeNames::Topo(t) => t.edge(a, b),
+        }
+    }
+}
+
+/// One cached kernel view: the node rev it was built at, the source `PolyMesh` counts (for the
+/// debug check) and the mesh.
+struct KernelEntry {
+    rev: u64,
+    nv: usize,
+    nf: usize,
+    mesh: Arc<inca_mesh::Mesh>,
+}
+
+/// Interior-mutable cache behind [`Scene::kernel_mesh`], keyed by node id and checked against
+/// `node.rev`. A miss also drops entries of deleted nodes and of nodes whose rev moved on.
+#[derive(Default)]
+struct KernelCache {
+    entries: std::sync::Mutex<HashMap<Id, KernelEntry>>,
+    /// lookups served from an entry / lookups that ran `to_kernel` (see [`Scene::kernel_stats`])
+    hits: std::sync::atomic::AtomicUsize,
+    builds: std::sync::atomic::AtomicUsize,
+}
+
+impl KernelCache {
+    /// The cached view for `(id, rev)`, if any; same debug check as [`KernelCache::get`].
+    fn peek(&self, id: &str, rev: u64, pm: &PolyMesh) -> Option<Arc<inca_mesh::Mesh>> {
+        let c = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let e = c.get(id).filter(|e| e.rev == rev)?;
+        let same = e.nv == pm.v.len() && e.nf == pm.f.len();
+        debug_assert!(same, "kernel cache: mesh of {id} changed without a rev bump (rev {rev})");
+        if !same {
+            return None;
+        }
+        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Arc::clone(&e.mesh))
+    }
+
+    fn get(&self, id: &str, rev: u64, pm: &PolyMesh, nodes: &IndexMap<Id, Node>) -> Option<Arc<inca_mesh::Mesh>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut c = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = c.get(id).filter(|e| e.rev == rev) {
+            let same = e.nv == pm.v.len() && e.nf == pm.f.len();
+            debug_assert!(same, "kernel cache: mesh of {id} changed without a rev bump (rev {rev})");
+            if same {
+                self.hits.fetch_add(1, Relaxed);
+                return Some(Arc::clone(&e.mesh));
+            }
+        }
+        c.retain(|k, e| k != id && nodes.get(k).is_some_and(|n| n.rev == e.rev && n.mesh().is_some()));
+        self.builds.fetch_add(1, Relaxed);
+        let mesh = Arc::new(crate::kernel::to_kernel(pm));
+        c.insert(id.to_string(), KernelEntry { rev, nv: pm.v.len(), nf: pm.f.len(), mesh: Arc::clone(&mesh) });
+        Some(mesh)
+    }
 }
 
 impl Default for Scene {
@@ -779,6 +878,7 @@ impl Scene {
             rev: 0,
             version: env!("CARGO_PKG_VERSION").into(),
             dynamics: Default::default(),
+            kernel: KernelCache::default(),
         };
         s.init_default_materials();
         s.create_startup_cameras();
@@ -1362,7 +1462,7 @@ impl Scene {
             expressions: IndexMap::new(),
             shape,
             published: IndexMap::new(),
-            rev: 1,
+            rev: fresh_rev(),
         };
         match parent.and_then(|p| self.nodes.get_mut(p)) {
             Some(p) => p.children.push(id.clone()),
@@ -4469,6 +4569,59 @@ impl Scene {
         self.comp.get(id).cloned().unwrap_or_default()
     }
 
+    /// The half-edge kernel view of mesh node `id`, built with [`crate::kernel::to_kernel`] from the
+    /// node's current `PolyMesh` and cached under `(id, node.rev)`; `None` if the node has no mesh.
+    ///
+    /// The view is read-only and derived: the `PolyMesh` stays the source of truth and the edit path,
+    /// and editing the returned mesh (after `Arc::make_mut` or a clone) never reaches the scene. Since it
+    /// is always rebuilt from the `PolyMesh`, kernel ids are PolyMesh indices: `VertId(i)` is `v[i]`,
+    /// `FaceId(i)` is `f[i]`, and `EdgeId(k)` is `.e[k]` (`topo().edges[k]`). If the mesh has faces with
+    /// out-of-range vertex indices, `to_kernel` drops them and face ids shift (`n_faces()` is then below
+    /// `f.len()`).
+    ///
+    /// Correct only if every change to a node's mesh bumps `node.rev` (GPU caches rely on the same rule).
+    /// Debug builds check the cached vertex and face counts against the `PolyMesh` on every hit.
+    pub fn kernel_mesh(&self, id: &str) -> Option<Arc<inca_mesh::Mesh>> {
+        let n = self.nodes.get(id)?;
+        let pm = &n.mesh()?.mesh;
+        self.kernel.get(id, n.rev, pm, &self.nodes)
+    }
+
+    /// [`Scene::kernel_mesh_exact`] only if the view is already cached for the node's current rev; never
+    /// builds one. For callers whose PolyMesh code needs no topology, so that building the view (about
+    /// as costly as building `topo()`) would make a cold call slower rather than a warm one faster.
+    pub fn kernel_mesh_exact_if_cached(&self, id: &str) -> Option<Arc<inca_mesh::Mesh>> {
+        let n = self.nodes.get(id)?;
+        let pm = &n.mesh()?.mesh;
+        let k = self.kernel.peek(id, n.rev, pm)?;
+        (k.n_verts() == pm.v.len() && k.n_faces() == pm.f.len()).then_some(k)
+    }
+
+    /// `(hits, builds)` of [`Scene::kernel_mesh`] since the scene was created or cleared: lookups served
+    /// from the cache and lookups that ran `to_kernel` (tests and benches use it to tell warm from cold).
+    pub fn kernel_stats(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.kernel.hits.load(Relaxed), self.kernel.builds.load(Relaxed))
+    }
+
+    /// [`Scene::kernel_mesh`] when the view numbers the mesh one to one (`n_verts() == v.len()` and
+    /// `n_faces() == f.len()`), so vertex, face and `.e[N]` ids can be passed straight through;
+    /// `None` when `to_kernel` had to drop faces (callers then use the `PolyMesh` / `topo()` path).
+    pub fn kernel_mesh_exact(&self, id: &str) -> Option<Arc<inca_mesh::Mesh>> {
+        let pm = &self.nodes.get(id)?.mesh()?.mesh;
+        let k = self.kernel_mesh(id)?;
+        (k.n_verts() == pm.v.len() && k.n_faces() == pm.f.len()).then_some(k)
+    }
+
+    /// `.e[N]` lookups for mesh node `id`: through the exact kernel view, or `topo()` without one.
+    /// Fetch it once per command, not per edge.
+    pub fn edge_names(&self, id: &str) -> Option<EdgeNames> {
+        match self.kernel_mesh_exact(id) {
+            Some(k) => Some(EdgeNames::Kernel(k)),
+            None => Some(EdgeNames::Topo(self.nodes.get(id)?.mesh()?.mesh.topo())),
+        }
+    }
+
     /// Clear the active component mode's selection, leaving the other modes stored.
     pub fn clear_active_comp(&mut self, id: &str) {
         let empty = if let Some(c) = self.comp.get_mut(id) {
@@ -4631,9 +4784,10 @@ impl Scene {
 
     /// Restore the last checkpoint. Like reopening the checkpoint's `.inca` data (component
     /// selection restored from the step, file / project / stacks / messages kept, simulation
-    /// reset, playback stopped, `names` rebuilt), but all history caches survive, and every
-    /// restored node gets a fresh `rev` above any it had, so GPU and smooth-preview caches keyed
-    /// on it never serve stale geometry.
+    /// reset, playback stopped, `names` rebuilt), but all history caches survive. A restored mesh
+    /// node whose mesh is the live node's mesh (the same `Arc`) keeps the live `rev`, so its GPU
+    /// buffers and kernel view stay; every other restored node gets a [`fresh_rev`], above any rev
+    /// it had, so caches keyed on `(id, rev)` never serve stale geometry.
     pub fn undo(&mut self) -> Option<String> {
         let s = self.undo_stack.pop_back()?;
         let cur = self.restore(s.state);
@@ -4660,12 +4814,18 @@ impl Scene {
             self.pivot_orientation = st.pivot_orientation;
             self.comp_mode = st.comp_mode.or(comp_mode);
             self.rebuild_names();
-            // `rev` only ever grows by small steps between restores, so an epoch in the high
-            // bits is above every rev a node had in any earlier state
+            // A node's live rev never goes back: it keeps the live rev or takes a new epoch, never
+            // the rev stored in the snapshot. Keeping it is safe only when the geometry is the
+            // same: a shared `Arc` is the same allocation (both sides hold it, so it cannot be
+            // freed and reused) and cannot have been edited in place since the snapshot took its
+            // reference (`Arc::make_mut` copies a shared mesh). Material and smooth level are not
+            // part of the `PolyMesh`; the caches that depend on them key on them as well.
             self.undo_epoch += 1;
-            let rev = self.undo_epoch << 32;
+            let rev = fresh_rev();
+            let live_nodes = cur.core.as_ref().map(|c| &c.nodes);
             for n in self.nodes.values_mut() {
-                n.rev = rev;
+                let live = live_nodes.and_then(|l| l.get(&n.id)).filter(|l| matches!((l.mesh(), n.mesh()), (Some(a), Some(b)) if Arc::ptr_eq(&a.mesh, &b.mesh)));
+                n.rev = live.map_or(rev, |l| l.rev);
             }
         } else {
             self.comp_mode = st.comp_mode;
@@ -4949,6 +5109,7 @@ impl Scene {
         self.comp_mode = None;
         self.comp_pivot = None;
         self.comp_pivot_sel = None;
+        self.kernel = KernelCache::default();
         self.touch();
     }
 
@@ -7498,12 +7659,18 @@ mod tests {
             seen.push(rev(&s));
         }
         for step in ["undo", "redo", "undo", "redo", "undo"] {
+            let before: HashMap<Id, (u64, Option<Arc<PolyMesh>>)> = s.nodes.iter().map(|(k, n)| (k.clone(), (n.rev, n.mesh().map(|m| Arc::clone(&m.mesh))))).collect();
             if step == "undo" { s.undo() } else { s.redo() }.unwrap();
             let r = rev(&s);
             assert!(seen.iter().all(|&x| r > x), "{step}: rev {r} not above {seen:?}");
             seen.push(r);
-            // every restored node gets one
-            assert!(s.nodes.values().all(|n| n.rev >= r));
+            // every restored node gets one, except meshes that are still the live mesh
+            for n in s.nodes.values() {
+                match (before.get(&n.id), n.mesh()) {
+                    (Some((lr, Some(lm))), Some(m)) if Arc::ptr_eq(lm, &m.mesh) => assert_eq!(n.rev, *lr, "{step}: {} kept its rev", n.id),
+                    _ => assert!(n.rev >= r, "{step}: {}", n.id),
+                }
+            }
         }
         // a node deleted after edits that never reached a snapshot still comes back above them
         let (mut s, a) = rich_scene();
@@ -7554,5 +7721,173 @@ mod tests {
         s.set_attr_f(&a, "tx", 3.0);
         s.undo();
         assert!(Arc::ptr_eq(&s.nodes[&a].mesh().unwrap().mesh, &live));
+    }
+
+    /// The kernel view is cached per (id, rev), rebuilt after edits, numbered like the PolyMesh,
+    /// and absent for nodes without a mesh.
+    #[test]
+    fn kernel_cache_follows_rev() {
+        let (mut s, a) = rich_scene();
+        let k1 = s.kernel_mesh(&a).unwrap();
+        assert!(Arc::ptr_eq(&k1, &s.kernel_mesh(&a).unwrap()), "cached");
+        let pm = Arc::clone(&s.nodes[&a].mesh().unwrap().mesh);
+        assert_eq!((k1.n_verts(), k1.n_faces()), (pm.v.len(), pm.f.len()));
+        let pairs: Vec<(u32, u32)> = k1.edges().map(|e| (k1.edge_pair(e).0 .0, k1.edge_pair(e).1 .0)).collect();
+        assert_eq!(pairs, pm.topo().edges, "EdgeId == .e[N]");
+        let names = s.edge_names(&a).unwrap();
+        assert!(matches!(names, EdgeNames::Kernel(_)));
+        let topo = EdgeNames::Topo(pm.topo());
+        for (i, &(x, y)) in pm.topo().edges.iter().enumerate() {
+            for n in [&names, &topo] {
+                assert_eq!(n.at(i), Some((x, y)));
+                assert_eq!(n.index(y, x), Some(i));
+            }
+        }
+        assert_eq!((names.count(), topo.count()), (pm.topo().edges.len(), pm.topo().edges.len()));
+        assert_eq!((names.at(names.count()), topo.at(names.count())), (None, None));
+        // an edit bumps rev: a new view of the new mesh
+        let r = s.resolve("polyCube1").unwrap();
+        s.set_attr(&r, "subdivisionsWidth", json!(3));
+        let k2 = s.kernel_mesh(&a).unwrap();
+        assert!(!Arc::ptr_eq(&k1, &k2));
+        assert_eq!(k2.n_verts(), s.nodes[&a].mesh().unwrap().mesh.v.len());
+        assert_ne!(k1.n_verts(), k2.n_verts());
+        // no mesh, no view
+        let g = s.find("grp1").unwrap();
+        assert!(s.kernel_mesh(&g).is_none() && s.kernel_mesh("nope").is_none());
+        // deleted and stale entries go on the next miss
+        let b = s.create_mesh("polySphere", &Params::new(), None);
+        s.kernel_mesh(&b).unwrap();
+        s.delete_node(&b);
+        assert!(s.kernel_mesh(&b).is_none());
+        s.set_attr(&r, "subdivisionsWidth", json!(4));
+        s.kernel_mesh(&a).unwrap();
+        let ids: Vec<Id> = s.kernel.entries.lock().unwrap().keys().cloned().collect();
+        assert_eq!(ids, vec![a.clone()]);
+        // clear drops everything
+        s.clear();
+        assert!(s.kernel.entries.lock().unwrap().is_empty());
+    }
+
+    /// Debug builds catch a mesh edited without a rev bump.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "without a rev bump")]
+    fn kernel_cache_catches_missing_rev_bump() {
+        let (mut s, a) = rich_scene();
+        s.kernel_mesh(&a).unwrap();
+        let m = s.nodes.get_mut(&a).unwrap().mesh_mut().unwrap();
+        Arc::make_mut(&mut m.mesh).v.push(DVec3::ZERO);
+        s.kernel_mesh(&a);
+    }
+
+    /// File > Open and File > New: a node that reuses an id from the scene before gets a rev above
+    /// every rev seen so far, so caches keyed on (id, rev) miss.
+    #[test]
+    fn load_and_reset_revs_are_fresh() {
+        let mk = |gen: &str| {
+            let mut s = Scene::new();
+            let id = s.create_mesh(gen, &Params::new(), None);
+            (s, id)
+        };
+        let (mut s, a) = mk("polyCube");
+        let (b_scene, b) = mk("polySphere");
+        assert_eq!(a, b, "same id in both files");
+        let cube = s.kernel_mesh(&a).unwrap();
+        let high = s.nodes.values().map(|n| n.rev).max().unwrap();
+        s.load(&b_scene.serialize()).unwrap();
+        assert!(s.nodes.values().all(|n| n.rev > high), "load");
+        let sphere = s.kernel_mesh(&a).unwrap();
+        assert_eq!(sphere.n_verts(), s.nodes[&a].mesh().unwrap().mesh.v.len());
+        assert_ne!(sphere.n_verts(), cube.n_verts());
+        // and after an undo restore in the old file, too
+        let (mut t, c) = mk("polyCube");
+        t.checkpoint("x");
+        let r = t.resolve("polyCube1").unwrap();
+        t.set_attr(&r, "width", json!(2.0));
+        t.undo();
+        let high = t.nodes[&c].rev;
+        t.reset();
+        let d = t.create_mesh("polyCube", &Params::new(), None);
+        assert_eq!(c, d, "File > New restarts ids");
+        assert!(t.nodes.values().all(|n| n.rev > high), "reset");
+        assert_eq!(t.undo_epoch, 0);
+    }
+
+    /// Undo and redo keep the live rev (and with it GPU buffers and the kernel view) of meshes
+    /// they don't change; changed meshes get a fresh rev.
+    #[test]
+    fn undo_keeps_rev_of_unchanged_meshes() {
+        let (mut s, a) = rich_scene();
+        let b = s.find("pCube2").unwrap();
+        let kb = s.kernel_mesh(&b).unwrap();
+        let rb = s.nodes[&b].rev;
+        s.checkpoint("edit a");
+        let r = s.resolve("polyCube1").unwrap();
+        s.set_attr(&r, "width", json!(3.0));
+        let ka = s.kernel_mesh(&a).unwrap();
+        let ra = s.nodes[&a].rev;
+        for step in ["undo", "redo", "undo"] {
+            if step == "undo" { s.undo() } else { s.redo() }.unwrap();
+            assert_eq!(s.nodes[&b].rev, rb, "{step}: b unchanged");
+            assert!(Arc::ptr_eq(&kb, &s.kernel_mesh(&b).unwrap()), "{step}: b's view kept");
+            assert!(s.nodes[&a].rev > ra, "{step}: a changed");
+            let k = s.kernel_mesh(&a).unwrap();
+            assert!(!Arc::ptr_eq(&ka, &k));
+            assert_eq!(k.n_verts(), s.nodes[&a].mesh().unwrap().mesh.v.len());
+        }
+        // the restored first state: a's view is of the 1-wide cube again
+        let pm = Arc::clone(&s.nodes[&a].mesh().unwrap().mesh);
+        let k = s.kernel_mesh(&a).unwrap();
+        for (i, p) in pm.v.iter().enumerate() {
+            assert_eq!(k.pos(inca_mesh::VertId(i as u32)), *p);
+        }
+    }
+
+    /// `kernel_stats`: a second lookup is a hit; an edit, an undo and a redo each cost one build for
+    /// the node they changed and none for the others; a clear starts the counters over.
+    #[test]
+    fn kernel_stats_count_hits_builds_and_invalidation() {
+        let (mut s, a) = rich_scene();
+        let b = s.find("pCube2").unwrap();
+        assert_eq!(s.kernel_stats(), (0, 0));
+        s.kernel_mesh(&a).unwrap();
+        s.kernel_mesh(&b).unwrap();
+        assert_eq!(s.kernel_stats(), (0, 2), "cold: one build per node");
+        for _ in 0..3 {
+            s.kernel_mesh(&a).unwrap();
+            s.kernel_mesh_exact(&b).unwrap();
+        }
+        assert_eq!(s.kernel_stats(), (6, 2), "warm: hits only");
+        // an edit that changes the topology bumps the rev: one build for `a`, `b` stays warm
+        s.checkpoint("edit a");
+        let r = s.resolve("polyCube1").unwrap();
+        s.set_attr(&r, "subdivisionsWidth", json!(3));
+        let nv = s.nodes[&a].mesh().unwrap().mesh.v.len();
+        assert_eq!(s.kernel_mesh(&a).unwrap().n_verts(), nv);
+        s.kernel_mesh(&b).unwrap();
+        assert_eq!(s.kernel_stats(), (7, 3), "edit: a rebuilt, b hit");
+        // undo and redo restore a mesh with a fresh rev: rebuilt once each, b untouched
+        for (step, builds) in [("undo", 4), ("redo", 5)] {
+            if step == "undo" { s.undo() } else { s.redo() }.unwrap();
+            let k = s.kernel_mesh(&a).unwrap();
+            assert_eq!(k.n_verts(), s.nodes[&a].mesh().unwrap().mesh.v.len(), "{step}");
+            s.kernel_mesh(&a).unwrap();
+            s.kernel_mesh(&b).unwrap();
+            assert_eq!(s.kernel_stats().1, builds, "{step}: one build for a");
+        }
+        assert_eq!(s.kernel_stats().0, 7 + 4);
+        // a selection op on the warm view builds nothing
+        let before = s.kernel_stats();
+        s.select(std::slice::from_ref(&a), SelMode::Replace);
+        s.set_hilite(std::slice::from_ref(&a));
+        s.set_comp_mode(Some(CompMode::Face));
+        s.comp.insert(a.clone(), CompSel { f: [0].into(), ..Default::default() });
+        crate::selection::grow(&mut s, false);
+        assert_eq!(s.kernel_stats().1, before.1);
+        assert!(s.kernel_stats().0 > before.0);
+        // clear drops the entries and the counters
+        s.clear();
+        assert_eq!(s.kernel_stats(), (0, 0));
     }
 }

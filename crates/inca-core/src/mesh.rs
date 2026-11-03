@@ -364,6 +364,12 @@ impl PolyMesh {
         self.cache.set(None);
     }
 
+    /// Whether a memoized `topo()` is held (tests that check a path never builds one).
+    #[cfg(test)]
+    pub(crate) fn has_topo_cache(&self) -> bool {
+        self.cache.get().is_some()
+    }
+
     fn topo_key(&self) -> u64 {
         let mut h = DefaultHasher::new();
         self.v.len().hash(&mut h);
