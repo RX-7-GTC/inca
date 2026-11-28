@@ -28,7 +28,7 @@ Done when: all 36 scenarios pass in CI, and layers 1 and 2 run in under about 1 
 - UI tests go in `crates/inca/tests/ui_*.rs`. Shared helpers go in `crates/inca/tests/support/mod.rs`. L1 tests sit next to the code (`#[cfg(test)] mod tests` in `actions.rs`).
 - Name each test after its scenario: `s05_menu_extrude_one_undo`.
 - Every test uses its own temp dirs. A test must never touch the real prefs, autosave or crash folders.
-- Add no new clippy warnings. If one is accepted, run `bash .github/scripts/clippy-gate.sh --update` and commit the baseline.
+- Add no new clippy warnings. Check with `cargo clippy -p inca -p inca-core --tests`. If one is accepted, record it in a baseline file. None exists yet (`.github/scripts/clippy-gate.sh` and `.github/clippy-baseline.txt` are missing).
 - Commit subjects: imperative, sentence case, no prefix, e.g. "Add a minimal kittest harness for the app".
 
 ---
@@ -81,17 +81,29 @@ Exit criteria:
 
 Goal: cover most breakage cheaply. Every UI action is a MEL string (invariant 1).
 
-- [ ] Build a test scene: a cube in object, vertex, edge and face selection, plus an empty scene.
-- [ ] For every entry in `ACTIONS`: `mel_for` (`actions.rs:412`) returns MEL that parses in `mel::Interp`. (S3)
-- [ ] Run each one on the right test scene. The result is `Ok` or a short user error, never a panic. (S3)
-- [ ] Keep a skip list for actions that need a dialog or a file. Each skip gives a reason.
-- [ ] Every action id used by `set_menus` (`menus.rs:165`), the shelves (`toolbar.rs:342`) and the hotkeys (`actions.rs:1110`) exists in `ACTIONS`. (S4)
-- [ ] Undo/redo chain through MEL: 5 ops, undo all, redo all, the scene is equal. (S7)
-- [ ] Add `scene_hash()`, a test-only fn over geometry, transforms, attrs and node names. Leave out `node.rev` (it rises on undo).
+- [x] Build a test scene: a cube in object, vertex, edge and face selection, plus an empty scene. Done (see findings).
+- [x] For every entry in `ACTIONS`: `mel_for` (`actions.rs:412`) returns MEL that parses in `mel::Interp`. (S3) Done for the 139 scripted ids; the other 207 are UI built-ins (see findings).
+- [x] Run each one on the right test scene. The result is `Ok` or a short user error, never a panic. (S3) Done (see findings).
+- [x] Keep a skip list for actions that need a dialog or a file. Each skip gives a reason. Done: the list is empty (see findings).
+- [x] Every action id used by `set_menus` (`menus.rs:165`), the shelves (`toolbar.rs:342`) and the hotkeys (`actions.rs:1110`) exists in `ACTIONS`. (S4) Done (see findings).
+- [x] Undo/redo chain through MEL: 5 ops, undo all, redo all, the scene is equal. (S7) Done (see findings).
+- [x] Add `scene_hash()`, a test-only fn over geometry, transforms, attrs and node names. Leave out `node.rev` (it rises on undo). Done (see findings).
 
 Files: `crates/inca/src/actions.rs` (test module), `crates/inca/src/menus.rs` (may need to expose the action ids it uses), `crates/inca-core/src/scene.rs` (hash helper, `#[cfg(test)]` or a `test-support` feature).
 
 Exit criteria: S3, S4 and S7 pass; the skip list is under 10% of `ACTIONS`; runtime under 5 s.
+
+### Phase 1 findings (done)
+
+- Tests: `#[cfg(test)] mod tests` in `actions.rs`: `s03_every_scripted_action_parses_and_runs`, `s04_menu_shelf_and_hotkey_ids_exist`, `s07_undo_redo_chain_restores_the_scene`. All 3 run in 0.11 s; the whole inca test binary takes about 2.9 s.
+- Scenes: empty, plus a cube in object, vertex, edge and face selection.
+- S3: 346 ids (321 in `ACTIONS` plus primitive and light types). 139 are scripted (`mel_for` returns MEL); each runs on all 5 scenes under `catch_unwind`. None panicked. `S3_SKIP` is empty (0 of 321).
+- The other 207 ids are UI built-ins (`mel_for` returns None). They are out of scope for L1 and must be covered at UI level in Phase 4.
+- S4: ids come from `menus::common`/`set_menus`, `toolbar::default_shelves`, and `actions::hotkey` (swept over `Key::ALL` x 8 modifier combos, with and without playback), plus 3 tool-only hotkeys added by hand. No new pub items were needed in `menus.rs` or `toolbar.rs`.
+- S7: 5 MEL ops via `run_mel`; undo and redo via `app.action("undo")` / `app.action("redo")`; hash asserted at every step.
+- `scene_hash()` is `#[doc(hidden)] pub fn` in `scene.rs`, with no cargo feature. It hashes `serialize()` with sorted keys. It excludes `node.rev` and `idCounter` (undo does not rewind `idCounter`).
+- Tests build `IncaApp` through `Harness::builder().build_eframe` (`cc.storage` None: no real prefs or autosave touched). `IncaApp::new` no longer opens argv[1] under `cfg!(test)`.
+- No app bugs found.
 
 ## Phase 2: Three raw kittest tests, size S
 
@@ -257,7 +269,7 @@ Exit criteria: snapshots pass 10 CI runs in a row with no flake; the monkey find
 - [ ] L1-L3 run inside the existing `cargo test --workspace` in `.github/workflows/ci.yml` on all 3 OSes. They are headless and need no GPU, unless the spike shows the viewport needs one.
 - [ ] Snapshots: an ubuntu-only step, `cargo test -p inca --features ui-snapshots --test ui_snapshots`, using software rendering (lavapipe/llvmpipe; setup: verify in spike).
 - [ ] Real-window smoke: one release step that runs the app with `INCA_TEST` (`test_hook.rs:9`). Linux needs xvfb, or the step runs on Windows only.
-- [ ] Clippy gate: the new test code adds no warnings; update `.github/clippy-baseline.txt` only for accepted ones.
+- [ ] Clippy gate: the new test code adds no warnings. Run `cargo clippy -p inca -p inca-core --tests`. No baseline file exists yet (`.github/scripts/clippy-gate.sh` and `.github/clippy-baseline.txt` are missing); create one only when a warning is accepted.
 - [ ] `cargo deny` passes with the new dev-deps. Blocked: no `deny.toml` exists, CI has no cargo-deny step, and cargo-deny is not installed. Create `deny.toml` and a CI step first, or drop this item. The new dev-deps are MIT/Apache, so they should pass.
 - [ ] Time budgets (targets, not measured): L1 under 5 s, L2+L3 under 60 s, snapshots under 60 s. Record the real numbers in `docs/Progress.md`.
 - [ ] Document how to run each layer in `CLAUDE.md` (Build and test). No `CLAUDE.md` exists yet: create one, or put this in the README or `docs/`.
