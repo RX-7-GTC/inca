@@ -101,10 +101,10 @@ pub fn multicut_cursor() -> Option<egui::CustomCursorImage> {
     CURSOR.get_or_init(|| cursor_from_icon("multiCutCursor", 32, [5, 3])).clone()
 }
 
-/// Cursor for moving an already placed cut point.
+/// Cursor for moving an already placed cut point: pointer arrow with a small four-way glyph.
 pub fn move_point_cursor() -> Option<egui::CustomCursorImage> {
     static CURSOR: OnceLock<Option<egui::CustomCursorImage>> = OnceLock::new();
-    CURSOR.get_or_init(|| cursor_from_icon("move", 32, [16, 16])).clone()
+    CURSOR.get_or_init(|| cursor_from_icon("movePointCursor", 32, [3, 3])).clone()
 }
 
 /// A square icon button like the JS `.ib` (hover grey, blue-grey when on).
@@ -158,6 +158,14 @@ mod tests {
     #[test]
     fn multicut_cursor_is_a_valid_bitmap() {
         let c = multicut_cursor().expect("Multi-Cut cursor");
+        assert_eq!(c.size, [32, 32]);
+        assert_eq!(c.rgba.len(), 32 * 32 * 4);
+        assert!(c.rgba.chunks(4).any(|p| p[3] > 0), "cursor is fully transparent");
+    }
+
+    #[test]
+    fn move_point_cursor_is_a_valid_bitmap() {
+        let c = move_point_cursor().expect("move point cursor");
         assert_eq!(c.size, [32, 32]);
         assert_eq!(c.rgba.len(), 32 * 32 * 4);
         assert!(c.rgba.chunks(4).any(|p| p[3] > 0), "cursor is fully transparent");
