@@ -711,7 +711,7 @@ impl IncaApp {
                 app.script_log.clear();
             }
         }
-        if let Some(p) = std::env::args().nth(1).filter(|a| !a.starts_with('-')) {
+        if let Some(p) = std::env::args().nth(1).filter(|a| !a.starts_with('-') && !cfg!(test)) {
             app.open_path(std::path::Path::new(&p));
         }
         app.s.modified = false;
