@@ -513,7 +513,7 @@ pub fn build_wire_lines(pm: &PolyMesh) -> Vec<LineVertex> {
             for &(a, b) in &topo.edges {
                 let (na, nb) = edge_normals(&topo, &fnorm, a, b);
                 for &v in &[a, b] {
-                    wire.push(LineVertex { pos: to_f32(pm.v[v as usize]), color: col, normal: to_f32(na), normal_b: to_f32(nb) });
+                    wire.push(LineVertex { pos: to_f32(pm.v[v as usize]), color: col, normal: to_f32(na), normal_b: to_f32(nb), ..Default::default() });
                 }
             }
         }
@@ -530,11 +530,9 @@ fn mesh_wire_key(key: u64, soft_hard: bool) -> u64 {
     }
 }
 
-/// Dashes per soft edge in the Soft/Hard Edges display.
-const SOFT_EDGE_DASHES: usize = 4;
-
-/// Display > Polygons > Soft/Hard Edges: the mesh's wireframe with hard edges solid and soft
-/// edges dashed (Maya draws soft edges dotted). Same culling normals as `build_wire_lines`.
+/// Display > Polygons > Soft/Hard Edges: the mesh's wireframe, with soft edges marked for the
+/// line shader's screen-space stipple (hard edges stay solid). Same culling normals as
+/// `build_wire_lines`.
 pub fn soft_hard_wire(pm: &PolyMesh) -> Vec<LineVertex> {
     if pm.display_edges.is_some() {
         return build_wire_lines(pm);
@@ -550,11 +548,7 @@ pub fn soft_hard_wire(pm: &PolyMesh) -> Vec<LineVertex> {
         if hard[e] {
             push_line_n(&mut out, pa, pb, col, na, nb);
         } else {
-            // N dashes with N - 1 equal gaps between them
-            let parts = (2 * SOFT_EDGE_DASHES - 1) as f64;
-            for i in (0..2 * SOFT_EDGE_DASHES - 1).step_by(2) {
-                push_line_n(&mut out, pa.lerp(pb, i as f64 / parts), pa.lerp(pb, (i + 1) as f64 / parts), col, na, nb);
-            }
+            push_soft_line_n(&mut out, pa, pb, col, na, nb);
         }
     }
     out
@@ -599,8 +593,15 @@ fn push_line(out: &mut Vec<LineVertex>, a: DVec3, b: DVec3, c: [f32; 4]) {
 /// A line that participates in backface culling: `na`/`nb` are the normals of the (up to two)
 /// faces sharing the edge, as the JS `cullA`/`cullB`.
 fn push_line_n(out: &mut Vec<LineVertex>, a: DVec3, b: DVec3, c: [f32; 4], na: DVec3, nb: DVec3) {
-    out.push(LineVertex { pos: to_f32(a), color: c, normal: to_f32(na), normal_b: to_f32(nb) });
-    out.push(LineVertex { pos: to_f32(b), color: c, normal: to_f32(na), normal_b: to_f32(nb) });
+    out.push(LineVertex { pos: to_f32(a), color: c, normal: to_f32(na), normal_b: to_f32(nb), ..Default::default() });
+    out.push(LineVertex { pos: to_f32(b), color: c, normal: to_f32(na), normal_b: to_f32(nb), ..Default::default() });
+}
+
+/// A soft edge for the Soft/Hard Edges display: each vertex carries the other endpoint so the
+/// shader can project the edge and stipple it in screen space, anchored at both vertices.
+fn push_soft_line_n(out: &mut Vec<LineVertex>, a: DVec3, b: DVec3, c: [f32; 4], na: DVec3, nb: DVec3) {
+    out.push(LineVertex { pos: to_f32(a), color: c, normal: to_f32(na), normal_b: to_f32(nb), soft: 1.0, other: to_f32(b) });
+    out.push(LineVertex { pos: to_f32(b), color: c, normal: to_f32(na), normal_b: to_f32(nb), soft: 1.0, other: to_f32(a) });
 }
 
 /// The (up to two) face normals of one edge of a mesh, zero-filled when absent. Matches the
@@ -2855,36 +2856,37 @@ mod tests {
         }
     }
 
-    /// Soft/Hard Edges: hard edges are one solid line, soft edges SOFT_EDGE_DASHES dashes that
-    /// cover 4/7 of the edge, all with the edge's culling normals.
+    /// Soft/Hard Edges: hard edges are one solid line, soft ones carry their other endpoint for
+    /// the shader's screen-space stipple; both keep the edge's culling normals.
     #[test]
-    fn soft_hard_wire_dashes_only_soft_edges() {
+    fn soft_hard_wire_marks_only_soft_edges() {
         let gen = |ty: &str| inca_core::primitives::generate(ty, &serde_json::Map::new()).unwrap();
-        let lines = |pm: &PolyMesh| soft_hard_wire(pm).len() / 2;
-        // a cube is all hard: exactly its 12 edges, like the plain wire
+        // a cube is all hard: the same lines as the plain wire, none marked soft
         let cube = gen("polyCube");
-        assert_eq!(lines(&cube), 12);
-        assert_eq!(soft_hard_wire(&cube).len(), build_wire_lines(&cube).len());
-        // a sphere is all soft: every edge becomes dashes
+        let w = soft_hard_wire(&cube);
+        assert_eq!(w.len(), build_wire_lines(&cube).len());
+        assert!(w.iter().all(|v| v.soft == 0.0 && v.other == [0.0; 3]));
+        // a sphere is all soft: one line per edge, each vertex pointing at the other endpoint
         let sphere = gen("polySphere");
-        let n = sphere.topo().edges.len();
-        assert_eq!(lines(&sphere), n * SOFT_EDGE_DASHES);
-        // a cylinder mixes both, and the counts follow hard_edges
+        let topo = sphere.topo();
+        let w = soft_hard_wire(&sphere);
+        assert_eq!(w.len(), topo.edges.len() * 2);
+        for (e, &(a, b)) in topo.edges.iter().enumerate() {
+            assert_eq!(w[2 * e].soft, 1.0);
+            assert_eq!(w[2 * e].other, to_f32(sphere.v[b as usize]));
+            assert_eq!(w[2 * e + 1].soft, 1.0);
+            assert_eq!(w[2 * e + 1].other, to_f32(sphere.v[a as usize]));
+        }
+        // a cylinder mixes both, matching hard_edges edge for edge
         let cyl = gen("polyCylinder");
         let t = cyl.topo();
-        let hard = cyl.hard_edges(&t).iter().filter(|&&h| h).count();
-        let soft = t.edges.len() - hard;
-        assert!(hard > 0 && soft > 0);
-        assert_eq!(lines(&cyl), hard + soft * SOFT_EDGE_DASHES);
-        // the dashes of one soft edge lie on it and cover 4/7 of its length
-        let w = soft_hard_wire(&sphere);
-        let (a, b) = sphere.topo().edges[0];
-        let (pa, pb) = (sphere.v[a as usize], sphere.v[b as usize]);
-        let p = |i: usize| DVec3::new(w[i].pos[0] as f64, w[i].pos[1] as f64, w[i].pos[2] as f64);
-        let covered: f64 = (0..SOFT_EDGE_DASHES).map(|k| p(2 * k).distance(p(2 * k + 1))).sum();
-        assert!((covered / pa.distance(pb) - 4.0 / 7.0).abs() < 1e-5, "{covered}");
-        assert!(p(0).distance(pa) < 1e-5 && p(2 * SOFT_EDGE_DASHES - 1).distance(pb) < 1e-5);
-        assert!(w.iter().all(|v| v.normal != [0.0; 3]), "dashes keep the culling normals");
+        let hard = cyl.hard_edges(&t);
+        assert!(hard.iter().any(|&h| h) && hard.iter().any(|&h| !h));
+        let w = soft_hard_wire(&cyl);
+        for (e, &h) in hard.iter().enumerate() {
+            assert_eq!([w[2 * e].soft, w[2 * e + 1].soft], [if h { 0.0 } else { 1.0 }; 2]);
+        }
+        assert!(w.iter().all(|v| v.normal != [0.0; 3]), "the stipple keeps the culling normals");
     }
 
     /// Switching Soft/Hard Edges on or off, or softening the mesh, changes the GPU buffer key,

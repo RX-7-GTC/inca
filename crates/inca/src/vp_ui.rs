@@ -292,6 +292,9 @@ fn pane(app: &mut IncaApp, ui: &mut egui::Ui, frame: &mut eframe::Frame, idx: us
             let mut draws = viewport::build_draws(&app.s, &app.vps[idx], &cv, gpu, &mut app.smooth_cache, &live, &mut app.mesh_cache, soft, app.prefs.smooth_divisions, &app.overlay_softhard);
             draws.extend(crate::anim_extras::draws(&app.viz));
             let mut fu = viewport::frame_uniform(&app.s, &app.vps[idx], &cv, app.bg_mode);
+            // screen-space line stipple: the fragment's position is in physical pixels, while
+            // `cv.size` is in logical points
+            fu.render[2] = ppp;
             let mut sky_warning = None;
             if fu.sky[0] > 1.5 {
                 match viewport::sky_texture_file(&app.s, &app.vps[idx]) {

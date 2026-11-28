@@ -57,7 +57,8 @@ impl Default for MeshVertex {
 
 /// One line endpoint. `normal`/`normal_b` are the normals of up to two faces sharing the edge
 /// (the JS `cullA`/`cullB`), used to hide wires of faces turned away from the camera; zeros mean
-/// never culled.
+/// never culled. On a soft edge (`soft` 1) `other` is the other endpoint, so the line shader can
+/// project the edge and dot it in screen space.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
 pub struct LineVertex {
@@ -65,6 +66,8 @@ pub struct LineVertex {
     pub color: [f32; 4],
     pub normal: [f32; 3],
     pub normal_b: [f32; 3],
+    pub soft: f32,
+    pub other: [f32; 3],
 }
 
 /// One component-mode dot; drawn as a screen-space quad (instanced). `normal` is the owning
@@ -100,7 +103,8 @@ pub struct FrameUniform {
     pub bg_bottom: [f32; 4],
     pub mode: [f32; 4],
     pub post: [f32; 4],
-    /// x = tone mapping (0 none, 1 ACES, 2 AgX, 3 Neutral, 4 Linear), y = transparent background
+    /// x = tone mapping (0 none, 1 ACES, 2 AgX, 3 Neutral, 4 Linear), y = transparent background,
+    /// z = pixels per point (screen-space line stipple)
     pub render: [f32; 4],
     /// x = sky present (All lighting), y = show background, z = tan(fov_y/2), w = aspect
     pub sky: [f32; 4],
@@ -647,7 +651,7 @@ impl Gpu {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("inca"), bind_group_layouts: &[Some(&frame_bgl), Some(&draw_bgl), Some(&tex_bgl), Some(&shadow_bgl)], immediate_size: 0 });
         let mesh_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2, 4 => Float32x2, 5 => Float32x3, 6 => Float32x4, 7 => Float32x4, 8 => Float32x2, 9 => Float32x2, 10 => Float32x2, 11 => Float32x2, 12 => Float32x2, 13 => Float32x2, 14 => Float32];
-        let line_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x3, 3 => Float32x3];
+        let line_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x3, 3 => Float32x3, 4 => Float32, 5 => Float32x3];
         let point_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x3];
         let ms = wgpu::MultisampleState { count: msaa, mask: !0, alpha_to_coverage_enabled: false };
         let depth = |write: bool, compare: wgpu::CompareFunction, bias: wgpu::DepthBiasState| {

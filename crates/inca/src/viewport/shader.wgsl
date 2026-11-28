@@ -766,10 +766,17 @@ struct LineIn {
     @location(1) color: vec4<f32>,
     @location(2) normal: vec3<f32>,
     @location(3) normal_b: vec3<f32>,
+    @location(4) soft: f32,
+    @location(5) other: vec3<f32>,
 };
 struct LineOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) color: vec4<f32>,
+    // the edge's screen-space endpoints in pixels, flat so every fragment of the edge uses the
+    // same span (derivatives of a 1px line varying are unstable and made the dots drift)
+    @location(1) @interpolate(flat) sa: vec2<f32>,
+    @location(2) @interpolate(flat) sb: vec2<f32>,
+    @location(3) @interpolate(flat) soft: f32,
 };
 
 @vertex
@@ -789,10 +796,38 @@ fn vs_line(v: LineIn) -> LineOut {
     }
     o.clip = clip;
     o.color = mix(v.color, vec4(draw.tint.rgb, v.color.a), draw.tint.a);
+    o.sa = vec2<f32>(0.0);
+    o.sb = vec2<f32>(0.0);
+    o.soft = v.soft;
+    if (v.soft > 0.5) {
+        let size = max(frame.post.zw, vec2(1.0));
+        let ppp = max(frame.render.z, 1.0);
+        let ca = draw.mvp * vec4(v.pos, 1.0);
+        let cb = draw.mvp * vec4(v.other, 1.0);
+        let pa = ca.xy / max(ca.w, 1e-6);
+        let pb = cb.xy / max(cb.w, 1e-6);
+        o.sa = vec2(pa.x * 0.5 + 0.5, 0.5 - pa.y * 0.5) * size * ppp;
+        o.sb = vec2(pb.x * 0.5 + 0.5, 0.5 - pb.y * 0.5) * size * ppp;
+    }
     return o;
 }
 
+// Soft edges are dotted in screen space, like Maya: the edge is split into a whole number of
+// screen-space steps, with a dash at each vertex, so a junction always gets a "+" and zooming
+// in adds dashes instead of stretching them.
+const SOFT_EDGE_PERIOD: f32 = 5.0;
+const SOFT_EDGE_DOT: f32 = 2.0;
+
 @fragment
 fn fs_line(i: LineOut) -> @location(0) vec4<f32> {
+    if (i.soft > 0.5) {
+        let d = i.sb - i.sa;
+        let span = max(length(d), 1.0);
+        let step = span / max(round(span / SOFT_EDGE_PERIOD), 1.0);
+        let s = clamp(dot(i.clip.xy - i.sa, d) / span, 0.0, span);
+        if (abs(s - round(s / step) * step) > SOFT_EDGE_DOT * 0.5) {
+            discard;
+        }
+    }
     return i.color;
 }
