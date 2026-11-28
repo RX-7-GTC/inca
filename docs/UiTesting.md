@@ -102,22 +102,37 @@ Exit criteria: S3, S4 and S7 pass; the skip list is under 10% of `ACTIONS`; runt
 - S4: ids come from `menus::common`/`set_menus`, `toolbar::default_shelves`, and `actions::hotkey` (swept over `Key::ALL` x 8 modifier combos, with and without playback), plus 3 tool-only hotkeys added by hand. No new pub items were needed in `menus.rs` or `toolbar.rs`.
 - S7: 5 MEL ops via `run_mel`; undo and redo via `app.action("undo")` / `app.action("redo")`; hash asserted at every step.
 - `scene_hash()` is `#[doc(hidden)] pub fn` in `scene.rs`, with no cargo feature. It hashes `serialize()` with sorted keys. It excludes `node.rev` and `idCounter` (undo does not rewind `idCounter`).
-- Tests build `IncaApp` through `Harness::builder().build_eframe` (`cc.storage` None: no real prefs or autosave touched). `IncaApp::new` no longer opens argv[1] under `cfg!(test)`.
+- Tests build `IncaApp` through `Harness::builder().build_eframe` (`cc.storage` None: no real prefs or autosave touched). The argv[1] guard was removed in Phase 2 (see Phase 2 findings).
 - No app bugs found.
 
 ## Phase 2: Three raw kittest tests, size S
 
 Goal: learn the real kittest API on Inca before building any abstraction. Copy-paste is allowed here.
 
-- [ ] First: add `src/lib.rs` so the tests can import `IncaApp` (see Files). Then land injectable paths (`AppPaths`, see Prereqs) so no test writes to the real user folders.
-- [ ] `s01_boot_smoke`: 10 frames, no panic. The menu bar, outliner, channel box and timeline are found by label.
-- [ ] `s05_menu_extrude_one_undo`: create a cube, select a face, click Mesh > Extrude. The script editor echo has `polyExtrudeFacet`, then one Ctrl+Z restores `scene_hash`.
-- [ ] `s19_viewport_click_selects`: a fixed camera and a 1280x800 window. Click the screen centre over the cube and the cube is selected; click a corner and nothing is selected. The pixel is hard-coded for now.
-- [ ] Write down every repeated pattern: setup, the temp dirs, finding menus, reading the echo, the undo check, pixel picking.
+- [x] First: add `src/lib.rs` so the tests can import `IncaApp` (see Files). Then land injectable paths (`AppPaths`, see Prereqs) so no test writes to the real user folders. Done (see findings).
+- [x] `s01_boot_smoke`: 10 frames, no panic. The menu bar is found by label; outliner, channel box and timeline are not label-findable, so s01 does not check them by label (see findings). Done.
+- [x] `s05_menu_extrude_one_undo`: create a cube, select a face, click Edit Mesh > Extrude. The script editor echo has `polyExtrudeFacet`, then one Ctrl+Z restores `scene_hash`. Done.
+- [x] `s19_viewport_click_selects`: the default camera (not fixed yet) and a 1280x800 window. Click the screen centre over the cube and the cube is selected; click a corner and nothing is selected. The pixel is hard-coded for now. Done.
+- [x] Write down every repeated pattern: setup, the temp dirs, finding menus, reading the echo, the undo check, pixel picking. Done (see Phase 3 notes).
 
-Files: `crates/inca/tests/ui_smoke.rs`, `crates/inca/src/lib.rs` (new, `pub mod` lines), `crates/inca/src/main.rs` (keeps `main()`, `icon()` and the `windows_subsystem` attribute; uses `inca::...`), `crates/inca/src/app.rs` (constructor needs, see Prereqs). Alternative to `lib.rs`: in-bin test modules.
+Files: `crates/inca/tests/ui_smoke.rs`, `crates/inca/tests/ui_spike.rs` (moved from `src/ui_spike.rs`), `crates/inca/src/lib.rs` (new, `pub mod` lines), `crates/inca/src/main.rs` (keeps `main()`, `icon()` and the `windows_subsystem` attribute; uses `inca::...`), `crates/inca/src/app.rs` (`AppPaths`, `IncaApp::with_paths`).
 
 Exit criteria: all 3 tests pass on Windows locally and in CI on all 3 OSes.
+
+### Phase 2 findings (done)
+
+- Not verified: CI on all 3 OSes. There is no CI run; the 3 tests pass on Windows locally only. The exit criterion stays open until a CI run passes.
+- Lib target: `crates/inca/src/lib.rs` has the `pub mod` lines. `main.rs` is a thin bin (`main()`, `icon()`, `windows_subsystem`) that uses `inca::...`.
+- `AppPaths { documents_root, open_arg }` is in `app.rs`, with `from_env()` and `temp(dir)`. `IncaApp::new(cc)` calls `IncaApp::with_paths(cc, AppPaths::from_env())`. `project::documents()` is removed. `default_dir`, the open-project window, autosave, playblast and render view dirs use `app.paths.documents_root`.
+- The `!cfg!(test)` argv guard is removed: it cannot work for integration tests.
+- Still outside `AppPaths`: the final path from native rfd dialogs (`windows.rs` script load/save, `render_view.rs:221`, `actions.rs` open/save). Only their start dir is routed. Path injection is needed before S29-S32 (Phase 7).
+- `INCA_TEST` and `INCA_SHOT` are unchanged. Tests must not set them. eframe persistence is untouched; the harness has `cc.storage` None.
+- Tests: `tests/ui_smoke.rs` has `s01_boot_smoke`, `s05_menu_extrude_one_undo`, `s19_viewport_click_selects`. `tests/ui_spike.rs` was moved from `src/ui_spike.rs`; it boots 10 frames with and without `.wgpu()`. Timing: ui_smoke 0.04-0.07 s; spike about 3 s.
+- Menus: Extrude is under "Edit Mesh" in the Modeling menu set. The Mesh menu has no Extrude. Labels carry hotkey text ("Extrude Ctrl+E", "Extract "), so match with `get_by_label_contains`.
+- Picking is CPU-side and works without `.wgpu()`, so the light harness is enough. The viewport pixel comes from `vps[0].rect` (922x539 at 1280x800). The camera is the default perspective, not fixed; Phase 6 `world_to_screen` is still needed.
+- AccessKit: only buttons expose `label` (menu bar, Edit Mesh, tabs, menu items). Plain labels expose text as `value`, and Label + TextRun make duplicate nodes, so `query_by_value` panics: use `query_all_by_value`. Not findable by label: outliner, channel box, timeline, viewport, toolbox/shelf icons (Unknown role), outliner search box. The outliner is closed by default without storage (`show_outliner` false): open it via Windows > Outliner. The label "Edit" repeats (menu and outliner menu), so `query_by_label` panics.
+- kittest: `step()` runs one frame per queued event (plus one if none). `node.click()` only queues hover, press and release, so always `step()` after it. Menu popups need 2 steps after each click. Read `label()` and `role()` with `use kittest::NodeT` and `.accesskit_node()`. `state()` and `state_mut()` give the app. `Modifiers::COMMAND` works as Ctrl. Pointer API: `hover_at`, `drag_at`, `drop_at` (`drop_at` also sends PointerGone).
+- A failed `get_by_*` prints the whole AccessKit tree (~287 KB).
 
 ## Phase 3: Extract `IncaHarness` and the helpers, size M
 
@@ -127,11 +142,11 @@ Goal: a small API that turns each later test into a few lines. Extract only what
 // crates/inca/tests/support/mod.rs
 pub struct IncaHarness { /* kittest Harness<IncaApp>, TempDir */ }
 impl IncaHarness {
-    pub fn new() -> Self;                                  // temp dirs, 1280x800, fixed camera, AccessKit on
+    pub fn new() -> Self;                                  // temp dirs, 1280x800, camera (default today; fixed in Phase 6), AccessKit on
     pub fn with_mel(src: &str) -> Self;                    // new() + setup MEL, no echo checks
     pub fn step(&mut self, frames: usize);
     pub fn run_mel(&mut self, src: &str) -> Result<(), String>;
-    pub fn menu(&mut self, top: &str, item: &str);         // also nested: "Mesh>Extrude"
+    pub fn menu(&mut self, top: &str, item: &str);         // also nested: "Edit Mesh>Extrude" (label match by contains)
     pub fn option_box(&mut self, action_id: &str);         // opens the box from options.rs SPECS
     pub fn click_label(&mut self, label: &str);
     pub fn type_into(&mut self, label: &str, text: &str);
@@ -151,6 +166,15 @@ pub fn assert_one_undo(h: &mut IncaHarness, f: impl FnOnce(&mut IncaHarness));
 - [ ] Move the Phase 2 tests onto the API. They should get shorter.
 - [ ] `assert_one_undo` checks that undo depth grows by exactly 1 and that one undo restores `scene_hash`.
 - [ ] When an item is not found, the panic message lists the nearby labels.
+
+Notes from Phase 2 (see its findings for the facts):
+- Menu items match with `get_by_label_contains` (labels carry hotkey text). `menu` clicks the top label, steps 2, clicks the item, steps 2.
+- Use `query_all_by_label` or scope the query for "Edit": it repeats, and `query_by_label` panics.
+- Use `query_all_by_value` for plain labels. Only buttons have usable `label`s.
+- `new()` opens the outliner via Windows > Outliner, because it is closed by default.
+- The nearby-labels message lists labels and values near the miss. It must not dump the AccessKit tree (~287 KB).
+- Copied 3x each in Phase 2 (extract these): setup (unique temp dir, `AppPaths::temp`, `Harness::builder().with_size(1280x800).build_eframe`); menu click; cube and selection setup via `state_mut().exec_mel`, `set_comp_mode`, `select -r`; echo check on `script_log` (`MsgKind::Echo`); undo check; viewport pick via `vps[0].rect` with hover/drag/drop; `step()` before and after state changes.
+- The temp dir needs a Drop guard. A panic skips `remove_dir_all`.
 
 Files: `crates/inca/tests/support/mod.rs`, `crates/inca/tests/ui_smoke.rs`.
 
@@ -321,13 +345,13 @@ Exit criteria: CI is green on 3 OSes and has no flakes over a week.
 
 ## Prereqs in app code
 
-- **Injectable paths.** An `AppPaths` struct (or similar) for prefs, autosave, crash logs and file logs. Tests pass a temp dir. Today's real paths are listed in Phase 0 findings.
-- **No native file dialogs in tests.** Open and save take a path when one is given.
+- **Injectable paths.** An `AppPaths` struct (or similar) for prefs, autosave, crash logs and file logs. Done in Phase 2 for the documents root and the open arg (`AppPaths`). eframe persistence is untouched, but the harness never saves it (`cc.storage` None).
+- **No native file dialogs in tests.** Open and save take a path when one is given. Not done: only the dialog's start dir is routed; the final path still comes from the native dialog (Phase 2 findings).
 - **Injectable clock** for `autosave_tick` (S31).
 - **AccessKit labels** for icon-only buttons (shelves, toolbar, viewport toolbar): use `widget_info` or hover text that kittest can query. None is used in the app yet.
 - **Fixed camera and window size.** A camera preset and viewport rect that tests can set and read.
 - **Test access to state.** Read the selection, undo depth, echo log and camera. Use `pub(crate)` plus a `test-support` feature only if integration tests can't reach them. Otherwise keep them `#[cfg(test)]`.
-- **`IncaApp` constructor.** `IncaApp::new(cc)` already works with the harness (`cc.storage` is None). Still needed: the file path must be a parameter. Today `IncaApp::new` opens `std::env::args().nth(1)`, which under `cargo test <filter>` is the filter. It also reads `INCA_TEST` and `INCA_SHOT`.
+- **`IncaApp` constructor.** Done in Phase 2: `IncaApp::new(cc)` calls `with_paths(cc, AppPaths::from_env())`, and the argv guard is removed. `INCA_TEST` and `INCA_SHOT` are still read from the env, so tests must not set them.
 
 ## Risks and fallbacks
 
@@ -342,3 +366,40 @@ Exit criteria: CI is green on 3 OSes and has no flakes over a week.
 | Monkey triggers quit, dialogs or file I/O | Block-list commands and inject paths. |
 | CI Windows/macOS behave differently (keys, modifiers) | Use egui `Modifiers::COMMAND` rather than CTRL in helpers. |
 | winit claims (one event loop, main thread) are wrong | Doesn't change the plan; kittest needs no window. Verify in spike for the `test_hook.rs` step only. |
+
+## Handover
+
+Status:
+- Phases 0, 1 and 2 are done. Phase 2's exit criterion "pass in CI on all 3 OSes" is not verified: there is no CI run yet, and the tests pass on Windows locally only.
+- Next: Phase 3. Extract `IncaHarness` into `crates/inca/tests/support/mod.rs` from the repeated patterns listed in Phase 3 notes. Move the `ui_smoke.rs` tests onto it, keep each under 15 lines, add the nearby-labels panic message and a Drop guard for the temp dir. Then Phase 4 and later.
+
+Repo state:
+- Lib target and `AppPaths` exist. `IncaApp::with_paths(cc, AppPaths::temp(dir))` is the test constructor.
+- L1 tests: `#[cfg(test)] mod tests` in `crates/inca/src/actions.rs` (s03, s04, s07). `Scene::scene_hash()` is in `inca-core` `scene.rs`.
+- L2 tests: `crates/inca/tests/ui_smoke.rs` (s01, s05, s19) and `crates/inca/tests/ui_spike.rs`.
+
+How to run:
+- If there is no PowerShell tool, run from Git Bash with `powershell.exe -NoProfile -Command "cargo test -p inca --test ui_smoke"`. Never call cargo directly from bash: Git Bash's link.exe breaks the MSVC build.
+- Whole suite: `cargo test -p inca -p inca-core`.
+- Clippy: `cargo clippy -p inca -p inca-core --tests`. About 11 warnings already exist (hypershade, panels, scripting, test_hook, theme, viewport/mod, windows); none are in test code.
+- Do not run `cargo fmt`.
+- Some working copies are CRLF (`core.autocrlf=true`; `app.rs`, `project.rs`, `actions.rs`). Preserve line endings.
+
+Working rules:
+- Delegate each task to a subagent with an explicit model and effort: docs and mechanical edits to haiku at medium, code to sonnet at high.
+- Review the diff and run the cheapest test that proves the change.
+- Commit only when the user asks, via the /commit skill, as the user with no Claude trailer or co-author. Subjects are imperative, sentence case, no prefix.
+- After each phase, tick its boxes and add a "Phase N findings (done)" subsection.
+
+Open items and known gaps:
+- CI has never run the new tests (3 OSes; wgpu adapter availability is unchecked).
+- No `deny.toml` and no cargo-deny CI step. No `CLAUDE.md`. No clippy baseline file.
+- S3 covers only the 139 scripted ids. The 207 UI built-in ids need Phase 4 UI coverage.
+- Native rfd file dialogs still pick their own final path. Injection is needed before Phase 7 S29-S32.
+- No crash-recovery loader exists, so S31 is blocked. There is no autosave clock injection.
+- Panels (outliner, channel box, timeline, viewport, shelf icons) have no AccessKit labels. Add `widget_info` in Phase 3 or 4.
+- s19 uses the default camera and the viewport rect, not a fixed camera.
+- The roadmap's "Mesh > Extrude" is really "Edit Mesh > Extrude".
+- Line numbers in this doc (e.g. `actions.rs:412`, `panels.rs:95`) predate the Phase 1-2 edits and may have drifted.
+
+Gotchas for kittest in this repo: see Phase 2 findings.
