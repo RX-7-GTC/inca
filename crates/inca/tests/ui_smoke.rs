@@ -1,101 +1,51 @@
-//! Phase 2: three raw kittest tests on IncaApp. Copy-paste between tests is deliberate (rule of three).
-use egui::{Key, Modifiers};
-use egui_kittest::kittest::Queryable;
-use inca::app::{AppPaths, IncaApp};
-use inca_core::scene::{CompMode, MsgKind};
+//! Phase 3: the Phase 2 smoke tests, now on `IncaHarness`.
+mod support;
+use egui::{vec2, Pos2};
+use inca_core::scene::CompMode;
+use support::{assert_one_undo, IncaHarness};
 
 #[test]
 fn s01_boot_smoke() {
-    let dir = std::env::temp_dir().join(format!("inca-test-{}-s01", std::process::id()));
-    let paths = AppPaths::temp(&dir);
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|cc| IncaApp::with_paths(cc, paths));
-    for _ in 0..10 {
-        h.step();
-    }
+    let mut h = IncaHarness::new();
+    h.step(10);
     // The menu bar buttons have AccessKit labels; most other panels do not (no widget_info in the app).
     for l in ["File", "Edit", "Create", "Select", "Modify", "Display", "Windows", "Help"] {
-        assert!(h.query_all_by_label(l).next().is_some(), "menu bar: no '{l}'");
+        assert!(h.has_label(l), "menu bar: no '{l}'");
     }
-    // Channel box: no label on the panel, but its heading is a Label whose text is the node value.
-    assert!(h.query_all_by_value("Channel Box / Layer Editor").next().is_some(), "channel box heading"); // Label + its TextRun child both match
-    // Timeline: no labels at all, only unlabelled spin buttons (start 1, range end 120, ...).
-    assert!(h.query_all_by_value("120.0").next().is_some(), "timeline range end field");
-    // Outliner: hidden by default (no storage), so open it from Windows > Outliner.
+    assert!(h.has_value("Channel Box / Layer Editor"), "channel box heading (a Label, so a value)");
+    assert!(h.has_value("120.0"), "timeline range end field (no labels there)");
     // The main menu bar and the channel box each have an Edit menu; the outliner adds a third once opened.
-    let edits = h.query_all_by_label("Edit").count();
-    assert_eq!(edits, 2, "outliner is closed: only the menu bar's and the channel box's Edit");
-    h.get_by_label("Windows").click();
-    h.step();
-    h.step();
-    h.get_by_label_contains("Outliner").click();
-    h.step();
-    h.step();
-    assert!(h.state().show_outliner, "Windows > Outliner opened the outliner");
-    // The outliner has its own Edit menu; its other widgets (search box, rows) have no label.
-    assert_eq!(h.query_all_by_label("Edit").count(), edits + 1, "outliner's own Edit menu");
-    let _ = std::fs::remove_dir_all(&dir);
+    let edits = h.count_label("Edit");
+    assert_eq!(edits, 2, "outliner is closed by default: only the menu bar's and the channel box's Edit");
+    h.menu("Windows", "Outliner");
+    assert!(h.app().show_outliner, "Windows > Outliner opened the outliner");
+    assert_eq!(h.count_label("Edit"), edits + 1, "outliner's own Edit menu");
 }
 
 #[test]
 fn s05_menu_extrude_one_undo() {
-    let dir = std::env::temp_dir().join(format!("inca-test-{}-s05", std::process::id()));
-    let paths = AppPaths::temp(&dir);
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|cc| IncaApp::with_paths(cc, paths));
-    h.step();
-    {
-        let app = h.state_mut();
-        app.exec_mel("polyCube;", false).unwrap();
-        app.set_comp_mode(Some(CompMode::Face));
-        app.exec_mel("select -r pCube1.f[0];", false).unwrap();
-        assert_eq!(app.s.comp_mode, Some(CompMode::Face));
-    }
-    h.step();
-    let (hash0, depth0) = (h.state().s.scene_hash(), h.state().s.undo_stack.len());
-    // Extrude lives in "Edit Mesh" (Modeling menu set), not "Mesh". Item labels carry the hotkey: "Extrude Ctrl+E".
-    h.get_by_label("Edit Mesh").click();
-    h.step();
-    h.step();
-    h.get_by_label_contains("Extrude").click();
-    h.step();
-    h.step();
-    let app = h.state();
-    assert!(app.script_log.iter().any(|(k, l)| *k == MsgKind::Echo && l.contains("polyExtrudeFacet")), "echo: {:?}", app.script_log);
-    assert_ne!(app.s.scene_hash(), hash0, "extrude changed the scene");
-    assert_eq!(app.s.undo_stack.len(), depth0 + 1, "one undo step");
-    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
-    h.step();
-    h.step();
-    assert_eq!(h.state().s.scene_hash(), hash0, "one Ctrl+Z restores the scene");
-    assert_eq!(h.state().s.undo_stack.len(), depth0);
-    let _ = std::fs::remove_dir_all(&dir);
+    let mut h = IncaHarness::with_mel("polyCube;");
+    h.app_mut().set_comp_mode(Some(CompMode::Face));
+    h.run_mel("select -r pCube1.f[0];").expect("select face 0");
+    h.step(1);
+    assert_eq!(h.app().s.comp_mode, Some(CompMode::Face));
+    // Extrude lives in "Edit Mesh" (Modeling menu set), not "Mesh".
+    assert_one_undo(&mut h, |h| {
+        h.menu("Edit Mesh", "Extrude");
+        assert!(h.last_echo().is_some_and(|e| e.contains("polyExtrudeFacet")), "echo: {:?}", h.last_echo());
+    });
 }
 
 #[test]
 fn s19_viewport_click_selects() {
-    let dir = std::env::temp_dir().join(format!("inca-test-{}-s19", std::process::id()));
-    let paths = AppPaths::temp(&dir);
-    // No .wgpu(): the viewport shows the grey placeholder but picking is CPU-side and still works.
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|cc| IncaApp::with_paths(cc, paths));
-    h.step();
-    h.state_mut().exec_mel("polyCube;", false).unwrap();
-    h.state_mut().exec_mel("select -cl;", false).unwrap();
-    h.step();
+    let mut h = IncaHarness::with_mel("polyCube; select -cl;");
     // Default persp camera looks at the origin; the pixels come from the viewport's own rect (922x539 at 1280x800).
-    let rect = h.state().vps[0].rect;
-    let (centre, corner) = (rect.center(), rect.min + egui::vec2(20.0, 20.0));
-    let click = |h: &mut egui_kittest::Harness<'_, IncaApp>, pos: egui::Pos2| {
-        h.hover_at(pos);
-        h.drag_at(pos);
-        h.drop_at(pos);
-        h.step();
-        h.step();
-    };
-    click(&mut h, corner);
-    assert!(h.state().s.sel.is_empty(), "a corner click selects nothing");
-    click(&mut h, centre);
-    let app = h.state();
-    assert_eq!(app.s.sel.iter().map(|i| app.s.name_of(i)).collect::<Vec<_>>(), ["pCube1"], "centre click picks the cube");
-    click(&mut h, corner);
-    assert!(h.state().s.sel.is_empty(), "a corner click clears the selection");
-    let _ = std::fs::remove_dir_all(&dir);
+    let rect = h.viewport_rect();
+    let (centre, corner): (Pos2, Pos2) = (rect.center(), rect.min + vec2(20.0, 20.0));
+    h.click_at(corner);
+    assert!(h.selection().is_empty(), "a corner click selects nothing");
+    h.click_at(centre);
+    assert_eq!(h.selection(), ["pCube1"], "centre click picks the cube");
+    h.click_at(corner);
+    assert!(h.selection().is_empty(), "a corner click clears the selection");
 }
