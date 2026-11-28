@@ -163,9 +163,9 @@ impl IncaHarness {
 pub fn assert_one_undo(h: &mut IncaHarness, f: impl FnOnce(&mut IncaHarness));
 ```
 
-- [ ] Move the Phase 2 tests onto the API. They should get shorter.
-- [ ] `assert_one_undo` checks that undo depth grows by exactly 1 and that one undo restores `scene_hash`.
-- [ ] When an item is not found, the panic message lists the nearby labels.
+- [x] Move the Phase 2 tests onto the API. They should get shorter. Done.
+- [x] `assert_one_undo` checks that undo depth grows by exactly 1 and that one undo restores `scene_hash`. Done.
+- [x] When an item is not found, the panic message lists the nearby labels. Done.
 
 Notes from Phase 2 (see its findings for the facts):
 - Menu items match with `get_by_label_contains` (labels carry hotkey text). `menu` clicks the top label, steps 2, clicks the item, steps 2.
@@ -179,6 +179,17 @@ Notes from Phase 2 (see its findings for the facts):
 Files: `crates/inca/tests/support/mod.rs`, `crates/inca/tests/ui_smoke.rs`.
 
 Exit criteria: each Phase 2 test is under 15 lines; the helpers have no `unwrap` without a message.
+
+### Phase 3 findings (done)
+
+- `crates/inca/tests/support/mod.rs` has `IncaHarness` (wraps `Harness<'static, IncaApp>` plus a Drop guard that removes the temp dir, also on panic) and `assert_one_undo`. Test files declare `mod support;`. The module has `#![allow(dead_code)]`.
+- Helpers: `new`, `with_mel`, `step(n)`, `run_mel` (`exec_mel(src, false)`, error is `String`), `menu(top, item)` (item may be `A>B`), `click_label`, `hotkey`, `click_at(Pos2)`, `viewport_rect`, `last_echo`, `undo`, `redo`, `undo_depth`, `scene_hash`, `selection` (node names), `app`, `app_mut`. Added for s01: `has_label`, `has_value`, `count_label`.
+- `new()`: temp dir is `inca-test-<pid>-<counter>` (atomic counter, so parallel tests in one binary do not collide), 1280x800, no `.wgpu()`, one frame stepped.
+- `menu`: top is an exact label match (first node if the label repeats); each item part is a label-contains match and panics if it is ambiguous. `redo` is Ctrl+Y (`actions::hotkey` also binds Ctrl+Shift+Z); both use `Modifiers::COMMAND`.
+- A miss panics with up to 20 labels and values (those containing the query first), read through `accesskit_node()`. It does not dump the tree. Checked with a throwaway test (not kept): the message is about 25 lines.
+- Left out (not repeated 3x yet): `option_box`, `type_into`, `vp`, `monkey`.
+- Deviation: `new()` does not open the outliner. s01 asserts that it is closed by default, so it opens it with `menu("Windows", "Outliner")`. No `open_outliner()` helper; add one when a second test needs it.
+- Tests: bodies are `s01` 12 lines, `s05` 10, `s19` 10. `s05` checks the echo inside the `assert_one_undo` closure, so it checks the last echo, not any echo. ui_smoke runs in 0.05 s. Clippy: no new warnings.
 
 ## Phase 4: P0 smoke, size S
 
@@ -370,13 +381,13 @@ Exit criteria: CI is green on 3 OSes and has no flakes over a week.
 ## Handover
 
 Status:
-- Phases 0, 1 and 2 are done. Phase 2's exit criterion "pass in CI on all 3 OSes" is not verified: there is no CI run yet, and the tests pass on Windows locally only.
-- Next: Phase 3. Extract `IncaHarness` into `crates/inca/tests/support/mod.rs` from the repeated patterns listed in Phase 3 notes. Move the `ui_smoke.rs` tests onto it, keep each under 15 lines, add the nearby-labels panic message and a Drop guard for the temp dir. Then Phase 4 and later.
+- Phases 0, 1, 2 and 3 are done. Phase 2's exit criterion "pass in CI on all 3 OSes" is not verified: there is no CI run yet, and the tests pass on Windows locally only.
+- Next: Phase 4 (P0 smoke), written on `IncaHarness`. Add `option_box`, `type_into`, `vp` or `monkey` only when a phase needs them (see Phase 3 findings).
 
 Repo state:
-- Lib target and `AppPaths` exist. `IncaApp::with_paths(cc, AppPaths::temp(dir))` is the test constructor.
+- Lib target and `AppPaths` exist. `IncaHarness::new()` in `crates/inca/tests/support/mod.rs` is the test constructor (it calls `IncaApp::with_paths(cc, AppPaths::temp(dir))`).
 - L1 tests: `#[cfg(test)] mod tests` in `crates/inca/src/actions.rs` (s03, s04, s07). `Scene::scene_hash()` is in `inca-core` `scene.rs`.
-- L2 tests: `crates/inca/tests/ui_smoke.rs` (s01, s05, s19) and `crates/inca/tests/ui_spike.rs`.
+- L2 tests: `crates/inca/tests/ui_smoke.rs` (s01, s05, s19, on `IncaHarness`) and `crates/inca/tests/ui_spike.rs` (raw kittest).
 
 How to run:
 - If there is no PowerShell tool, run from Git Bash with `powershell.exe -NoProfile -Command "cargo test -p inca --test ui_smoke"`. Never call cargo directly from bash: Git Bash's link.exe breaks the MSVC build.
