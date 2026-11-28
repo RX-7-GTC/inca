@@ -26,6 +26,8 @@ mod render_view;
 mod rig_tools;
 mod scripting;
 mod test_hook;
+#[cfg(test)]
+mod ui_spike;
 mod theme;
 mod timeline;
 mod toolbar;
