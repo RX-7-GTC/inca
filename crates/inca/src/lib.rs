@@ -25,8 +25,6 @@ pub mod render_view;
 pub mod rig_tools;
 pub mod scripting;
 pub mod test_hook;
-#[cfg(test)]
-mod ui_spike;
 pub mod theme;
 pub mod timeline;
 pub mod toolbar;
