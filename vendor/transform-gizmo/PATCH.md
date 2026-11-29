@@ -36,8 +36,9 @@ behaviour:
   stretch a plane across the viewport.
 - `GizmoVisuals::shaft_width` draws the translate shafts thinner than `stroke_width` (Inca's
   Move tool: 1 px, like Maya) without changing handle sizes, arrow lengths or the pick distance.
-- Idle plane handles are drawn at 60 % opacity, like Maya's see-through plane squares, even
-  when the axis lines are fully opaque (Inca's Move tool sets the inactive alpha to 1).
+- Idle plane handles are drawn at 20 % opacity with a 1 px outline in the plane's axis colour,
+  like Maya's see-through plane squares, even when the axis lines are fully opaque (Inca's Move
+  tool sets the inactive alpha to 1).
 
 `src/subgizmo/rotation.rs`, `src/subgizmo/scale.rs` and `src/subgizmo/arcball.rs` contain the patches. `src/shape.rs` only marks the two shape
 helpers that are no longer used by the rotation code as `#[allow(dead_code)]`.

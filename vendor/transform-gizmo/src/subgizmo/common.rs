@@ -424,7 +424,7 @@ pub(crate) fn draw_gizmo_cone(
 }
 
 /// Overall opacity of an idle plane handle.
-const PLANE_REST_ALPHA: f32 = 0.6;
+const PLANE_REST_ALPHA: f32 = 0.2;
 
 pub(crate) fn draw_plane(
     config: &PreparedGizmoConfig,
@@ -437,10 +437,12 @@ pub(crate) fn draw_plane(
         return GizmoDrawData::default();
     }
 
-    // Maya's plane handles are see-through at rest, even when the axis lines are opaque: scale
-    // the inactive alpha (already in `gizmo_color`) so the plane ends up at PLANE_REST_ALPHA
+    // Maya's plane handles are see-through at rest with a solid outline in the plane's axis
+    // colour; scale the inactive alpha (already in `gizmo_color`) so the fill ends up at
+    // PLANE_REST_ALPHA, and keep the 1 px wireframe opaque.
     let rest_alpha = if focused { 1.0 } else { (PLANE_REST_ALPHA / config.visuals.inactive_alpha.max(1e-3)).min(1.0) };
     let color = gizmo_color(config, focused, direction).gamma_multiply(opacity as f32 * rest_alpha);
+    let outline = gizmo_color_solid(config, focused, direction).gamma_multiply(opacity as f32);
 
     let transform = if config.local_space() {
         DMat4::from_rotation_translation(config.rotation, config.translation)
@@ -493,6 +495,11 @@ pub(crate) fn draw_plane(
             )
             .into(),
     );
+    // The outline goes on top of the fill: epaint's polygon stroke can be covered by the fill
+    // when it is only one pixel wide.
+    let mut edge = corners.to_vec();
+    edge.push(corners[0]);
+    draw_data = draw_data.add(shape_builder.polyline(&edge, (1.0, outline)).into());
     draw_data
 }
 

@@ -16,6 +16,10 @@ use transform_gizmo_egui::prelude::*;
 /// Base on-screen manipulator size at settings scale 1.0. Maya's default reads a little larger
 /// than transform-gizmo's 75 px, while the user-facing size value stays 1.0.
 const MANIP_SIZE: f32 = 115.0;
+/// Stroke width used for the manipulator's pick distance and non-Move tools.
+const MANIP_STROKE: f32 = 3.0;
+/// Move cone height in points; matches transform-gizmo's capped `cone_size_px` for a full arrow.
+const MOVE_CONE_HEIGHT: f32 = 20.0;
 /// Hover colour for manipulator handles: a pale yellow that stays distinct from the selected one.
 const MANIP_HOVER: Color32 = Color32::from_rgb(255, 245, 170);
 /// Colour of the remembered / active handle.
@@ -1697,36 +1701,28 @@ fn screen_axes(pivot: DVec3, rot: DQuat, cv: &CamView, rect: Rect) -> Option<(Po
     Some((p, dirs))
 }
 
-/// Distance from `p` to the segment `a..b`.
-fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
-    let ab = b - a;
-    let l2 = ab.length_sq();
-    let t = if l2 <= 1e-12 { 0.0 } else { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) };
-    (p - (a + ab * t)).length()
+/// The axis a Move LMB drag isolates: Maya hides the other axes and plane handles while the
+/// axis is held, leaving the clicked arrow and the centre square.
+fn move_axis_solo(tool: Tool, handle: Option<GizmoMode>, js_drag: bool, pivot: bool, extrude: bool) -> Option<GizmoMode> {
+    if tool != Tool::Move || js_drag || pivot || extrude {
+        return None;
+    }
+    handle.filter(|h| matches!(h, GizmoMode::TranslateX | GizmoMode::TranslateY | GizmoMode::TranslateZ))
 }
 
-/// The handle a click on a negative-axis arrow maps to, if the cursor is over one. The JS
-/// TransformControls pickers include those arrows; transform-gizmo only draws positive ones.
-fn negative_handle_at(tool: Tool, axes: &[bool; 3], pivot: DVec3, rot: DQuat, cv: &CamView, rect: Rect, cursor: Pos2, size: f32) -> Option<GizmoMode> {
-    let (p, dirs) = screen_axes(pivot, rot, cv, rect)?;
-    for i in 0..3 {
-        if !axes[i] {
-            continue;
-        }
-        let Some(u) = dirs[i] else { continue };
-        let a = p - u * (size * 0.2);
-        let b = p - u * size;
-        if dist_to_segment(cursor, a, b) < 7.0 {
-            return Some(if tool == Tool::Scale { [GizmoMode::ScaleX, GizmoMode::ScaleY, GizmoMode::ScaleZ][i] } else { [GizmoMode::TranslateX, GizmoMode::TranslateY, GizmoMode::TranslateZ][i] });
-        }
+/// The plane a Move LMB drag isolates: Maya drops the arrowheads, draws the two free axes as
+/// yellow lines, leaves the locked axis in its own colour, and keeps the plane handle/centre.
+fn move_plane_solo(tool: Tool, handle: Option<GizmoMode>, js_drag: bool, pivot: bool, extrude: bool) -> Option<GizmoMode> {
+    if tool != Tool::Move || js_drag || pivot || extrude {
+        return None;
     }
-    None
+    handle.filter(|h| matches!(h, GizmoMode::TranslateXY | GizmoMode::TranslateXZ | GizmoMode::TranslateYZ))
 }
 
 /// The manipulator's look for a tool: Maya's pure axis colours, and for Move its one-pixel,
 /// fully opaque shafts.
 fn manip_visuals(tool: Tool, manip_size: f32) -> GizmoVisuals {
-    let mut visuals = GizmoVisuals { gizmo_size: MANIP_SIZE * manip_size, stroke_width: 3.0, ..Default::default() };
+    let mut visuals = GizmoVisuals { gizmo_size: MANIP_SIZE * manip_size, stroke_width: MANIP_STROKE, ..Default::default() };
     if tool == Tool::Move {
         // drawn 1 px; sizes and the pick distance keep the 3 px stroke
         visuals.shaft_width = Some(1.0);
@@ -1741,48 +1737,37 @@ fn manip_visuals(tool: Tool, manip_size: f32) -> GizmoVisuals {
     visuals
 }
 
-/// Draw the negative-axis arrows (JS `manipNegativeHandles`; off by default, as in Maya).
-fn draw_negative_handles(painter: &egui::Painter, tool: Tool, axes: &[bool; 3], pivot: DVec3, rot: DQuat, cv: &CamView, rect: Rect, cursor: Option<Pos2>, size: f32) {
-    let Some((p, dirs)) = screen_axes(pivot, rot, cv, rect) else { return };
-    let colors = AXIS_COLORS;
-    for i in 0..3 {
-        if !axes[i] {
-            continue;
-        }
-        let Some(u) = dirs[i] else { continue };
-        let a = p - u * (size * 0.2);
-        let b = p - u * size;
-        if (b - a).length() < 5.0 {
-            continue;
-        }
-        let hot = cursor.is_some_and(|c| dist_to_segment(c, a, b) < 7.0);
-        let mut color = colors[i];
-        if hot {
-            color = MANIP_HOVER;
-        }
-        // Move handles are thin with a long head, like the positive Maya-style arrows
-        let thin = tool == Tool::Move;
-        let width = match (thin, hot) {
-            (true, false) => 1.0,
-            (true, true) => 2.0,
-            (false, false) => 2.5,
-            (false, true) => 4.0,
-        };
-        painter.line_segment([a, b], Stroke::new(width, color));
-        if tool == Tool::Scale {
-            painter.rect_filled(Rect::from_center_size(b, vec2(7.0, 7.0)), 0.0, color);
-        } else {
-            // arrow head pointing along -u (Move: Maya's long head, shorter on tiny manipulators)
-            let (len, half) = if thin {
-                let len = 20.0f32.min((b - a).length() * 0.4);
-                (len, len * 0.25)
-            } else {
-                (8.0, 4.0)
-            };
-            let base = b + u * len;
-            let perp = vec2(-u.y, u.x) * half;
-            painter.add(egui::Shape::convex_polygon(vec![b, base + perp, base - perp], color, Stroke::NONE));
-        }
+/// World-space length of the normal Move arrow shaft: inside the centre to the cone base.
+fn move_arrow_world(scale_factor: f64, gizmo_size: f32) -> (f64, f64) {
+    let width = scale_factor * MANIP_STROKE as f64;
+    let start = width * 0.5 + scale_factor * gizmo_size as f64 * 0.2;
+    let length = scale_factor * gizmo_size as f64 - start - width * 2.0;
+    let cone = (MOVE_CONE_HEIGHT as f64).min((length / scale_factor).max(0.0) * 0.4);
+    (start, start + length - cone * scale_factor)
+}
+
+/// Maya's plane-drag look: no arrowheads, the two free axes are yellow lines, the locked axis
+/// stays in its own colour, and the plane handle itself is drawn by the gizmo in yellow. The
+/// endpoints are projected from the same 3D arrow shaft, so perspective matches the handle.
+fn draw_plane_drag_axes(painter: &egui::Painter, plane: GizmoMode, pivot: DVec3, rot: DQuat, cv: &CamView, rect: Rect, size: f32) {
+    let Some(locked) = plane_lock_axis(plane) else { return };
+    let scale_factor = {
+        let model = DMat4::from_scale_rotation_translation(DVec3::ONE, rot, pivot);
+        let mvp = cv.view_proj() * model;
+        mvp.w_axis.w / cv.proj.x_axis.x / rect.width() as f64 * 2.0
+    };
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return;
+    }
+    let (start, end) = move_arrow_world(scale_factor, size);
+    if end <= start {
+        return;
+    }
+    for (i, axis) in [DVec3::X, DVec3::Y, DVec3::Z].into_iter().enumerate() {
+        let direction = rot * axis;
+        let (Some(a), Some(b)) = (cv.project(pivot + direction * start, rect), cv.project(pivot + direction * end, rect)) else { continue };
+        let color = if i == locked { AXIS_COLORS[i] } else { MANIP_SELECTED };
+        painter.line_segment([a, b], Stroke::new(1.0, color));
     }
 }
 
@@ -2019,7 +2004,8 @@ fn previous_state_axes(handle: Option<GizmoMode>) -> Vec<usize> {
     }
 }
 
-/// Previous-state feedback while dragging: the start transform's axes with square endpoints.
+/// Previous-state feedback while dragging an axis/centre: the start transform's axes with square
+/// endpoints. Hidden for plane-handle drags, where Maya doesn't show it.
 fn draw_previous_state(painter: &egui::Painter, d: &GizmoDrag, cv: &CamView, rect: Rect, size: f32, point: f32) {
     if point <= 0.0 {
         return;
@@ -2058,9 +2044,9 @@ fn plane_lock_axis(handle: GizmoMode) -> Option<usize> {
 
 /// Maya's Move centre handle: a yellow square, or the square lying in the plane left free by a
 /// Ctrl+LMB axis lock. Snapping uses the native circle instead. The square is cyan while an axis
-/// is the selected handle.
+/// or plane handle is the selected handle.
 fn center_square_color(active: Option<GizmoMode>) -> Color32 {
-    if matches!(active, Some(GizmoMode::TranslateX | GizmoMode::TranslateY | GizmoMode::TranslateZ)) {
+    if matches!(active, Some(GizmoMode::TranslateX | GizmoMode::TranslateY | GizmoMode::TranslateZ | GizmoMode::TranslateXY | GizmoMode::TranslateXZ | GizmoMode::TranslateYZ)) {
         Color32::from_rgb(0, 200, 200)
     } else {
         MOVE_CENTER_IDLE
@@ -2329,17 +2315,6 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     let mode_tool = if pivot_mode { Tool::Move } else { tool };
     let mi = mode_index(mode_tool);
     let gizmo_size = MANIP_SIZE * app.manip_size;
-    // negative-axis arrows (`manipNegativeHandles`): translate and scale only, never in pivot mode
-    let neg_axes: [bool; 3] = if app.prefs.manip_negative_handles && !pivot_mode {
-        match mode_tool {
-            // Maya's Scale tool has positive-axis cubes only.
-            Tool::Scale => [false; 3],
-            Tool::Move => [modes.contains(GizmoMode::TranslateX), modes.contains(GizmoMode::TranslateY), modes.contains(GizmoMode::TranslateZ)],
-            _ => [false; 3],
-        }
-    } else {
-        [false; 3]
-    };
     let default_handle = match mode_tool {
         Tool::Rotate => GizmoMode::RotateView,
         Tool::Scale => GizmoMode::ScaleUniform,
@@ -2437,7 +2412,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     let mut press = None;
     let mut mmb_press = None;
     let hover = if lmb_pressed || mmb_pressed {
-        handle_at(g.config(), cursor, &tf).or_else(|| negative_handle_at(mode_tool, &neg_axes, pivot, rot, cv, app.vps[idx].rect, cursor, gizmo_size))
+        handle_at(g.config(), cursor, &tf)
     } else {
         None
     };
@@ -2570,6 +2545,11 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         }
     });
     app.vp_state.gizmo_solo[idx] = solo;
+    // Maya's Move tool collapses to the clicked axis while the LMB is held; the centre square
+    // is drawn separately and stays.
+    let lmb_axis = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| move_axis_solo(d.tool, d.handle, d.js_drag.is_some(), pivot_mode, d.extrude.is_some()));
+    let lmb_plane = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| move_plane_solo(d.tool, d.handle, d.js_drag.is_some(), pivot_mode, d.extrude.is_some()));
+    let plane_drag = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| d.handle).is_some_and(|h| matches!(h, GizmoMode::TranslateXY | GizmoMode::TranslateXZ | GizmoMode::TranslateYZ));
     // Handle under the cursor for the idle hover tint. During a press/drag the pressed-state
     // drawing takes over instead.
     let hover_handle = if interact && resp.hovered() && app.vp_state.drag.is_none() && !interaction.dragging {
@@ -2636,6 +2616,17 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             draw_base.mode_override = Some(h);
         }
     }
+    if let Some(h) = lmb_axis {
+        // Maya's Move axis drag: only the clicked arrow, plus the separately drawn centre
+        // square.
+        draw_base.mode_override = Some(h);
+    }
+    if let Some(h) = lmb_plane {
+        // Maya's Move plane drag: the plane handle turns yellow; the free/locked axis lines
+        // are drawn separately below, without arrowheads.
+        draw_base.mode_override = Some(h);
+        draw_base.visuals.highlight_color = Some(MANIP_SELECTED);
+    }
     if let Some(h) = scale_custom_axis {
         draw_base.modes.remove(h);
     }
@@ -2670,27 +2661,10 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     } else {
         draw_gizmo.draw()
     };
-    // manipulator guide: a faint line along the axis being dragged (Preferences can hide it)
-    if app.prefs.manip_guides && mode_tool != Tool::Rotate {
-        if let Some(d) = app.vp_state.drag.as_ref().filter(|d| d.vp == idx) {
-            let axis = match d.handle {
-                Some(GizmoMode::TranslateX | GizmoMode::ScaleX | GizmoMode::RotateX) => Some(DVec3::X),
-                Some(GizmoMode::TranslateY | GizmoMode::ScaleY | GizmoMode::RotateY) => Some(DVec3::Y),
-                Some(GizmoMode::TranslateZ | GizmoMode::ScaleZ | GizmoMode::RotateZ) => Some(DVec3::Z),
-                _ => None,
-            };
-            if let Some(ax) = axis {
-                let ax = DQuat::from(d.start.rotation) * ax;
-                let o = DVec3::from(d.start.translation);
-                let far = cv.coi.max(10.0) * 50.0;
-                if let (Some(a), Some(b)) = (cv.project(o - ax * far, app.vps[idx].rect).or(cv.project(o, app.vps[idx].rect)), cv.project(o + ax * far, app.vps[idx].rect).or(cv.project(o, app.vps[idx].rect))) {
-                    painter.line_segment([a, b], Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 220, 220, 90)));
-                }
-            }
+    if !plane_drag {
+        if let Some(d) = app.vp_state.drag.as_ref().filter(|d| d.vp == idx && d.tool == Tool::Move) {
+            draw_previous_state(painter, d, cv, app.vps[idx].rect, gizmo_size, app.prefs.manip_prev_size * app.manip_size);
         }
-    }
-    if let Some(d) = app.vp_state.drag.as_ref().filter(|d| d.vp == idx && d.tool == Tool::Move) {
-        draw_previous_state(painter, d, cv, app.vps[idx].rect, gizmo_size, app.prefs.manip_prev_size * app.manip_size);
     }
     // Edit Pivot: a blue ring around the pivot, kept while dragging; an inner ring while point snap is on
     if pivot_mode {
@@ -2702,6 +2676,11 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 painter.circle_stroke(c, r * 0.55, Stroke::new(2.0, blue));
             }
         }
+    }
+    if let Some(h) = lmb_plane {
+        // Under the plane handle: only the three axis lines, without the usual cones.
+        let axis_rot = if base.orientation == GizmoOrientation::Global { DQuat::IDENTITY } else { draw_rot };
+        draw_plane_drag_axes(painter, h, draw_pivot, axis_rot, cv, app.vps[idx].rect, gizmo_size);
     }
     paint_gizmo(painter, draw);
     if mode_tool == Tool::Rotate {
@@ -2755,7 +2734,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     // While the cursor is on that handle, draw the overlay in the hover colour instead of
     // suppressing it; the base gizmo's own hover tint can arrive a frame later, which made the
     // selected axis flash back to its red/green/blue colour.
-    if solo.is_none() && scale_custom_axis.is_none() && !(mode_tool == Tool::Rotate && app.vp_state.drag.as_ref().is_some_and(|d| d.vp == idx)) {
+    if solo.is_none() && lmb_plane.is_none() && scale_custom_axis.is_none() && !(mode_tool == Tool::Rotate && app.vp_state.drag.as_ref().is_some_and(|d| d.vp == idx)) {
         if let Some(h) = active_draw.filter(|m| !matches!(m, GizmoMode::TranslateView | GizmoMode::ScaleUniform | GizmoMode::Arcball)) {
             let mut hl_base = base;
             hl_base.mode_override = Some(h);
@@ -2765,11 +2744,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             paint_gizmo(painter, hl_gizmo.draw());
         }
     }
-    // the negative-axis arrows transform-gizmo doesn't draw
     let rect = app.vps[idx].rect;
-    if neg_axes.iter().any(|b| *b) && app.vp_state.drag.is_none() {
-        draw_negative_handles(painter, mode_tool, &neg_axes, draw_pivot, draw_rot, cv, rect, resp.hovered().then_some(cursor), gizmo_size);
-    }
     if scale_center {
         draw_scale_center_cube(painter, draw_pivot, draw_rot, cv, rect, app.manip_size, center_color);
     } else if center_square {
@@ -3719,6 +3694,49 @@ mod tests {
         assert_eq!(manip_visuals(Tool::Move, 2.0).gizmo_size, MANIP_SIZE * 2.0);
     }
 
+    /// Maya collapses the Move gizmo to the clicked axis while the LMB is held; centre, plane,
+    /// MMB, pivot and extrude drags are not affected.
+    #[test]
+    fn move_axis_drag_soloes_the_clicked_axis() {
+        let x = Some(GizmoMode::TranslateX);
+        assert_eq!(move_axis_solo(Tool::Move, x, false, false, false), x);
+        assert_eq!(move_axis_solo(Tool::Move, Some(GizmoMode::TranslateY), false, false, false), Some(GizmoMode::TranslateY));
+        assert_eq!(move_axis_solo(Tool::Move, Some(GizmoMode::TranslateZ), false, false, false), Some(GizmoMode::TranslateZ));
+        assert_eq!(move_axis_solo(Tool::Move, Some(GizmoMode::TranslateView), false, false, false), None);
+        assert_eq!(move_axis_solo(Tool::Scale, Some(GizmoMode::ScaleX), false, false, false), None);
+        assert_eq!(move_axis_solo(Tool::Move, x, true, false, false), None, "MMB/Shift drags use the solo path");
+        assert_eq!(move_axis_solo(Tool::Move, x, false, true, false), None, "Edit Pivot keeps its gizmo");
+        assert_eq!(move_axis_solo(Tool::Move, x, false, false, true), None, "extrude manipulator");
+    }
+
+    /// Maya's plane drag is a different display: no arrowheads, free axes yellow, locked axis in
+    /// its own colour. The clicked plane is isolated only for Move LMB drags.
+    #[test]
+    fn move_plane_drag_soloes_the_clicked_plane() {
+        for h in [GizmoMode::TranslateXY, GizmoMode::TranslateXZ, GizmoMode::TranslateYZ] {
+            assert_eq!(move_plane_solo(Tool::Move, Some(h), false, false, false), Some(h));
+            assert_eq!(move_plane_solo(Tool::Move, Some(h), true, false, false), None);
+            assert_eq!(move_plane_solo(Tool::Move, Some(h), false, true, false), None);
+            assert_eq!(move_plane_solo(Tool::Move, Some(h), false, false, true), None);
+            assert_eq!(move_plane_solo(Tool::Scale, Some(h), false, false, false), None);
+        }
+        assert_eq!(move_plane_solo(Tool::Move, Some(GizmoMode::TranslateX), false, false, false), None);
+        assert_eq!(move_plane_solo(Tool::Move, Some(GizmoMode::TranslateView), false, false, false), None);
+    }
+
+    /// Plane-drag lines use the normal Move arrow shaft length: inside the centre to the cone
+    /// base, not the full arrow tip.
+    #[test]
+    fn plane_drag_lines_match_the_arrow_shaft() {
+        let (start, end) = move_arrow_world(1.0, 115.0);
+        assert!((start - 24.5).abs() < 1e-6, "{start}");
+        assert!((end - 89.0).abs() < 1e-6, "{end}");
+        let (start, end) = move_arrow_world(1.0, 23.0);
+        let tip = 23.0 - MANIP_STROKE * 2.0;
+        let cone = MOVE_CONE_HEIGHT.min((tip - start as f32).max(0.0) * 0.4);
+        assert!((end - (tip - cone) as f64).abs() < 1e-6, "{end}");
+    }
+
     #[test]
     fn extrude_manip_visibility_and_cap_position() {
         let ctx = egui::Context::default();
@@ -3899,14 +3917,21 @@ mod tests {
     }
 
     #[test]
-    fn center_square_is_cyan_while_an_axis_is_selected() {
+    fn center_square_is_cyan_while_an_axis_or_plane_is_selected() {
         let cyan = Color32::from_rgb(0, 200, 200);
         // Maya's pale yellow
         let yellow = Color32::from_rgb(253, 255, 136);
-        for axis in [GizmoMode::TranslateX, GizmoMode::TranslateY, GizmoMode::TranslateZ] {
-            assert_eq!(center_square_color(Some(axis)), cyan, "{axis:?} should deselect the centre");
+        for handle in [
+            GizmoMode::TranslateX,
+            GizmoMode::TranslateY,
+            GizmoMode::TranslateZ,
+            GizmoMode::TranslateXY,
+            GizmoMode::TranslateXZ,
+            GizmoMode::TranslateYZ,
+        ] {
+            assert_eq!(center_square_color(Some(handle)), cyan, "{handle:?} should deselect the centre");
         }
-        for other in [None, Some(GizmoMode::TranslateView), Some(GizmoMode::TranslateXY)] {
+        for other in [None, Some(GizmoMode::TranslateView)] {
             assert_eq!(center_square_color(other), yellow, "{other:?} should keep the centre yellow");
         }
     }
@@ -3991,33 +4016,6 @@ mod tests {
         assert!(is_center_handle(GizmoMode::RotateView));
         assert!(is_center_handle(GizmoMode::ScaleUniform));
         assert!(!is_center_handle(GizmoMode::TranslateX));
-    }
-
-    #[test]
-    fn negative_axis_arrows_are_pickable() {
-        let (cv, rect) = {
-            let mut s = Scene::new();
-            let id = s.create_mesh("polyCube", &Params::new(), None);
-            let mut vp = viewport::Viewport::new("persp");
-            vp.rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
-            let b = s.world_bbox(&id);
-            viewport::frame_box(&mut s, "persp", &b, 800.0 / 600.0);
-            (viewport::cam_view(&s, "persp", [800.0, 600.0]), vp.rect)
-        };
-        let pivot = DVec3::ZERO;
-        let (p, dirs) = screen_axes(pivot, DQuat::IDENTITY, &cv, rect).unwrap();
-        let size = 75.0;
-        let mid = |i: usize| {
-            let u = dirs[i].unwrap();
-            p - u * (size * 0.6)
-        };
-        assert_eq!(negative_handle_at(Tool::Move, &[true, false, false], pivot, DQuat::IDENTITY, &cv, rect, mid(0), size), Some(GizmoMode::TranslateX));
-        assert_eq!(negative_handle_at(Tool::Scale, &[false, true, false], pivot, DQuat::IDENTITY, &cv, rect, mid(1), size), Some(GizmoMode::ScaleY));
-        // hidden handles are not pickable
-        assert_eq!(negative_handle_at(Tool::Move, &[false, false, false], pivot, DQuat::IDENTITY, &cv, rect, mid(0), size), None);
-        // nor is empty space on the positive side
-        let pos = p + dirs[0].unwrap() * (size * 0.6);
-        assert_eq!(negative_handle_at(Tool::Move, &[true, true, true], pivot, DQuat::IDENTITY, &cv, rect, pos, size), None);
     }
 
     #[test]
