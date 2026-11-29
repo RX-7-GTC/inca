@@ -20,5 +20,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --workspace
+        env:
+          # No debuginfo: every ui_* test binary links wgpu/egui, and the debug build overflowed the ~14 GB ubuntu runner disk.
+          CARGO_PROFILE_DEV_DEBUG: "0"
       - name: Build (release)
         run: cargo build --release -p inca
