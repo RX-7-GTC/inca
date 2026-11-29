@@ -475,6 +475,12 @@ pub struct GizmoVisuals {
     /// drawing changes: handle sizes, arrow lengths and the pick distance still follow
     /// `stroke_width`.
     pub shaft_width: Option<f32>,
+    /// Drawn width of the rotation rings, when it differs from `stroke_width`. Radii and the pick
+    /// distance still follow `stroke_width`.
+    pub ring_width: Option<f32>,
+    /// Keep the other subgizmos visible while one is being dragged. Maya keeps the rotation
+    /// rings visible while dragging the gray Arcball.
+    pub draw_all_when_active: bool,
     /// Gizmo size in pixels
     pub gizmo_size: f32,
 }
@@ -491,6 +497,8 @@ impl Default for GizmoVisuals {
             highlight_color: None,
             stroke_width: 4.0,
             shaft_width: None,
+            ring_width: None,
+            draw_all_when_active: false,
             gizmo_size: 75.0,
         }
     }

@@ -148,7 +148,7 @@ impl SubGizmoKind for Rotation {
         );
 
         let color = gizmo_color(&subgizmo.config, subgizmo.focused, subgizmo.direction);
-        let stroke = (config.visuals.stroke_width, color);
+        let stroke = (config.visuals.ring_width.unwrap_or(config.visuals.stroke_width), color);
 
         let radius = arc_radius(subgizmo);
 

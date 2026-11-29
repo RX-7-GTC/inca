@@ -36,6 +36,13 @@ behaviour:
   stretch a plane across the viewport.
 - `GizmoVisuals::shaft_width` draws the translate shafts thinner than `stroke_width` (Inca's
   Move tool: 1 px, like Maya) without changing handle sizes, arrow lengths or the pick distance.
+- `GizmoVisuals::ring_width` draws the rotation rings thinner than `stroke_width` (Inca's Rotate
+  tool: 1 px, like Maya) without changing radii or the pick distance.
+- `GizmoVisuals::draw_all_when_active` keeps all rotation rings visible while one subgizmo
+  (the gray Arcball) is being dragged, so the rotation is readable.
+- Arcball rotation sensitivity is 120 instead of 80 (50% faster than the old trackball).
+- The Rotate view ring sits 15% of the gizmo radius outside the axis rings, matching the wider
+  gap in Maya.
 - Idle plane handles are drawn at 20 % opacity with a 1 px outline in the plane's axis colour,
   like Maya's see-through plane squares, even when the axis lines are fully opaque (Inca's Move
   tool sets the inactive alpha to 1).

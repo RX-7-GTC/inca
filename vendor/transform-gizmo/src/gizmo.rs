@@ -192,7 +192,7 @@ impl Gizmo {
 
         let mut draw_data = GizmoDrawData::default();
         for subgizmo in &self.subgizmos {
-            if self.active_subgizmo_id.is_none() || subgizmo.is_active() {
+            if self.config.visuals.draw_all_when_active || self.active_subgizmo_id.is_none() || subgizmo.is_active() {
                 draw_data += subgizmo.draw();
             }
         }

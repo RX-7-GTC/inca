@@ -6,6 +6,9 @@ use ecolor::Color32;
 
 use super::common::PickResult;
 
+/// Arcball drag sensitivity; 90 is a little faster than the old 80.
+const ARCBALL_SPEED: f64 = 120.0;
+
 pub(crate) type ArcballSubGizmo = SubGizmoConfig<Arcball>;
 
 #[derive(Default, Debug, Copy, Clone)]
@@ -60,7 +63,7 @@ impl SubGizmoKind for Arcball {
 
             // The far-plane mapping makes screen drags feel much heavier than Maya's trackball;
             // scale the angle up and invert the axis to match Maya's free-rotate direction.
-            DQuat::from_axis_angle(b.cross(a).normalize(), a.dot(b).acos() * 80.0)
+            DQuat::from_axis_angle(b.cross(a).normalize(), a.dot(b).acos() * ARCBALL_SPEED)
         } else {
             DQuat::IDENTITY
         };

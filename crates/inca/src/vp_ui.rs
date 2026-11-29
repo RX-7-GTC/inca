@@ -1719,14 +1719,33 @@ fn move_plane_solo(tool: Tool, handle: Option<GizmoMode>, js_drag: bool, pivot: 
     handle.filter(|h| matches!(h, GizmoMode::TranslateXY | GizmoMode::TranslateXZ | GizmoMode::TranslateYZ))
 }
 
+/// Move and Scale use the full manipulator size; Rotate is scaled down so its outer ring fits
+/// in roughly the same footprint as the Move arrows.
+const ROTATE_SIZE_SCALE: f32 = 0.85;
+
+fn tool_gizmo_scale(tool: Tool) -> f32 {
+    if tool == Tool::Rotate {
+        ROTATE_SIZE_SCALE
+    } else {
+        1.0
+    }
+}
+
 /// The manipulator's look for a tool: Maya's pure axis colours, and for Move its one-pixel,
 /// fully opaque shafts.
 fn manip_visuals(tool: Tool, manip_size: f32) -> GizmoVisuals {
-    let mut visuals = GizmoVisuals { gizmo_size: MANIP_SIZE * manip_size, stroke_width: MANIP_STROKE, ..Default::default() };
+    let mut visuals = GizmoVisuals { gizmo_size: MANIP_SIZE * manip_size * tool_gizmo_scale(tool), stroke_width: MANIP_STROKE, ..Default::default() };
+    // Maya's axis/ring colours are fully opaque at rest; plane fills use their own alpha.
+    visuals.inactive_alpha = 1.0;
     if tool == Tool::Move {
         // drawn 1 px; sizes and the pick distance keep the 3 px stroke
         visuals.shaft_width = Some(1.0);
-        visuals.inactive_alpha = 1.0;
+    }
+    if tool == Tool::Rotate {
+        // Maya's thin rings; radii and picking still use the 3 px stroke
+        visuals.ring_width = Some(1.0);
+        // keep every ring visible while dragging the gray Arcball, so the rotation reads
+        visuals.draw_all_when_active = true;
     }
     [visuals.x_color, visuals.y_color, visuals.z_color] = AXIS_COLORS;
     visuals.s_color = match tool {
@@ -1769,6 +1788,19 @@ fn draw_plane_drag_axes(painter: &egui::Painter, plane: GizmoMode, pivot: DVec3,
         let color = if i == locked { AXIS_COLORS[i] } else { MANIP_SELECTED };
         painter.line_segment([a, b], Stroke::new(1.0, color));
     }
+}
+
+/// Radius of the dark camera-facing ring inside the Rotate tool: the same radius as the
+/// grabbable axis rings, completing their hidden halves.
+fn rotate_inner_radius(gizmo_size: f32) -> f32 {
+    gizmo_size
+}
+
+/// Maya's dark, fully visible circle inside the Rotate rings. It is the wireframe of the gray
+/// Arcball circle, always facing the camera, and is never picked.
+fn draw_rotate_inner_ring(painter: &egui::Painter, pivot: DVec3, cv: &CamView, rect: Rect, gizmo_size: f32) {
+    let Some(p) = cv.project(pivot, rect) else { return };
+    painter.circle_stroke(p, rotate_inner_radius(gizmo_size), Stroke::new(1.0, Color32::from_rgb(55, 55, 55)));
 }
 
 /// Maya's rotate feedback: two grey sticks from the pivot (the fixed start angle and the rotating
@@ -2314,7 +2346,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     // the active handle must be one of the shown handles (JS remembers one per mode)
     let mode_tool = if pivot_mode { Tool::Move } else { tool };
     let mi = mode_index(mode_tool);
-    let gizmo_size = MANIP_SIZE * app.manip_size;
+    let gizmo_size = MANIP_SIZE * app.manip_size * tool_gizmo_scale(mode_tool);
     let default_handle = match mode_tool {
         Tool::Rotate => GizmoMode::RotateView,
         Tool::Scale => GizmoMode::ScaleUniform,
@@ -2681,6 +2713,10 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         // Under the plane handle: only the three axis lines, without the usual cones.
         let axis_rot = if base.orientation == GizmoOrientation::Global { DQuat::IDENTITY } else { draw_rot };
         draw_plane_drag_axes(painter, h, draw_pivot, axis_rot, cv, app.vps[idx].rect, gizmo_size);
+    }
+    if mode_tool == Tool::Rotate {
+        // Under the colored rings: the dark circle fills the halves the axis rings hide.
+        draw_rotate_inner_ring(painter, draw_pivot, cv, app.vps[idx].rect, gizmo_size);
     }
     paint_gizmo(painter, draw);
     if mode_tool == Tool::Rotate {
@@ -3680,6 +3716,8 @@ mod tests {
         let v = manip_visuals(Tool::Move, 1.0);
         assert_eq!([v.x_color, v.y_color, v.z_color], [Color32::from_rgb(255, 0, 0), Color32::from_rgb(0, 255, 0), Color32::from_rgb(0, 0, 255)]);
         assert_eq!(v.shaft_width, Some(1.0));
+        assert_eq!(v.ring_width, None);
+        assert!(!v.draw_all_when_active);
         // the drawn shaft is thin, but sizes and picking keep the 3 px stroke
         assert_eq!(v.stroke_width, 3.0);
         assert_eq!(v.inactive_alpha, 1.0);
@@ -3690,8 +3728,18 @@ mod tests {
         let r = manip_visuals(Tool::Rotate, 1.0);
         assert_eq!(r.stroke_width, 3.0);
         assert_eq!(r.shaft_width, None);
+        assert_eq!(r.ring_width, Some(1.0));
+        assert!(r.draw_all_when_active);
+        assert_eq!(r.inactive_alpha, 1.0);
+        assert_eq!(r.gizmo_size, MANIP_SIZE * ROTATE_SIZE_SCALE);
         assert_eq!(r.x_color, Color32::from_rgb(255, 0, 0));
         assert_eq!(manip_visuals(Tool::Move, 2.0).gizmo_size, MANIP_SIZE * 2.0);
+    }
+
+    /// The dark inner ring uses the axis-ring radius, completing their hidden halves.
+    #[test]
+    fn rotate_inner_ring_matches_the_axis_rings() {
+        assert_eq!(rotate_inner_radius(115.0), 115.0);
     }
 
     /// Maya collapses the Move gizmo to the clicked axis while the LMB is held; centre, plane,

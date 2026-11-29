@@ -539,7 +539,7 @@ pub(crate) fn draw_circle(
     } else {
         draw_data = draw_data.add(
             shape_builder
-                .circle(radius, (config.visuals.stroke_width, color))
+                .circle(radius, (config.visuals.ring_width.unwrap_or(config.visuals.stroke_width), color))
                 .into(),
         );
     }
@@ -601,9 +601,11 @@ pub(crate) fn inner_circle_radius(config: &PreparedGizmoConfig) -> f64 {
     (config.scale_factor * config.visuals.gizmo_size) as f64 * 0.2
 }
 
-/// Radius to use for outer circle subgizmos
+/// Radius to use for outer circle subgizmos. Maya leaves a clearly wider gap between the axis
+/// rings and the view ring: 15% of the gizmo size, rather than a fixed few pixels.
 pub(crate) fn outer_circle_radius(config: &PreparedGizmoConfig) -> f64 {
-    (config.scale_factor * (config.visuals.gizmo_size + config.visuals.stroke_width + 5.0)) as f64
+    let gap = config.visuals.gizmo_size * 0.15;
+    (config.scale_factor * (config.visuals.gizmo_size + config.visuals.stroke_width + gap)) as f64
 }
 
 pub(crate) fn gizmo_local_normal(config: &PreparedGizmoConfig, direction: GizmoDirection) -> DVec3 {
