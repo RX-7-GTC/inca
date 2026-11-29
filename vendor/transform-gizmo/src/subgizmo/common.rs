@@ -244,7 +244,7 @@ pub(crate) fn draw_arrow(
             .line_segment(
                 arrow_params.start,
                 tip_start,
-                (config.visuals.stroke_width, color),
+                (config.visuals.shaft_width.unwrap_or(config.visuals.stroke_width), color),
             )
             .into(),
     );
@@ -255,7 +255,7 @@ pub(crate) fn draw_arrow(
                 .line_segment(
                     arrow_params.start,
                     arrow_params.end,
-                    (config.visuals.stroke_width, color),
+                    (config.visuals.shaft_width.unwrap_or(config.visuals.stroke_width), color),
                 )
                 .into(),
         );

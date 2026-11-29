@@ -34,8 +34,9 @@ behaviour:
   flips the object to negative scale, with a 2 px deadband at the crossing.
 - Plane handles that project larger than 120 px are culled; near-edge-on views could otherwise
   stretch a plane across the viewport.
-- `GizmoVisuals::shaft_width` draws the translate shafts thinner than `stroke_width` (Inca's
-  Move tool: 1 px, like Maya) without changing handle sizes, arrow lengths or the pick distance.
+- `GizmoVisuals::shaft_width` draws the translate and scale axis shafts thinner than
+  `stroke_width` (Inca's Move and Scale tools: 1 px, like Maya) without changing handle sizes,
+  arrow lengths or the pick distance.
 - `GizmoVisuals::ring_width` draws the rotation rings thinner than `stroke_width` (Inca's Rotate
   tool: 1 px, like Maya) without changing radii or the pick distance.
 - `GizmoVisuals::draw_all_when_active` keeps all rotation rings visible while one subgizmo
@@ -46,6 +47,8 @@ behaviour:
 - Idle plane handles are drawn at 20 % opacity with a 1 px outline in the plane's axis colour,
   like Maya's see-through plane squares, even when the axis lines are fully opaque (Inca's Move
   tool sets the inactive alpha to 1).
+- Scale axis cubes are picked by a circle around the drawn cube (5.2 px half-size plus the normal
+  focus distance), not only by the shaft end point, so the whole cube highlights.
 
 `src/subgizmo/rotation.rs`, `src/subgizmo/scale.rs` and `src/subgizmo/arcball.rs` contain the patches. `src/shape.rs` only marks the two shape
 helpers that are no longer used by the rotation code as `#[allow(dead_code)]`.

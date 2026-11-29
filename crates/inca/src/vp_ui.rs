@@ -23,7 +23,7 @@ const MOVE_CONE_HEIGHT: f32 = 20.0;
 /// Hover colour for manipulator handles: a pale yellow that stays distinct from the selected one.
 const MANIP_HOVER: Color32 = Color32::from_rgb(255, 245, 170);
 /// Colour of the remembered / active handle.
-const MANIP_SELECTED: Color32 = Color32::from_rgb(240, 225, 80);
+const MANIP_SELECTED: Color32 = Color32::from_rgb(255, 255, 0);
 /// Manipulator axis colours, Maya's pure red / green / blue for X / Y / Z.
 const AXIS_COLORS: [Color32; 3] = [Color32::from_rgb(255, 0, 0), Color32::from_rgb(0, 255, 0), Color32::from_rgb(0, 0, 255)];
 /// The Move centre square at rest: Maya's pale yellow, drawn with a 1 px outline.
@@ -170,6 +170,9 @@ pub struct GizmoDrag {
     pub extrude: Option<(String, usize, DVec3, f64, DVec3)>,
     /// the handle being dragged
     pub handle: Option<GizmoMode>,
+    /// Ctrl+LMB/MMB on a Scale axis: the axis that stays locked while the other two scale.
+    /// `None` for a direct plane-handle drag, where the two free axes are highlighted instead.
+    pub axis_lock: Option<usize>,
     /// press position of a JS-style drag (MMB / Shift auto-axis), where rotate and scale use
     /// `middleDrag`'s dx maths rather than the TransformControls handle geometry
     pub js_drag: Option<Pos2>,
@@ -1603,8 +1606,9 @@ fn handle_at(config: &GizmoConfig, cursor: Pos2, tf: &Transform) -> Option<Gizmo
     order.sort_by_key(|m| (m.axes().len(), matches!(m, GizmoMode::TranslateView | GizmoMode::RotateView | GizmoMode::ScaleUniform)));
     order.into_iter().find(|m| {
         let mut c = *config;
-        c.modes = EnumSet::only(*m);
-        c.mode_override = None;
+        // Keep the full mode set so the subgizmo's handle geometry matches the drawn gizmo;
+        // forcing the mode still isolates the pick to this handle.
+        c.mode_override = Some(*m);
         let mut g = Gizmo::new(c);
         g.update(GizmoInteraction { cursor_pos: (cursor.x, cursor.y), hovered: true, drag_started: false, dragging: false }, std::slice::from_ref(tf));
         g.pick_preview((cursor.x, cursor.y))
@@ -1643,6 +1647,23 @@ fn axis_handle(tool: Tool, i: usize) -> GizmoMode {
     }
 }
 
+/// The X / Y / Z index of a single-axis scale handle.
+fn scale_axis_index(m: GizmoMode) -> Option<usize> {
+    match m {
+        GizmoMode::ScaleX => Some(0),
+        GizmoMode::ScaleY => Some(1),
+        GizmoMode::ScaleZ => Some(2),
+        _ => None,
+    }
+}
+
+/// The handle whose yellow highlight the custom scale cubes follow. A Ctrl+axis drag runs as the
+/// opposite plane but Maya highlights only the locked axis; a direct plane drag highlights the
+/// two free axes (the plane handle's own colour rule).
+fn scale_color_handle(h: GizmoMode, axis_lock: Option<usize>) -> GizmoMode {
+    axis_lock.map_or(h, |a| axis_handle(Tool::Scale, a))
+}
+
 /// Which local scale components a scale handle drives. The plane modes are named after the
 /// corner they sit at (the axis they keep fixed), while the JS names them after the axes they
 /// scale (`XY` scales X and Y), hence the swap.
@@ -1675,9 +1696,33 @@ fn js_rotate(start: DQuat, handle: GizmoMode, dx: f64, snap_deg: Option<f64>, vi
     DQuat::from_axis_angle(axis, ang.to_radians()) * start
 }
 
-/// JS `middleDrag` scale: exp(dx * 0.01) on the handle's axes (`Math.max(s, snap(f, s))`).
-fn js_scale(handle: GizmoMode, dx: f64, snap: Option<f64>) -> DVec3 {
-    let mut f = (dx * 0.01).exp();
+/// Signed screen movement from `origin` along the screen direction `p -> q`.
+fn along_projected(p: Pos2, q: Pos2, origin: Pos2, cursor: Pos2) -> Option<f64> {
+    let v = q - p;
+    let l = v.length();
+    (l > 1e-6).then(|| ((cursor - origin).dot(v) / l) as f64)
+}
+
+/// Shift+MMB / auto-axis scale: follow the handle's screen projection instead of horizontal dx.
+/// Plane handles use the diagonal of their two free axes.
+fn scale_drag_along(handle: GizmoMode, d: &GizmoDrag, cv: &CamView, rect: Rect, cursor: Pos2) -> Option<f64> {
+    let mut dir = DVec3::ZERO;
+    for i in previous_state_axes(Some(handle)) {
+        dir += DQuat::from(d.start.rotation) * [DVec3::X, DVec3::Y, DVec3::Z][i];
+    }
+    let dir = dir.normalize_or_zero();
+    if dir == DVec3::ZERO {
+        return None;
+    }
+    let pivot = DVec3::from(d.start.translation);
+    let p = cv.project(pivot, rect)?;
+    let q = cv.project(pivot + dir, rect)?;
+    along_projected(p, q, d.press_px, cursor)
+}
+
+/// JS `middleDrag` scale: exp(drag * 0.01) on the handle's axes (`Math.max(s, snap(f, s))`).
+fn js_scale(handle: GizmoMode, drag: f64, snap: Option<f64>) -> DVec3 {
+    let mut f = (drag * 0.01).exp();
     if let Some(s) = snap {
         f = ((f / s).round() * s).max(s);
     }
@@ -1737,7 +1782,7 @@ fn manip_visuals(tool: Tool, manip_size: f32) -> GizmoVisuals {
     let mut visuals = GizmoVisuals { gizmo_size: MANIP_SIZE * manip_size * tool_gizmo_scale(tool), stroke_width: MANIP_STROKE, ..Default::default() };
     // Maya's axis/ring colours are fully opaque at rest; plane fills use their own alpha.
     visuals.inactive_alpha = 1.0;
-    if tool == Tool::Move {
+    if matches!(tool, Tool::Move | Tool::Scale) {
         // drawn 1 px; sizes and the pick distance keep the 3 px stroke
         visuals.shaft_width = Some(1.0);
     }
@@ -1936,6 +1981,16 @@ fn draw_scale_center_cube(painter: &egui::Painter, pivot: DVec3, rot: DQuat, cv:
 }
 
 /// Maya-style scale axes: a coloured shaft ending in a cube.
+fn scale_cube_color(active: Option<GizmoMode>, axis: usize) -> Color32 {
+    let axis_active = active == Some([GizmoMode::ScaleX, GizmoMode::ScaleY, GizmoMode::ScaleZ][axis]);
+    let plane_free = active.and_then(plane_lock_axis).is_some_and(|locked| locked != axis);
+    if axis_active || plane_free {
+        MANIP_SELECTED
+    } else {
+        AXIS_COLORS[axis]
+    }
+}
+
 fn draw_scale_axis_cubes(painter: &egui::Painter, pivot: DVec3, rot: DQuat, cv: &CamView, rect: Rect, size: f32, scale: f32, active: Option<GizmoMode>, axes: [bool; 3], dragged_axes: [bool; 3], factors: [f64; 3]) {
     let Some(p) = cv.project(pivot, rect) else { return };
     let scale_factor = {
@@ -1945,8 +2000,6 @@ fn draw_scale_axis_cubes(painter: &egui::Painter, pivot: DVec3, rot: DQuat, cv: 
     };
     let start_len = (scale_factor * (size * 0.2 + 1.5)) as f64;
     let base_len = (scale_factor * (size - 6.0)) as f64;
-    let colors = AXIS_COLORS;
-    let modes = [GizmoMode::ScaleX, GizmoMode::ScaleY, GizmoMode::ScaleZ];
     let half = MANIP_SIZE * 0.045 * scale;
     for i in 0..3 {
         if !axes[i] {
@@ -1960,21 +2013,21 @@ fn draw_scale_axis_cubes(painter: &egui::Painter, pivot: DVec3, rot: DQuat, cv: 
         let factor = factors[i];
         let center = pivot + world_axis * (base_len * factor);
         let Some(e) = cv.project(center, rect) else { continue };
-        let color = if active == Some(modes[i]) { MANIP_SELECTED } else { colors[i] };
+        let color = scale_cube_color(active, i);
         if dragged_axes[i] {
             if factor > 1.0 + 1e-3 {
                 // Only the part beyond the old grey handle is shown in yellow.
                 if let (Some(a), Some(b)) = (cv.project(pivot + world_axis * base_len, rect), cv.project(center, rect)) {
-                    painter.line_segment([a, b], Stroke::new(2.0, color));
+                    painter.line_segment([a, b], Stroke::new(1.0, color));
                 }
             } else if factor < 0.0 {
                 if let (Some(a), Some(b)) = (cv.project(pivot + world_axis * (-start_len), rect), cv.project(center, rect)) {
-                    painter.line_segment([a, b], Stroke::new(2.0, color));
+                    painter.line_segment([a, b], Stroke::new(1.0, color));
                 }
             }
         } else {
             if let Some(a) = cv.project(pivot + world_axis * (if factor < 0.0 { -start_len } else { start_len }), rect) {
-                painter.line_segment([a, e], Stroke::new(2.0, color));
+                painter.line_segment([a, e], Stroke::new(1.0, color));
             }
         }
         draw_cube_at(painter, center, rot, cv, rect, half, color);
@@ -1985,13 +2038,13 @@ fn scale_center_color(active: Option<GizmoMode>) -> Color32 {
     if active == Some(GizmoMode::ScaleUniform) {
         MANIP_SELECTED
     } else {
-        Color32::from_rgb(0, 200, 200)
+        Color32::from_rgb(0, 255, 255)
     }
 }
 
-/// The old scale axis while its cube is being dragged: a grey stick from the pivot to the
-/// original handle position, with a square head there.
-/// Draw the old scale axes as grey sticks with square heads.
+/// Draw the old scale axes as grey sticks with square heads. The sticks start at the pivot, like
+/// the Move tool's previous-state feedback, so they converge at the centre instead of stopping at
+/// the inner handle circle.
 fn draw_scale_old_axes(painter: &egui::Painter, pivot: DVec3, rot: DQuat, cv: &CamView, rect: Rect, size: f32, point: f32, axes: &[usize]) {
     let Some(p) = cv.project(pivot, rect) else { return };
     let scale_factor = {
@@ -1999,7 +2052,6 @@ fn draw_scale_old_axes(painter: &egui::Painter, pivot: DVec3, rot: DQuat, cv: &C
         let mvp = cv.view_proj() * model;
         (mvp.w_axis.w as f32) / (cv.proj.x_axis.x as f32) / rect.width() * 2.0
     };
-    let start_len = (scale_factor * (size * 0.2 + 1.5)) as f64;
     let base_len = (scale_factor * (size - 6.0)) as f64;
     let gray = Color32::from_rgba_unmultiplied(190, 190, 190, 170);
     let r = (point * 0.5).max(1.0);
@@ -2009,8 +2061,8 @@ fn draw_scale_old_axes(painter: &egui::Painter, pivot: DVec3, rot: DQuat, cv: &C
         if q.distance(p) < 2.0 {
             continue;
         }
-        let (Some(a), Some(e)) = (cv.project(pivot + world_axis * start_len, rect), cv.project(pivot + world_axis * base_len, rect)) else { continue };
-        painter.line_segment([a, e], Stroke::new(1.5, gray));
+        let Some(e) = cv.project(pivot + world_axis * base_len, rect) else { continue };
+        painter.line_segment([p, e], Stroke::new(1.5, gray));
         painter.rect_filled(Rect::from_center_size(e, vec2(r * 2.0, r * 2.0)), 0.0, gray);
     }
 }
@@ -2441,6 +2493,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     let mut start_mmb = false;
     let mut start_auto = false;
     let mut start_force: Option<GizmoMode> = None;
+    let mut axis_lock: Option<usize> = None;
     let mut press = None;
     let mut mmb_press = None;
     let hover = if lmb_pressed || mmb_pressed {
@@ -2456,6 +2509,9 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             if ctrl && mode_tool != Tool::Rotate {
                 drive = plane_of(h);
                 set_active = Some(drive);
+                if mode_tool == Tool::Scale {
+                    axis_lock = scale_axis_index(h);
+                }
             }
             start_mmb = true;
             press = Some(drive);
@@ -2466,6 +2522,9 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 start_force = Some(drive);
                 press = Some(drive);
                 consume_primary = true;
+                if mode_tool == Tool::Scale {
+                    axis_lock = scale_axis_index(h);
+                }
             } else if mods.shift && !ctrl && mode_tool != Tool::Rotate && center {
                 // JS remembers the centre ('XYZ') until the drag picks an axis
                 set_active = Some(h);
@@ -2633,8 +2692,23 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     } else {
         None
     };
+    // Maya hides the three plane handles as soon as the centre cube is clicked, keeps them hidden
+    // through the drag, and shows them again on release. The axis cubes stay visible.
+    let scale_uniform_press = if mode_tool == Tool::Scale && pointer.button_down(egui::PointerButton::Primary) {
+        app.vp_state.press_handle.filter(|m| *m == GizmoMode::ScaleUniform)
+    } else {
+        None
+    };
+    let scale_uniform_active = scale_uniform_drag.or(scale_uniform_press);
     let scale_plane_drag = if mode_tool == Tool::Scale {
         app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| d.handle).filter(|m| matches!(m, GizmoMode::ScaleXY | GizmoMode::ScaleXZ | GizmoMode::ScaleYZ))
+    } else {
+        None
+    };
+    // Ctrl+LMB/MMB on a scale axis runs as the opposite plane; the locked axis keeps the yellow
+    // highlight, not the two axes that scale.
+    let scale_axis_lock = if mode_tool == Tool::Scale {
+        app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| d.axis_lock)
     } else {
         None
     };
@@ -2659,17 +2733,56 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         draw_base.mode_override = Some(h);
         draw_base.visuals.highlight_color = Some(MANIP_SELECTED);
     }
-    if let Some(h) = scale_custom_axis {
-        draw_base.modes.remove(h);
+    if let Some(_h) = scale_custom_axis {
+        // Maya shows only the grabbed cube and the centre cube while an axis cube is held.
+        for m in [
+            GizmoMode::ScaleX,
+            GizmoMode::ScaleY,
+            GizmoMode::ScaleZ,
+            GizmoMode::ScaleXY,
+            GizmoMode::ScaleXZ,
+            GizmoMode::ScaleYZ,
+        ] {
+            draw_base.modes.remove(m);
+        }
+    }
+    if scale_uniform_active.is_some() {
+        // Maya hides the three plane squares as soon as the centre cube is pressed, and keeps
+        // them hidden until release. The axis cubes stay visible.
+        for m in [GizmoMode::ScaleXY, GizmoMode::ScaleXZ, GizmoMode::ScaleYZ] {
+            draw_base.modes.remove(m);
+        }
     }
     if scale_uniform_drag.is_some() {
+        // During the uniform drag the custom axis cubes replace the base axis handles.
         for m in [GizmoMode::ScaleX, GizmoMode::ScaleY, GizmoMode::ScaleZ] {
             draw_base.modes.remove(m);
         }
     }
     if let Some(h) = scale_plane_drag {
-        for i in previous_state_axes(Some(h)) {
-            draw_base.modes.remove([GizmoMode::ScaleX, GizmoMode::ScaleY, GizmoMode::ScaleZ][i]);
+        if scale_axis_lock.is_some() {
+            // Ctrl+axis: the custom cubes cover all three axes, and the plane handle is not the
+            // grabbed one in Maya, so hide the base copies to avoid a second, red/yellow handle.
+            for m in [
+                GizmoMode::ScaleX,
+                GizmoMode::ScaleY,
+                GizmoMode::ScaleZ,
+                GizmoMode::ScaleXY,
+                GizmoMode::ScaleXZ,
+                GizmoMode::ScaleYZ,
+            ] {
+                draw_base.modes.remove(m);
+            }
+        } else {
+            for i in previous_state_axes(Some(h)) {
+                draw_base.modes.remove([GizmoMode::ScaleX, GizmoMode::ScaleY, GizmoMode::ScaleZ][i]);
+            }
+            // Only the clicked plane handle stays visible until release.
+            for m in [GizmoMode::ScaleXY, GizmoMode::ScaleXZ, GizmoMode::ScaleYZ] {
+                if m != h {
+                    draw_base.modes.remove(m);
+                }
+            }
         }
     }
     if center_square {
@@ -2739,11 +2852,6 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             };
             [f(c.x, s.x), f(c.y, s.y), f(c.z, s.z)]
         });
-        if let Some(d) = drag {
-            draw_scale_previous(painter, d, cv, app.vps[idx].rect, gizmo_size, app.prefs.manip_prev_size * app.manip_size);
-        } else if let Some(h) = scale_pressed {
-            draw_scale_old_axes(painter, draw_pivot, draw_rot, cv, app.vps[idx].rect, gizmo_size, app.prefs.manip_prev_size * app.manip_size, &previous_state_axes(Some(h)));
-        }
         if let Some(h) = scale_custom_axis {
             let dragged = [
                 h == GizmoMode::ScaleX,
@@ -2762,7 +2870,16 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             for i in previous_state_axes(Some(h)) {
                 free[i] = true;
             }
-            draw_scale_axis_cubes(painter, draw_pivot, draw_rot, cv, app.vps[idx].rect, gizmo_size, app.manip_size, Some(h), free, free, factors);
+            // Ctrl+axis shows all three cubes but highlights only the locked one.
+            let color_handle = Some(scale_color_handle(h, scale_axis_lock));
+            let axes = if scale_axis_lock.is_some() { [true; 3] } else { free };
+            draw_scale_axis_cubes(painter, draw_pivot, draw_rot, cv, app.vps[idx].rect, gizmo_size, app.manip_size, color_handle, axes, free, factors);
+        }
+        // Maya draws the previous-state ghost sticks on top of the current cubes.
+        if let Some(d) = drag {
+            draw_scale_previous(painter, d, cv, app.vps[idx].rect, gizmo_size, app.prefs.manip_prev_size * app.manip_size);
+        } else if let Some(h) = scale_pressed {
+            draw_scale_old_axes(painter, draw_pivot, draw_rot, cv, app.vps[idx].rect, gizmo_size, app.prefs.manip_prev_size * app.manip_size, &previous_state_axes(Some(h)));
         }
     }
     // Highlight a remembered/active handle by drawing it again above the full gizmo.
@@ -2770,7 +2887,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     // While the cursor is on that handle, draw the overlay in the hover colour instead of
     // suppressing it; the base gizmo's own hover tint can arrive a frame later, which made the
     // selected axis flash back to its red/green/blue colour.
-    if solo.is_none() && lmb_plane.is_none() && scale_custom_axis.is_none() && !(mode_tool == Tool::Rotate && app.vp_state.drag.as_ref().is_some_and(|d| d.vp == idx)) {
+    if solo.is_none() && lmb_plane.is_none() && scale_custom_axis.is_none() && scale_axis_lock.is_none() && !(mode_tool == Tool::Rotate && app.vp_state.drag.as_ref().is_some_and(|d| d.vp == idx)) {
         if let Some(h) = active_draw.filter(|m| !matches!(m, GizmoMode::TranslateView | GizmoMode::ScaleUniform | GizmoMode::Arcball)) {
             let mut hl_base = base;
             hl_base.mode_override = Some(h);
@@ -2837,7 +2954,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 let pivots = pivot_mode.then(|| objs.iter().map(|(o, _)| app.s.world_pivot(o)).collect());
                 let (comps, weights, mirror) = if extrude.is_some() { (vec![], vec![], vec![]) } else { (comps, weights, mirror) };
                 let local_scales: Vec<DVec3> = objs.iter().map(|(o, _)| app.s.node(o).map(|n| DVec3::from(n.xf.s)).unwrap_or(DVec3::ONE)).collect();
-                app.vp_state.drag = Some(GizmoDrag { vp: idx, start: tf, cur: tf, objects: objs, local_scales, comps, tool: if extrude.is_some() || pivot_mode { Tool::Move } else { app.tool }, pivots, weights, mirror, extrude, handle: drag_handle, js_drag, press_px: auto_origin.or(mmb_press).unwrap_or(cursor), rebase });
+                app.vp_state.drag = Some(GizmoDrag { vp: idx, start: tf, cur: tf, objects: objs, local_scales, comps, tool: if extrude.is_some() || pivot_mode { Tool::Move } else { app.tool }, pivots, weights, mirror, extrude, handle: drag_handle, axis_lock, js_drag, press_px: auto_origin.or(mmb_press).unwrap_or(cursor), rebase });
             }
             let d = app.vp_state.drag.as_mut().unwrap();
             if let Some(n) = new_tfs.first() {
@@ -2869,7 +2986,14 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                     }
                     GizmoMode::ScaleX | GizmoMode::ScaleY | GizmoMode::ScaleZ | GizmoMode::ScaleXY | GizmoMode::ScaleXZ | GizmoMode::ScaleYZ | GizmoMode::ScaleUniform => {
                         let snap = app.vp_state.discrete[2].then_some(app.vp_state.snap_scale);
-                        let m = js_scale(handle, dx, snap);
+                        // Maya drags the scale handle along its 3D axis projection; only the
+                        // uniform centre keeps the horizontal drag.
+                        let drag = if handle == GizmoMode::ScaleUniform {
+                            dx
+                        } else {
+                            scale_drag_along(handle, d, cv, app.vps[idx].rect, cursor).unwrap_or(dx)
+                        };
+                        let m = js_scale(handle, drag, snap);
                         d.cur.scale = (m * DVec3::from(d.start.scale)).into();
                         d.cur.rotation = d.start.rotation;
                         d.cur.translation = d.start.translation;
@@ -3733,6 +3857,9 @@ mod tests {
         assert_eq!(r.inactive_alpha, 1.0);
         assert_eq!(r.gizmo_size, MANIP_SIZE * ROTATE_SIZE_SCALE);
         assert_eq!(r.x_color, Color32::from_rgb(255, 0, 0));
+        let s = manip_visuals(Tool::Scale, 1.0);
+        assert_eq!(s.shaft_width, Some(1.0));
+        assert_eq!(s.inactive_alpha, 1.0);
         assert_eq!(manip_visuals(Tool::Move, 2.0).gizmo_size, MANIP_SIZE * 2.0);
     }
 
@@ -3740,6 +3867,32 @@ mod tests {
     #[test]
     fn rotate_inner_ring_matches_the_axis_rings() {
         assert_eq!(rotate_inner_radius(115.0), 115.0);
+    }
+
+    /// A Scale plane handle highlights the cubes of its two free axes; the locked axis keeps its
+    /// colour. A single-axis handle highlights only that axis.
+    #[test]
+    fn scale_plane_drag_highlights_the_free_axes() {
+        let yellow = MANIP_SELECTED;
+        assert_eq!(scale_cube_color(Some(GizmoMode::ScaleX), 0), yellow);
+        assert_eq!(scale_cube_color(Some(GizmoMode::ScaleX), 1), AXIS_COLORS[1]);
+        // ScaleXY locks X, so Y and Z are the free axes.
+        assert_eq!(scale_cube_color(Some(GizmoMode::ScaleXY), 0), AXIS_COLORS[0]);
+        assert_eq!(scale_cube_color(Some(GizmoMode::ScaleXY), 1), yellow);
+        assert_eq!(scale_cube_color(Some(GizmoMode::ScaleXY), 2), yellow);
+        // Ctrl+X runs as ScaleXY but Maya highlights only the locked X cube.
+        assert_eq!(scale_color_handle(GizmoMode::ScaleXY, Some(0)), GizmoMode::ScaleX);
+        let locked = Some(scale_color_handle(GizmoMode::ScaleXY, Some(0)));
+        assert_eq!(scale_cube_color(locked, 0), yellow);
+        assert_eq!(scale_cube_color(locked, 1), AXIS_COLORS[1]);
+        assert_eq!(scale_cube_color(locked, 2), AXIS_COLORS[2]);
+        // Without Ctrl the direct plane drag keeps highlighting its free axes.
+        assert_eq!(scale_color_handle(GizmoMode::ScaleXY, None), GizmoMode::ScaleXY);
+        assert_eq!(scale_axis_index(GizmoMode::ScaleX), Some(0));
+        assert_eq!(scale_axis_index(GizmoMode::ScaleXY), None);
+        // Maya's saturated centre cube, and pure yellow when the centre itself is grabbed.
+        assert_eq!(scale_center_color(Some(GizmoMode::ScaleX)), Color32::from_rgb(0, 255, 255));
+        assert_eq!(scale_center_color(Some(GizmoMode::ScaleUniform)), yellow);
     }
 
     /// Maya collapses the Move gizmo to the clicked axis while the LMB is held; centre, plane,
@@ -4021,6 +4174,39 @@ mod tests {
         }
     }
 
+    /// The scale axis cube is pickable across its whole drawn shape, not just the shaft end point.
+    #[test]
+    fn scale_cubes_pick_from_the_whole_cube() {
+        let (cv, rect) = {
+            let mut s = Scene::new();
+            let id = s.create_mesh("polyCube", &Params::new(), None);
+            let mut vp = viewport::Viewport::new("persp");
+            vp.rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+            let b = s.world_bbox(&id);
+            viewport::frame_box(&mut s, "persp", &b, 800.0 / 600.0);
+            (viewport::cam_view(&s, "persp", [800.0, 600.0]), vp.rect)
+        };
+        let visuals = manip_visuals(Tool::Scale, 1.0);
+        let cfg = GizmoConfig {
+            view_matrix: cv.view.into(),
+            projection_matrix: cv.proj.into(),
+            viewport: rect,
+            modes: GizmoMode::all_scale(),
+            orientation: GizmoOrientation::Global,
+            visuals,
+            ..Default::default()
+        };
+        let tf = Transform::from_scale_rotation_translation(DVec3::ONE, DQuat::IDENTITY, DVec3::ZERO);
+        let mvp = cv.view_proj();
+        let scale_factor = mvp.w_axis.w as f32 / cv.proj.x_axis.x as f32 / rect.width() * 2.0;
+        let end = DVec3::X * ((visuals.gizmo_size - 6.0) as f64 * scale_factor as f64);
+        let p = cv.project(end, rect).expect("X scale cube on screen");
+        // The old shaft-end pick stopped at 6.5 px; the cube extends further out.
+        for d in [vec2(7.0, 0.0), vec2(0.0, 7.0), vec2(5.0, 5.0)] {
+            assert_eq!(handle_at(&cfg, p + d, &tf), Some(GizmoMode::ScaleX), "probe {d:?}");
+        }
+    }
+
     #[test]
     fn previous_state_shows_only_the_dragged_axis() {
         assert_eq!(previous_state_axes(Some(GizmoMode::TranslateX)), vec![0]);
@@ -4064,6 +4250,16 @@ mod tests {
         assert!(is_center_handle(GizmoMode::RotateView));
         assert!(is_center_handle(GizmoMode::ScaleUniform));
         assert!(!is_center_handle(GizmoMode::TranslateX));
+    }
+
+    /// Shift+MMB scale uses the screen projection of the handle axis, not horizontal dx.
+    #[test]
+    fn scale_drag_follows_the_projected_axis() {
+        let (p, q) = (Pos2::new(100.0, 100.0), Pos2::new(200.0, 100.0));
+        let along = |cursor: Pos2| along_projected(p, q, p, cursor).unwrap();
+        assert!((along(Pos2::new(150.0, 100.0)) - 50.0).abs() < 1e-6);
+        assert!((along(Pos2::new(50.0, 100.0)) + 50.0).abs() < 1e-6);
+        assert!(along(Pos2::new(100.0, 0.0)).abs() < 1e-6);
     }
 
     #[test]

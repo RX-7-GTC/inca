@@ -2,7 +2,7 @@ use glam::DVec3;
 use ecolor::Color32;
 use std::ops::Add;
 
-use crate::math::{round_to_interval, world_to_screen, Pos2, Vec2};
+use crate::math::{ray_to_plane_origin, round_to_interval, world_to_screen, Pos2, Vec2};
 
 use crate::subgizmo::common::{
     arrow_end, draw_arrow, draw_gizmo_cube, draw_plane, gizmo_color_solid, gizmo_local_normal,
@@ -56,7 +56,12 @@ impl SubGizmoKind for Scale {
             ),
             (TransformKind::Plane, _) => pick_plane(&subgizmo.config, ray, subgizmo.direction),
             (TransformKind::Axis, _) => {
-                pick_arrow(&subgizmo.config, ray, subgizmo.direction, subgizmo.mode)
+                let pick = pick_arrow(&subgizmo.config, ray, subgizmo.direction, subgizmo.mode);
+                if pick.picked {
+                    pick
+                } else {
+                    pick_cube(subgizmo, ray, subgizmo.mode)
+                }
             }
         }
     }
@@ -151,6 +156,23 @@ impl SubGizmoKind for Scale {
                 draw_plane(&subgizmo.config, subgizmo.focused, subgizmo.direction)
             }
         }
+    }
+}
+
+/// Maya picks the whole scale cube at the end of an axis, not only the shaft end point. The cube
+/// is drawn with a 5.2 px half-size, so test a screen circle of that radius plus the normal focus
+/// distance around its centre.
+fn pick_cube(subgizmo: &ScaleSubGizmo, ray: Ray, mode: GizmoMode) -> PickResult {
+    const CUBE_HALF_PX: f32 = 5.2;
+    let config = &subgizmo.config;
+    let end = arrow_end(config, subgizmo.direction, mode);
+    let center = if config.local_space() { config.rotation * end + config.translation } else { end + config.translation };
+    let radius = (config.scale_factor * CUBE_HALF_PX) as f64;
+    let (t, dist) = ray_to_plane_origin(-config.view_forward(), center, ray.origin, ray.direction);
+    PickResult {
+        subgizmo_point: center,
+        picked: dist <= radius + config.focus_distance as f64,
+        t,
     }
 }
 
