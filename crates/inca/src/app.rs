@@ -1746,9 +1746,9 @@ impl eframe::App for IncaApp {
         crate::project::autosave_tick(self, ctx.input(|i| i.time));
         crate::menus::hotbox(self, &ctx);
         crate::test_hook::step(self, &ctx);
-        // Multi-Cut uses Maya's knife cursor over the 3D view. Set it after every window and
-        // menu so a floating panel on top of the viewport keeps its own cursor.
-        let cursor = match self.tool {
+        // Tool cursors over the 3D view. Elsewhere our own default arrow replaces the OS pointer,
+        // except where a widget asks for a semantic cursor (text, hand, resize, ...).
+        let tool_cursor = match self.tool {
             Tool::MultiCut if self.mesh_tool.move_drag.is_some() || self.mesh_tool.hover_point.is_some() => crate::icons::move_point_cursor(),
             Tool::MultiCut => crate::icons::multicut_cursor(),
             Tool::Move | Tool::Rotate | Tool::Scale => crate::icons::transform_cursor(),
@@ -1757,8 +1757,21 @@ impl eframe::App for IncaApp {
         let pointer = ctx.pointer_hover_pos();
         let over_viewport = pointer.is_some_and(|p| self.vps.iter().any(|v| v.rect.contains(p)));
         let top_layer = pointer.and_then(|p| ctx.layer_id_at(p));
-        let cursor = (over_viewport && top_layer.is_some_and(|l| l == egui::LayerId::background())).then_some(cursor).flatten();
-        ctx.set_cursor_image(cursor);
+        let over_viewport_bg = over_viewport && top_layer.is_some_and(|l| l == egui::LayerId::background());
+        // A custom cursor already requested by the viewport (Tab select) wins.
+        let already_custom = ctx.output(|o| o.cursor_image.is_some());
+        let cursor = if already_custom {
+            None
+        } else if over_viewport_bg && tool_cursor.is_some() {
+            tool_cursor
+        } else if ctx.output(|o| o.cursor_icon == egui::CursorIcon::Default) {
+            crate::icons::default_cursor()
+        } else {
+            None
+        };
+        if !already_custom {
+            ctx.set_cursor_image(cursor);
+        }
         std::mem::swap(&mut self.windows_state.window_seen, &mut self.windows_state.window_seen_now);
         if self.panels.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2060,6 +2073,22 @@ mod tests {
         run(&mut app, vec![key]);
         assert_eq!(app.tool, Tool::Rotate, "E did not switch to Rotate");
         assert!(!app.panels.cb_armed, "tool change must disarm the channel manipulator");
+    }
+
+    #[test]
+    fn select_tool_uses_the_custom_default_cursor() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        app.tool = Tool::Select;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(raw_with(vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        out.textures_delta.clear();
+        let center = app.vps[app.active_vp].rect.center();
+        let mut out = ctx.run_ui(raw_with(vec![egui::Event::PointerMoved(center)]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        out.textures_delta.clear();
+        assert_eq!(out.platform_output.cursor_image.as_ref().map(|c| c.size), Some([64, 64]), "Select tool did not set Inca's default cursor");
     }
 
     #[test]
