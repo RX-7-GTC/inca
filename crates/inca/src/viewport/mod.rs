@@ -3,7 +3,7 @@
 pub mod gpu;
 
 use egui::{Color32, Pos2, Rect, Stroke};
-use glam::{DMat4, DQuat, DVec2, DVec3, Mat4};
+use glam::{DMat4, DQuat, DVec2, DVec3, DVec4, Mat4};
 use gpu::*;
 use inca_core::math::{euler_deg_from_quat, quat_from_euler_deg, Aabb, Ray};
 use inca_core::mesh::{PolyMesh, Topo};
@@ -188,6 +188,15 @@ impl CamView {
     pub fn view_proj(&self) -> DMat4 {
         self.proj * self.view
     }
+    /// The view-projection the GPU draws with. Perspective views get reversed depth (near 1,
+    /// far 0): with a float depth buffer it keeps nearly constant relative precision with
+    /// distance, so a small object far from the camera doesn't depth-fight its own back faces
+    /// and back edges (#35). Ortho depth is linear, where forward depth is the more precise
+    /// one, so ortho views keep it (`FrameUniform::reversed_depth` picks the matching depth
+    /// test). Picking and the manipulators keep the forward `proj`.
+    pub fn gpu_view_proj(&self) -> DMat4 {
+        if self.ortho { self.view_proj() } else { reverse_depth(self.proj) * self.view }
+    }
     /// World -> screen (relative to the viewport rect). Returns None behind the camera.
     pub fn project(&self, p: DVec3, rect: Rect) -> Option<Pos2> {
         let c = self.view_proj() * p.extend(1.0);
@@ -220,6 +229,14 @@ impl CamView {
 
 pub fn camera_id(s: &Scene, name: &str) -> Option<Id> {
     s.find(name).filter(|i| matches!(s.node(i).map(|n| &n.shape), Some(Shape::Camera(_)))).or_else(|| s.find("persp"))
+}
+
+/// A 0..1 depth projection with its depth reversed: clip z becomes w - z, so NDC depth d
+/// becomes 1 - d. Done in f64 before the f32 upload, so the matrix is as exact as building it
+/// with near and far swapped.
+pub fn reverse_depth(proj: DMat4) -> DMat4 {
+    let flip = DMat4::from_cols(DVec4::X, DVec4::Y, DVec4::new(0.0, 0.0, -1.0, 0.0), DVec4::new(0.0, 0.0, 1.0, 1.0));
+    flip * proj
 }
 
 pub fn cam_view(s: &Scene, cam: &str, size: [f32; 2]) -> CamView {
@@ -1397,7 +1414,7 @@ pub fn frame_uniform(s: &Scene, vp: &Viewport, cv: &CamView, bg_mode: usize) -> 
         }
     }
     FrameUniform {
-        view_proj: m4(cv.view_proj()),
+        view_proj: m4(cv.gpu_view_proj()),
         view: m4(cv.view),
         cam_pos: [cv.eye.x as f32, cv.eye.y as f32, cv.eye.z as f32, if cv.ortho { 1.0 } else { 0.0 }],
         cam_dir: [cv.fwd.x as f32, cv.fwd.y as f32, cv.fwd.z as f32, 0.0],
@@ -3177,6 +3194,61 @@ mod tests {
         // the ray through the projected point passes the point
         let t = (p - r.origin).dot(r.dir);
         assert!((r.at(t) - p).length() < 1e-6);
+    }
+
+    #[test]
+    fn gpu_depth_is_reversed() {
+        // near maps to 1 and far to 0, x/y and w are unchanged (perspective and ortho)
+        for ortho in [false, true] {
+            let proj = if ortho { DMat4::orthographic_rh(-5.0, 5.0, -5.0, 5.0, 0.1, 100.0) } else { DMat4::perspective_rh(0.8, 1.5, 0.1, 100.0) };
+            let r = reverse_depth(proj);
+            for (z, want) in [(-0.1, 1.0), (-100.0, 0.0)] {
+                let p = DVec4::new(0.3, -0.2, z, 1.0);
+                let (a, b) = (proj * p, r * p);
+                assert!((b.z / b.w - want).abs() < 1e-9, "ortho {ortho} z {z}: {}", b.z / b.w);
+                assert!((b.z / b.w - (1.0 - a.z / a.w)).abs() < 1e-9);
+                assert_eq!((a.x, a.y, a.w), (b.x, b.y, b.w));
+            }
+        }
+    }
+
+    #[test]
+    fn only_perspective_views_draw_with_reversed_depth() {
+        // the uploaded view-projection and the depth test the GPU picks must agree: reversed for
+        // perspective, forward for ortho (where linear forward depth is the more precise one)
+        let (s, vp, persp, _) = setup();
+        let top = cam_view(&s, "top", [800.0, 600.0]);
+        assert!(top.ortho && !persp.ortho);
+        for cv in [&persp, &top] {
+            let f = frame_uniform(&s, &vp, cv, 0);
+            assert_eq!(f.reversed_depth(), !cv.ortho);
+            let near = cv.eye + cv.fwd * 1.0;
+            let far = cv.eye + cv.fwd * 50.0;
+            let d = |p: DVec3| {
+                let c = cv.gpu_view_proj() * p.extend(1.0);
+                c.z / c.w
+            };
+            // nearer is greater with reversed depth, smaller with forward depth
+            assert_eq!(d(near) > d(far), f.reversed_depth(), "ortho {}", cv.ortho);
+        }
+    }
+
+    #[test]
+    fn far_small_object_keeps_its_depth_order_in_f32() {
+        // #35: a 1-unit cube 1000 units away (near 0.1, far 10000). The GPU gets an f32
+        // view-projection and stores f32 depth; the front face must stay clearly nearer than the
+        // back face, which forward 0..1 depth could not do (about one ulp apart)
+        let proj = DMat4::perspective_rh(0.01, 1.0, 0.1, 10000.0);
+        let depth = |m: DMat4, z: f32| {
+            let c = m.as_mat4() * glam::Vec4::new(0.0, 0.0, z, 1.0);
+            c.z / c.w
+        };
+        let fwd = (depth(proj, -1000.5), depth(proj, -999.5));
+        let rev = (depth(reverse_depth(proj), -1000.5), depth(reverse_depth(proj), -999.5));
+        let ulps = |a: f32, b: f32| (a.to_bits() as i64 - b.to_bits() as i64).abs();
+        assert!(rev.1 > rev.0, "front must be nearer (greater) in reversed depth");
+        assert!(ulps(rev.0, rev.1) > 1000, "reversed: {} ulps apart", ulps(rev.0, rev.1));
+        assert!(ulps(fwd.0, fwd.1) < 10, "forward depth was expected to be nearly flat: {}", ulps(fwd.0, fwd.1));
     }
 
     #[test]

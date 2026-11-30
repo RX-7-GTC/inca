@@ -92,6 +92,15 @@ pub struct GpuLight {
     pub half_v: [f32; 4],
 }
 
+/// The depth-tested viewport pipelines for one depth direction.
+struct DepthPipes {
+    mesh: wgpu::RenderPipeline,
+    trans: wgpu::RenderPipeline,
+    blend: wgpu::RenderPipeline,
+    line: wgpu::RenderPipeline,
+    point: wgpu::RenderPipeline,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct FrameUniform {
@@ -116,6 +125,14 @@ pub struct FrameUniform {
     /// x = first depth-array layer (-1 = no shadows), y = type (1 ortho, 2 spot, 3 point),
     /// z = PCF softness (JS `shadowRadius`)
     pub shadow_info: [[f32; 4]; MAX_LIGHTS],
+}
+
+impl FrameUniform {
+    /// Whether this frame draws with reversed depth: perspective views do, ortho views
+    /// (`cam_pos.w` = 1) keep forward depth. Matches `CamView::gpu_view_proj`.
+    pub fn reversed_depth(&self) -> bool {
+        self.cam_pos[3] < 0.5
+    }
 }
 
 #[repr(C)]
@@ -411,12 +428,10 @@ pub struct Gpu {
     /// group 0 binding 2: sampler for the resolved opaque colour (transmission pass)
     trans_samp: wgpu::Sampler,
     bg_pipe: wgpu::RenderPipeline,
-    mesh_pipe: wgpu::RenderPipeline,
-    trans_pipe: wgpu::RenderPipeline,
-    blend_pipe: wgpu::RenderPipeline,
-    line_pipe: wgpu::RenderPipeline,
+    /// the depth-tested pipelines for forward depth `[0]` (ortho views) and reversed depth `[1]`
+    /// (perspective views), see `FrameUniform::reversed_depth`
+    depth_pipes: [DepthPipes; 2],
     line_top_pipe: wgpu::RenderPipeline,
-    point_pipe: wgpu::RenderPipeline,
     draw_buf: wgpu::Buffer,
     draw_cap: u64,
     draw_bg: wgpu::BindGroup,
@@ -662,7 +677,6 @@ impl Gpu {
         // wire bias cannot do this: at the default camera distance it is larger than the
         // whole depth range of a small object and hidden back edges bleed through.
         let no_bias = wgpu::DepthBiasState::default();
-        let mesh_bias = wgpu::DepthBiasState { constant: 1, slope_scale: 1.0, clamp: 0.0 };
         let target = |blend: Option<wgpu::BlendState>| [Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })];
         let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
         let mk = |label: &str, vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout>], topo: wgpu::PrimitiveTopology, ds: Option<wgpu::DepthStencilState>, blend: Option<wgpu::BlendState>| {
@@ -684,14 +698,25 @@ impl Gpu {
         point_vb.step_mode = wgpu::VertexStepMode::Instance;
         let point_vbs = [Some(point_vb)];
         let bg_pipe = mk("bg", "vs_bg", "fs_bg", &[], wgpu::PrimitiveTopology::TriangleList, depth(false, wgpu::CompareFunction::Always, no_bias), None);
-        let mesh_pipe = mk("mesh", "vs_mesh", "fs_mesh", &mesh_vb, wgpu::PrimitiveTopology::TriangleList, depth(true, wgpu::CompareFunction::LessEqual, mesh_bias), None);
-        // transmissive meshes write depth like opaque ones (three.js keeps `transparent` false
-        // for transmission); alpha blending still handles a reduced material opacity.
-        let trans_pipe = mk("transmission", "vs_mesh", "fs_mesh", &mesh_vb, wgpu::PrimitiveTopology::TriangleList, depth(true, wgpu::CompareFunction::LessEqual, mesh_bias), alpha);
-        let blend_pipe = mk("blend", "vs_mesh", "fs_mesh", &mesh_vb, wgpu::PrimitiveTopology::TriangleList, depth(false, wgpu::CompareFunction::LessEqual, no_bias), alpha);
-        let line_pipe = mk("line", "vs_line", "fs_line", &line_vb, wgpu::PrimitiveTopology::LineList, depth(true, wgpu::CompareFunction::LessEqual, no_bias), alpha);
+        // Perspective views use reversed depth (near 1, far 0): with a float depth buffer it keeps
+        // nearly constant relative precision, so a small object far away doesn't depth-fight
+        // its own back faces and edges (#35). Ortho depth is linear, where forward depth is the
+        // more precise one, so ortho views keep it. Reversed, GreaterEqual passes nearer
+        // fragments and the mesh offset is negated to still push the surface away.
+        let depth_pipes = [false, true].map(|reversed| {
+            let (test, sign) = if reversed { (wgpu::CompareFunction::GreaterEqual, -1) } else { (wgpu::CompareFunction::LessEqual, 1) };
+            let mesh_bias = wgpu::DepthBiasState { constant: sign, slope_scale: sign as f32, clamp: 0.0 };
+            DepthPipes {
+                mesh: mk("mesh", "vs_mesh", "fs_mesh", &mesh_vb, wgpu::PrimitiveTopology::TriangleList, depth(true, test, mesh_bias), None),
+                // transmissive meshes write depth like opaque ones (three.js keeps `transparent`
+                // false for transmission); alpha blending still handles a reduced material opacity.
+                trans: mk("transmission", "vs_mesh", "fs_mesh", &mesh_vb, wgpu::PrimitiveTopology::TriangleList, depth(true, test, mesh_bias), alpha),
+                blend: mk("blend", "vs_mesh", "fs_mesh", &mesh_vb, wgpu::PrimitiveTopology::TriangleList, depth(false, test, no_bias), alpha),
+                line: mk("line", "vs_line", "fs_line", &line_vb, wgpu::PrimitiveTopology::LineList, depth(true, test, no_bias), alpha),
+                point: mk("points", "vs_point", "fs_point", &point_vbs, wgpu::PrimitiveTopology::TriangleList, depth(true, test, no_bias), None),
+            }
+        });
         let line_top_pipe = mk("line top", "vs_line", "fs_line", &line_vb, wgpu::PrimitiveTopology::LineList, depth(false, wgpu::CompareFunction::Always, no_bias), alpha);
-        let point_pipe = mk("points", "vs_point", "fs_point", &point_vbs, wgpu::PrimitiveTopology::TriangleList, depth(true, wgpu::CompareFunction::LessEqual, no_bias), None);
         let draw_cap = 256;
         let (draw_buf, draw_bg) = Self::make_draw_buf(&device, &draw_bgl, draw_cap);
         Gpu {
@@ -722,12 +747,8 @@ impl Gpu {
             sky_ok: false,
             trans_samp,
             bg_pipe,
-            mesh_pipe,
-            trans_pipe,
-            blend_pipe,
-            line_pipe,
+            depth_pipes,
             line_top_pipe,
-            point_pipe,
             draw_buf,
             draw_cap,
             draw_bg,
@@ -1234,7 +1255,8 @@ impl Gpu {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: keep }),
+                    // the far plane: 0 with reversed depth, 1 with forward depth
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(if frame.reversed_depth() { 0.0 } else { 1.0 }), store: keep }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -1254,7 +1276,7 @@ impl Gpu {
             } else {
                 &[Pass::LinesUnder, Pass::Mesh, Pass::MeshTransmission, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LinesTop]
             };
-            self.draw_cmds(&mut rp, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, first);
+            self.draw_cmds(&mut rp, frame, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, first);
         }
         if has_trans {
             // three.js renders the opaque scene into a separate transmission target first;
@@ -1286,20 +1308,22 @@ impl Gpu {
             rp.set_bind_group(1, &self.draw_bg, &[0]);
             rp.set_bind_group(2, &self.tex_bg, &[]);
             rp.set_bind_group(3, &shadow.bg, &[]);
-            self.draw_cmds(&mut rp, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, &[Pass::MeshTransmission, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LinesTop]);
+            self.draw_cmds(&mut rp, frame, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, &[Pass::MeshTransmission, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LinesTop]);
         }
         self.queue.submit([enc.finish()]);
     }
 
-    fn draw_cmds(&self, rp: &mut wgpu::RenderPass<'_>, draws: &[DrawCmd], tri_buf: Option<&wgpu::Buffer>, line_buf: Option<&wgpu::Buffer>, ranges: &[(u32, u32)], passes: &[Pass]) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cmds(&self, rp: &mut wgpu::RenderPass<'_>, frame: &FrameUniform, draws: &[DrawCmd], tri_buf: Option<&wgpu::Buffer>, line_buf: Option<&wgpu::Buffer>, ranges: &[(u32, u32)], passes: &[Pass]) {
+        let dp = &self.depth_pipes[frame.reversed_depth() as usize];
         for &pass in passes {
             rp.set_pipeline(match pass {
                 Pass::LinesUnder => &self.line_top_pipe,
-                Pass::Mesh => &self.mesh_pipe,
-                Pass::MeshTransmission => &self.trans_pipe,
-                Pass::MeshBlend => &self.blend_pipe,
-                Pass::Lines => &self.line_pipe,
-                Pass::Points => &self.point_pipe,
+                Pass::Mesh => &dp.mesh,
+                Pass::MeshTransmission => &dp.trans,
+                Pass::MeshBlend => &dp.blend,
+                Pass::Lines => &dp.line,
+                Pass::Points => &dp.point,
                 Pass::LinesTop => &self.line_top_pipe,
             });
             for (i, d) in draws.iter().enumerate() {
