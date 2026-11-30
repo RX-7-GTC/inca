@@ -107,6 +107,13 @@ pub fn move_point_cursor() -> Option<egui::CustomCursorImage> {
     CURSOR.get_or_init(|| cursor_from_icon("movePointCursor", 32, [3, 3])).clone()
 }
 
+/// Maya's transform-tool cursor: a thin black/white/black wireframe square centred on the pointer
+/// hotspot, with the standard arrow's tip at the same point.
+pub fn transform_cursor() -> Option<egui::CustomCursorImage> {
+    static CURSOR: OnceLock<Option<egui::CustomCursorImage>> = OnceLock::new();
+    CURSOR.get_or_init(|| cursor_from_icon("transformCursor", 64, [32, 32])).clone()
+}
+
 /// A square icon button like the JS `.ib` (hover grey, blue-grey when on).
 pub fn button(ui: &mut Ui, name: &str, tip: &str, on: bool, size: f32) -> Response {
     button_ex(ui, name, tip, on, size, size - 4.0, true)
@@ -169,5 +176,26 @@ mod tests {
         assert_eq!(c.size, [32, 32]);
         assert_eq!(c.rgba.len(), 32 * 32 * 4);
         assert!(c.rgba.chunks(4).any(|p| p[3] > 0), "cursor is fully transparent");
+    }
+
+    #[test]
+    fn transform_cursor_square_is_centred_on_the_hotspot() {
+        let c = transform_cursor().expect("transform cursor");
+        assert_eq!(c.size, [64, 64]);
+        assert_eq!(c.hotspot, [32, 32]);
+        assert_eq!(c.rgba.len(), 64 * 64 * 4);
+        let px = |x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            [c.rgba[i], c.rgba[i + 1], c.rgba[i + 2], c.rgba[i + 3]]
+        };
+        // Black / white / black bands, then a transparent centre; the arrow tip is in that centre.
+        let outer = px(32, 24);
+        assert!(outer[3] > 150 && outer[0] < 60, "outer black band: {outer:?}");
+        let white = px(32, 26);
+        assert!(white[3] > 200 && white[0] > 200, "white band: {white:?}");
+        let inner = px(32, 27);
+        assert!(inner[3] > 150 && inner[0] < 60, "inner black band: {inner:?}");
+        assert_eq!(px(32, 30)[3], 0, "square centre must stay transparent");
+        assert!(px(32, 32)[3] > 0, "arrow tip missing at the hotspot");
     }
 }

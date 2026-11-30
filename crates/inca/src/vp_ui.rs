@@ -30,6 +30,15 @@ const AXIS_COLORS: [Color32; 3] = [Color32::from_rgb(255, 0, 0), Color32::from_r
 const MOVE_CENTER_IDLE: Color32 = Color32::from_rgb(253, 255, 136);
 /// The Move centre square under the cursor: Maya's bright yellow, distinct from the pale idle one.
 const MOVE_CENTER_HOVER: Color32 = Color32::from_rgb(255, 255, 0);
+/// The transform cursor's square is ~15.5 px wide in its 64 px bitmap, centred on the pointer.
+/// Manipulator picking uses its top-left vertex, not the pointer/square centre.
+const TRANSFORM_CURSOR_PICK_PX: f32 = 7.75;
+
+/// The manipulator pick point: the transform cursor square's top-left vertex.
+fn transform_pick(hover: Pos2, pixels_per_point: f32) -> Pos2 {
+    let d = TRANSFORM_CURSOR_PICK_PX / pixels_per_point.max(0.1);
+    hover - vec2(d, d)
+}
 
 /// Camera navigation mode of an Alt+drag in progress (JS `onDown`).
 #[derive(Clone, Copy, PartialEq)]
@@ -2410,7 +2419,10 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     let pointer = ui.input(|i| i.pointer.clone());
     let mods = ui.input(|i| i.modifiers);
     let ctrl = mods.ctrl || mods.command;
-    let cursor = pointer.hover_pos().unwrap_or_default();
+    let hover = pointer.hover_pos().unwrap_or_default();
+    // The transform cursor's square is the target: picking uses its top-left vertex, so the
+    // square catches a handle before the pointer reaches it.
+    let cursor = if app.tool.is_manip() { transform_pick(hover, ppp) } else { hover };
     // Maya's Hide Manipulator preference hides the idle manipulator so clicks pass through
     // to component/object selection. Do not abort a drag that is already underway.
     if manipulator_hidden(&app.prefs, ctrl, mods.shift, app.vp_state.drag.is_some()) {
@@ -2561,7 +2573,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         app.vp_state.auto_drag = Some(AutoDrag {
             vp: idx,
             button: if mmb_pressed { egui::PointerButton::Middle } else { egui::PointerButton::Primary },
-            origin: pointer.press_origin().unwrap_or(cursor),
+            origin: pointer.press_origin().map(|p| if app.tool.is_manip() { transform_pick(p, ppp) } else { p }).unwrap_or(cursor),
             tool: mode_tool,
             pivot,
             rot,
@@ -3867,6 +3879,14 @@ mod tests {
     #[test]
     fn rotate_inner_ring_matches_the_axis_rings() {
         assert_eq!(rotate_inner_radius(115.0), 115.0);
+    }
+
+    /// The manipulator picks at the transform cursor square's top-left vertex, not its centre.
+    #[test]
+    fn transform_cursor_picks_at_the_square_top_left_vertex() {
+        let hover = pos2(200.0, 150.0);
+        assert_eq!(transform_pick(hover, 1.0), pos2(192.25, 142.25));
+        assert_eq!(transform_pick(hover, 2.0), pos2(196.125, 146.125));
     }
 
     /// A Scale plane handle highlights the cubes of its two free axes; the locked axis keeps its

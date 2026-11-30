@@ -1747,6 +1747,7 @@ impl eframe::App for IncaApp {
         let cursor = match self.tool {
             Tool::MultiCut if self.mesh_tool.move_drag.is_some() || self.mesh_tool.hover_point.is_some() => crate::icons::move_point_cursor(),
             Tool::MultiCut => crate::icons::multicut_cursor(),
+            Tool::Move | Tool::Rotate | Tool::Scale => crate::icons::transform_cursor(),
             _ => None,
         };
         let pointer = ctx.pointer_hover_pos();
@@ -2017,6 +2018,24 @@ mod tests {
         let ck = app.s.anim_curves().keys().find(|k| k.contains("translateX")).expect("curve").clone();
         let times: Vec<f64> = app.s.anim_curves()[&ck].keys.iter().map(|k| k.t).collect();
         assert!(times.contains(&20.0), "timeline paste did not create a key at 20: {times:?}");
+    }
+
+    #[test]
+    fn transform_tool_uses_the_custom_cursor_over_the_viewport() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let id = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
+        app.s.select(std::slice::from_ref(&id), SelMode::Replace);
+        app.tool = Tool::Move;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(raw_with(vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        out.textures_delta.clear();
+        let center = app.vps[app.active_vp].rect.center();
+        let mut out = ctx.run_ui(raw_with(vec![egui::Event::PointerMoved(center)]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        out.textures_delta.clear();
+        assert_eq!(out.platform_output.cursor_image.as_ref().map(|c| c.size), Some([64, 64]), "Move tool did not set Maya's transform cursor");
     }
 
     #[test]
