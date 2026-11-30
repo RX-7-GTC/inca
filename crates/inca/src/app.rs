@@ -1095,6 +1095,10 @@ impl IncaApp {
         if self.show_manips_tool {
             self.inview = None;
         }
+        // A tool change also leaves the Channel Box virtual-slider/manipulator mode; otherwise
+        // it keeps overriding the viewport after Q/W/E/R. The blue channel selection stays.
+        self.panels.cb_armed = false;
+        self.panels.cb_pick_from_inview = false;
         self.end_extrude();
         self.show_manips_tool = false;
         if t.is_manip() {
@@ -2018,6 +2022,44 @@ mod tests {
         let ck = app.s.anim_curves().keys().find(|k| k.contains("translateX")).expect("curve").clone();
         let times: Vec<f64> = app.s.anim_curves()[&ck].keys.iter().map(|k| k.t).collect();
         assert!(times.contains(&20.0), "timeline paste did not create a key at 20: {times:?}");
+    }
+
+    #[test]
+    fn channel_box_name_click_does_not_block_tool_hotkeys() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        app.show_right = true;
+        app.right_tab = RightTab::ChannelBox;
+        app.tool = Tool::Select;
+        app.last_tool = Tool::Select;
+        let id = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
+        app.s.select(std::slice::from_ref(&id), SelMode::Replace);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut IncaApp, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(raw_with(events), |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+        };
+        for _ in 0..4 {
+            run(&mut app, vec![]);
+        }
+        let label = app
+            .panels
+            .cb_row_rects
+            .iter()
+            .find(|(_, a, _, _)| a == "translateX" || a == "tx")
+            .map(|(_, _, l, _)| *l)
+            .expect("translate X channel label");
+        run(&mut app, vec![egui::Event::PointerMoved(label.center())]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: label.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: label.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        run(&mut app, vec![]);
+        assert!(app.panels.cb_armed, "clicking the name should arm the channel manipulator");
+        let key = egui::Event::Key { key: egui::Key::E, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        run(&mut app, vec![key]);
+        assert_eq!(app.tool, Tool::Rotate, "E did not switch to Rotate");
+        assert!(!app.panels.cb_armed, "tool change must disarm the channel manipulator");
     }
 
     #[test]
