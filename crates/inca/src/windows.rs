@@ -202,7 +202,7 @@ impl WinState {
 
 /// Help > Getting Started / Mouse & Navigation (the JS HELP_HTML); *bold* runs are keys.
 const HELP: &[(&str, &[&str])] = &[
-    ("Navigating the viewport", &["*Alt + Left drag* tumble · *Alt + Middle drag* track (pan) · *Alt + Right drag* or *wheel* dolly (zoom)", "*F* frame selection · *A* frame all · *Space* (tap) toggles single/four view · *Space* (hold) shows the hotbox"]),
+    ("Navigating the viewport", &["*Alt + Left drag* tumble · *Alt + Middle drag* track (pan) · *Alt + Right drag* or *wheel* dolly (zoom)", "*F* frame selection · *A* frame all · *Space* (tap) toggles single/four view · *Space* (hold) shows the hotbox", "Linux: if *Alt + drag* moves the window instead, your desktop uses Alt for window moves. Set its window modifier key to *Super* (KDE: Window Behavior > Window Actions; GNOME: mouse-button-modifier in gsettings)."]),
     ("Selecting & transforming", &["*Q* select · *W* move · *E* rotate · *R* scale · *Y* last tool · *D*/*Insert* edit pivot · *+/-* manipulator size", "Click to select, *Shift* toggle, *Ctrl* deselect, *Ctrl+Shift* add, drag for marquee. Middle-drag moves along the last used axis.", "Hold *X* to snap to grid, *V* to snap to points, *J* for step rotation."]),
     ("Components", &["*Right-click* an object for its marking menu (Vertex / Edge / Face / Object Mode). *F8* object/component, *F9* vertex, *F10* edge, *F11* face. *Shift+Right-click* gives modeling tools. Double-click an edge to select its loop.", "*Ctrl+E* extrude · *Ctrl+B* bevel · *Ctrl+D* duplicate · *Ctrl+G* group · *P* parent · *B* soft select · *1/2/3* smooth preview"]),
     ("Display", &["*4* wireframe · *5* shaded · *6* textured · *7* use all lights · *Alt+A* X-ray · *Ctrl+1* isolate select · *Ctrl+H* hide"]),
