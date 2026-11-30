@@ -8754,7 +8754,7 @@ mod tests {
 
     /// The pointer position that puts the transform cursor's top-left vertex on `p`.
     fn aim(p: egui::Pos2) -> egui::Pos2 {
-        p + egui::vec2(7.75, 7.75)
+        p + egui::vec2(8.0, 8.0)
     }
 
     #[test]

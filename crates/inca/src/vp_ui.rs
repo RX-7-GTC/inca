@@ -30,9 +30,9 @@ const AXIS_COLORS: [Color32; 3] = [Color32::from_rgb(255, 0, 0), Color32::from_r
 const MOVE_CENTER_IDLE: Color32 = Color32::from_rgb(253, 255, 136);
 /// The Move centre square under the cursor: Maya's bright yellow, distinct from the pale idle one.
 const MOVE_CENTER_HOVER: Color32 = Color32::from_rgb(255, 255, 0);
-/// The transform cursor's square is ~15.5 px wide in its 64 px bitmap, centred on the pointer.
+/// The transform cursor's square is ~16 px wide in its 64 px bitmap, centred on the pointer.
 /// Manipulator picking uses its top-left vertex, not the pointer/square centre.
-const TRANSFORM_CURSOR_PICK_PX: f32 = 7.75;
+const TRANSFORM_CURSOR_PICK_PX: f32 = 8.0;
 
 /// The manipulator pick point: the transform cursor square's top-left vertex.
 fn transform_pick(hover: Pos2, pixels_per_point: f32) -> Pos2 {
@@ -3885,8 +3885,8 @@ mod tests {
     #[test]
     fn transform_cursor_picks_at_the_square_top_left_vertex() {
         let hover = pos2(200.0, 150.0);
-        assert_eq!(transform_pick(hover, 1.0), pos2(192.25, 142.25));
-        assert_eq!(transform_pick(hover, 2.0), pos2(196.125, 146.125));
+        assert_eq!(transform_pick(hover, 1.0), pos2(192.0, 142.0));
+        assert_eq!(transform_pick(hover, 2.0), pos2(196.0, 146.0));
     }
 
     /// A Scale plane handle highlights the cubes of its two free axes; the locked axis keeps its
