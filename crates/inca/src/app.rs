@@ -1782,10 +1782,19 @@ impl eframe::App for IncaApp {
         let over_viewport = pointer.is_some_and(|p| self.vps.iter().any(|v| v.rect.contains(p)));
         let top_layer = pointer.and_then(|p| ctx.layer_id_at(p));
         let over_viewport_bg = over_viewport && top_layer.is_some_and(|l| l == egui::LayerId::background());
+        // Edit Pivot: over a snappable component the cursor names the snap the modifiers select.
+        let pivot_component_cursor = if self.pivot_mode && self.vp_state.pivot_snap.as_ref().is_some_and(|(_, _, t)| t.is_some()) {
+            let mods = ctx.input(|i| i.modifiers);
+            crate::icons::pivot_cursor(crate::vp_ui::pivot_cursor_mode(&mods, crate::vp_ui::pivot_active_handle(self)))
+        } else {
+            None
+        };
         // A custom cursor already requested by the viewport (Tab select) wins.
         let already_custom = ctx.output(|o| o.cursor_image.is_some());
         let cursor = if already_custom {
             None
+        } else if over_viewport_bg && pivot_component_cursor.is_some() {
+            pivot_component_cursor
         } else if over_viewport_bg && tool_cursor.is_some() {
             tool_cursor
         } else if ctx.output(|o| o.cursor_icon == egui::CursorIcon::Default) {

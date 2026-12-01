@@ -2275,6 +2275,9 @@ fn run_pivot_edit(app: &mut IncaApp, mel: &str, skipped: &[String], q: Option<DQ
         if let Err(e) = app.run_mel("edit pivot", mel) {
             app.last_result = format!("// Error: {e} //");
         }
+    } else if q.is_some() {
+        // an orientation-only snap (Ctrl / Ctrl+Shift) still gets its own undo step
+        app.s.checkpoint("edit pivot");
     }
     if !skipped.is_empty() {
         app.last_result = format!("// Warning: pivot orientation not baked on {} (rotate is locked, limited or keyed) //", skipped.join(", "));
@@ -2353,6 +2356,56 @@ pub(crate) fn component_frame(pm: &inca_core::mesh::PolyMesh, comp: &Comp) -> DQ
     }
     let y = y.normalize();
     DQuat::from_mat3(&glam::DMat3::from_cols(x, y, x.cross(y))).normalize()
+}
+
+/// Maya's Edit Pivot modifier cursors, and what a click then changes: no modifier aligns
+/// (position and orientation), Shift moves only, Ctrl turns only, Ctrl+Shift aims an axis at the
+/// component. The selected pivot handle narrows Shift to one axis or plane and Ctrl+Shift to the
+/// axis that aims (Maya's active handle; center aims X).
+pub(crate) fn pivot_cursor_mode(mods: &egui::Modifiers, handle: Option<GizmoMode>) -> crate::icons::PivotCursor {
+    use crate::icons::PivotCursor as C;
+    match (mods.ctrl || mods.command, mods.shift) {
+        (true, true) => match handle {
+            Some(GizmoMode::TranslateY | GizmoMode::RotateY) => C::AimY,
+            Some(GizmoMode::TranslateZ | GizmoMode::RotateZ) => C::AimZ,
+            _ => C::AimX,
+        },
+        (true, false) => C::Orient,
+        (false, true) => match handle {
+            Some(GizmoMode::TranslateX | GizmoMode::ScaleX) => C::PosX,
+            Some(GizmoMode::TranslateY | GizmoMode::ScaleY) => C::PosY,
+            Some(GizmoMode::TranslateZ | GizmoMode::ScaleZ) => C::PosZ,
+            // the gizmo names plane handles after the corner they sit at, so XY frees Y and Z
+            Some(GizmoMode::TranslateXY | GizmoMode::ScaleXY) => C::PosYZ,
+            Some(GizmoMode::TranslateXZ | GizmoMode::ScaleXZ) => C::PosXZ,
+            Some(GizmoMode::TranslateYZ | GizmoMode::ScaleYZ) => C::PosXY,
+            _ => C::Pos,
+        },
+        (false, false) => C::Align,
+    }
+}
+
+/// The pivot handle picked in the active viewport: Maya's active handle.
+pub(crate) fn pivot_active_handle(app: &IncaApp) -> Option<GizmoMode> {
+    app.vp_state.active_handles[mode_index(app.tool)]
+}
+
+/// Maya's pos x / pos xy: the component point, projected onto the pivot axes the active handle
+/// frees. All three axes give the point itself.
+fn constrained_point(pivot: DVec3, point: DVec3, frame: DQuat, axes: &[usize]) -> DVec3 {
+    let d = point - pivot;
+    let axis = |i: usize| frame * [DVec3::X, DVec3::Y, DVec3::Z][i];
+    axes.iter().fold(pivot, |p, &i| p + axis(i) * d.dot(axis(i)))
+}
+
+/// Maya's aim x / y / z: the pivot turns as little as it can so that `axis` points at the
+/// component, keeping the rest of the current roll.
+fn aim_frame(current: DQuat, axis: usize, dir: DVec3) -> Option<DQuat> {
+    let d = dir.normalize_or_zero();
+    (d != DVec3::ZERO).then(|| {
+        let a = current * [DVec3::X, DVec3::Y, DVec3::Z][axis];
+        (DQuat::from_rotation_arc(a, d) * current).normalize()
+    })
 }
 
 /// A component a pivot can snap to: its world-space outline (a point, two edge ends or a face
@@ -2977,10 +3030,10 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     // Edit Pivot, as in Maya: the vertex / edge / face of a selected mesh under the cursor is
     // highlighted in red, and clicking it snaps the pivot there (to a vertex, an edge's midpoint
     // or a face's centre) instead of changing the selection
-    // Ctrl / Shift / Tab clicks and Lock Selection keep their usual meaning.
-    let selection_edit = mods.ctrl || mods.shift || mods.command || ui.input(|i| i.key_down(egui::Key::Tab)) || app.lock_selection;
+    // Tab and Lock Selection keep their usual meaning.
+    let selection_edit = ui.input(|i| i.key_down(egui::Key::Tab)) || app.lock_selection;
     let snaps = app.pivot_edit.snap_position || app.pivot_edit.snap_orientation;
-    if pivot_mode && snaps && interact && resp.hovered() && hover_handle.is_none() && app.vp_state.drag.is_none() && !interaction.dragging && !selection_edit {
+    if pivot_mode && snaps && interact && resp.hovered() && hover_handle.is_none() && app.vp_state.drag.is_none() && !interaction.dragging {
         let clicked = resp.clicked_by(egui::PointerButton::Primary);
         let key = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3008,15 +3061,40 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         };
         if let Some(target) = target {
             draw_pivot_snap_target(painter, cv, app.vps[idx].rect, &target);
-            if clicked {
+            if clicked && !selection_edit {
+                use crate::icons::PivotCursor as C;
+                let mode = pivot_cursor_mode(&mods, app.vp_state.active_handles[mi]);
+                let frame = custom_pivot_orientation(app).unwrap_or(DQuat::IDENTITY);
                 // position and a baked orientation go in as one undo step (the bake keeps the
                 // object's world matrix, so it does not depend on where the pivot is)
-                let mut mel = if app.pivot_edit.snap_position { snap_pivots_mel(app, &objects, target.point) } else { String::new() };
+                let mut mel = if matches!(mode, C::Align | C::Pos | C::PosX | C::PosY | C::PosZ | C::PosXY | C::PosYZ | C::PosXZ) && app.pivot_edit.snap_position {
+                    // Maya's pos x / pos xy: the pivot only slides along the selected handle's axes
+                    let axes: Vec<usize> = match mode {
+                        C::PosX => vec![0],
+                        C::PosY => vec![1],
+                        C::PosZ => vec![2],
+                        C::PosXY => vec![0, 1],
+                        C::PosYZ => vec![1, 2],
+                        C::PosXZ => vec![0, 2],
+                        _ => vec![0, 1, 2],
+                    };
+                    snap_pivots_mel(app, &objects, constrained_point(pivot, target.point, frame, &axes))
+                } else {
+                    String::new()
+                };
                 let (mut skipped, mut q) = (vec![], None);
-                if app.pivot_edit.snap_orientation {
-                    q = Some(target.frame);
+                let dir = target.point - pivot;
+                let ori = match mode {
+                    C::Align | C::Orient => Some(target.frame),
+                    C::AimX => aim_frame(frame, 0, dir),
+                    C::AimY => aim_frame(frame, 1, dir),
+                    C::AimZ => aim_frame(frame, 2, dir),
+                    _ => None,
+                };
+                if let Some(q2) = ori.filter(|_| app.pivot_edit.snap_orientation) {
+                    q = Some(q2);
                     if app.pivot_edit.bake_orientation {
-                        let (bake, s) = bake_pivot_mel(app, target.frame);
+                        let (bake, s) = bake_pivot_mel(app, q2);
                         mel += &bake;
                         skipped = s;
                     }
@@ -4913,6 +4991,42 @@ mod tests {
 
     /// Edit Pivot snaps to the vertex, edge midpoint or face centre under the cursor (#Maya D).
     #[test]
+    fn edit_pivot_modifiers_name_the_snap() {
+        use crate::icons::PivotCursor as C;
+        use GizmoMode as M;
+        let m = |ctrl, shift| egui::Modifiers { ctrl, shift, ..egui::Modifiers::NONE };
+        assert_eq!(pivot_cursor_mode(&m(false, false), None), C::Align);
+        assert_eq!(pivot_cursor_mode(&m(true, false), None), C::Orient);
+        assert_eq!(pivot_cursor_mode(&m(false, true), None), C::Pos);
+        assert_eq!(pivot_cursor_mode(&m(true, true), None), C::AimX);
+        // the selected handle narrows Shift to an axis or a plane...
+        assert_eq!(pivot_cursor_mode(&m(false, true), Some(M::TranslateX)), C::PosX);
+        assert_eq!(pivot_cursor_mode(&m(false, true), Some(M::TranslateY)), C::PosY);
+        assert_eq!(pivot_cursor_mode(&m(false, true), Some(M::TranslateZ)), C::PosZ);
+        // ...and Ctrl+Shift to the axis that aims (center aims X, as in Maya)
+        assert_eq!(pivot_cursor_mode(&m(false, true), Some(M::TranslateXY)), C::PosYZ);
+        assert_eq!(pivot_cursor_mode(&m(false, true), Some(M::TranslateXZ)), C::PosXZ);
+        assert_eq!(pivot_cursor_mode(&m(false, true), Some(M::TranslateYZ)), C::PosXY);
+        // a rotation ring has no plane to slide in: it keeps the plain pos cursor
+        assert_eq!(pivot_cursor_mode(&m(false, true), Some(M::RotateY)), C::Pos);
+        assert_eq!(pivot_cursor_mode(&m(true, true), Some(M::RotateY)), C::AimY);
+        assert_eq!(pivot_cursor_mode(&m(true, true), Some(M::TranslateZ)), C::AimZ);
+        assert_eq!(pivot_cursor_mode(&m(true, true), Some(M::TranslateView)), C::AimX);
+        // pos x / pos xy slide along the pivot's own axes only
+        let frame = DQuat::IDENTITY;
+        let p = DVec3::new(1.0, 2.0, 3.0);
+        assert!(constrained_point(DVec3::ZERO, p, frame, &[0]).distance(DVec3::new(1.0, 0.0, 0.0)) < 1e-9);
+        assert!(constrained_point(DVec3::ZERO, p, frame, &[0, 1]).distance(DVec3::new(1.0, 2.0, 0.0)) < 1e-9);
+        assert!(constrained_point(DVec3::ZERO, p, frame, &[0, 1, 2]).distance(p) < 1e-9);
+        let q = DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2);
+        assert!(constrained_point(DVec3::ZERO, DVec3::NEG_Z, q, &[0]).distance(DVec3::NEG_Z) < 1e-9);
+        // aim turns the pivot as little as it can, so the other axes keep their roll
+        let q = aim_frame(q, 1, DVec3::X).unwrap();
+        assert!((q * DVec3::Y).distance(DVec3::X) < 1e-9);
+        assert!((q * DVec3::X).distance(DVec3::NEG_Z) < 1e-9, "the rest of the roll is kept");
+    }
+
+    #[test]
     fn pivot_snap_targets_vertex_edge_and_face() {
         let (s, id, vp, cv) = pivot_scene();
         let mut cache = viewport::MeshCache::default();
@@ -5187,16 +5301,37 @@ mod tests {
             }
             used
         };
-        // Ctrl+click is a selection edit, not a snap
-        assert!(!click(&mut app, egui::Modifiers::CTRL, 0.0), "Ctrl+click must reach the selection");
-        assert!(app.s.world_pivot(&id).distance(DVec3::ZERO) < 1e-9, "Ctrl+click must not snap");
-        // a plain click snaps, and gizmo() takes it so the selection code never runs
-        assert!(click(&mut app, egui::Modifiers::NONE, 1.0), "the snap click must be consumed");
+        // Maya's Edit Pivot modifiers: Ctrl orients, Shift moves, Ctrl+Shift aims X, plain aligns.
+        let target = pivot_snap_target(&app.s, &app.vps[idx], &mut app.mesh_cache, &cv, p, std::slice::from_ref(&id)).unwrap();
+        let ori = |app: &IncaApp| custom_pivot_orientation(app);
+        // Ctrl: the pivot turns to the component's frame but stays where it is
+        assert!(click(&mut app, egui::Modifiers::CTRL, 0.0), "Ctrl+click snaps the orientation");
+        assert!(app.s.world_pivot(&id).distance(DVec3::ZERO) < 1e-9, "Ctrl+click keeps the pivot position");
+        assert!(ori(&app).is_some_and(|c| c.dot(target.frame).abs() > 1.0 - 1e-6), "Ctrl+click gives the component frame");
+        assert!(app.s.world_matrix(&id).abs_diff_eq(before_t, 1e-9), "the object must not move");
+        app.s.undo();
+        assert!(ori(&app).is_none(), "undo drops the snapped orientation");
+        // Shift: the pivot moves, the orientation stays as it was
+        assert!(click(&mut app, egui::Modifiers::SHIFT, 1.0), "Shift+click snaps the position");
+        assert!(app.s.world_pivot(&id).distance(target.point) < 1e-5, "pivot {} should be at {}", app.s.world_pivot(&id), target.point);
+        assert!(ori(&app).is_none(), "Shift+click keeps the orientation");
+        app.s.undo();
+        // Ctrl+Shift: X aims at the component from the pivot
+        let both = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
+        assert!(click(&mut app, both, 2.0), "Ctrl+Shift+click aims the pivot");
+        assert!(app.s.world_pivot(&id).distance(DVec3::ZERO) < 1e-9, "aim keeps the pivot position");
+        let x = ori(&app).expect("aim sets an orientation") * DVec3::X;
+        assert!(x.dot(target.point.normalize()) > 1.0 - 1e-6, "X should aim at the component");
+        app.s.undo();
+        // a plain click aligns both, and gizmo() takes it so the selection code never runs
+        assert!(click(&mut app, egui::Modifiers::NONE, 3.0), "the snap click must be consumed");
         assert!(app.s.world_pivot(&id).distance(corner) < 1e-5, "pivot {} should be at {corner}", app.s.world_pivot(&id));
+        assert!(ori(&app).is_some_and(|c| c.dot(target.frame).abs() > 1.0 - 1e-6), "plain click also orients");
         assert_eq!(app.s.sel, vec![id.clone()]);
         assert!(app.s.world_matrix(&id).abs_diff_eq(before_t, 1e-9), "the object must not move");
         app.s.undo();
         assert!(app.s.world_pivot(&id).distance(DVec3::ZERO) < 1e-9, "undo restores the pivot");
+        assert!(ori(&app).is_none(), "undo restores the orientation too");
     }
 
     #[test]

@@ -9,5 +9,9 @@ vendor/*
 inca-outreach-plan.md
 outreach/
 
+# Affinity Designer icon sources (cursors keep only the exported SVG)
+crates/inca/assets/*.af
+crates/inca/assets/*~lock~
+
 # Rust
 /target/

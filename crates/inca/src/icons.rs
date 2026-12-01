@@ -121,6 +121,52 @@ pub fn transform_cursor() -> Option<egui::CustomCursorImage> {
     CURSOR.get_or_init(|| cursor_from_icon("transformCursor", 64, [32, 32])).clone()
 }
 
+/// Edit Pivot component-hover cursor variants: Maya shows the snap action, and the selected pivot
+/// handle narrows it to one axis or one plane.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PivotCursor {
+    Align,
+    Orient,
+    Pos,
+    PosX,
+    PosY,
+    PosZ,
+    PosXY,
+    PosYZ,
+    PosXZ,
+    AimX,
+    AimY,
+    AimZ,
+}
+
+/// Maya labels the snap mode on the pointer itself, and a separate bitmap is the only way to keep
+/// that label glued to the hotspot (text drawn in-app lags the OS cursor).
+pub fn pivot_cursor(kind: PivotCursor) -> Option<egui::CustomCursorImage> {
+    // The artwork sits 4 px above the transform cursor's so label descenders fit in the bitmap.
+    const HOTSPOT: [u16; 2] = [32, 28];
+    // In `PivotCursor` order.
+    static CURSORS: OnceLock<[Option<egui::CustomCursorImage>; 12]> = OnceLock::new();
+    CURSORS
+        .get_or_init(|| {
+            let load = |name| cursor_from_icon(name, 64, HOTSPOT);
+            [
+                load("pivotAlignCursor"),
+                load("pivotOrientCursor"),
+                load("pivotPosCursor"),
+                load("pivotPosXCursor"),
+                load("pivotPosYCursor"),
+                load("pivotPosZCursor"),
+                load("pivotPosXYCursor"),
+                load("pivotPosYZCursor"),
+                load("pivotPosXZCursor"),
+                load("pivotAimXCursor"),
+                load("pivotAimYCursor"),
+                load("pivotAimZCursor"),
+            ]
+        })[kind as usize]
+        .clone()
+}
+
 /// A square icon button like the JS `.ib` (hover grey, blue-grey when on).
 pub fn button(ui: &mut Ui, name: &str, tip: &str, on: bool, size: f32) -> Response {
     button_ex(ui, name, tip, on, size, size - 4.0, true)
@@ -213,5 +259,24 @@ mod tests {
         assert!(inner[3] > 150 && inner[0] < 60, "inner black band: {inner:?}");
         assert_eq!(px(32, 30)[3], 0, "square centre must stay transparent");
         assert!(px(32, 32)[3] > 0, "arrow tip missing at the hotspot");
+    }
+
+    #[test]
+    fn pivot_cursors_carry_a_label_below_the_arrow() {
+        use PivotCursor as C;
+        // every variant has its own label, so a duplicated bitmap means a miswired name
+        let mut seen = std::collections::HashSet::new();
+        for kind in [C::Align, C::Orient, C::Pos, C::PosX, C::PosY, C::PosZ, C::PosXY, C::PosYZ, C::PosXZ, C::AimX, C::AimY, C::AimZ] {
+            let c = pivot_cursor(kind).unwrap_or_else(|| panic!("{kind:?} cursor"));
+            assert!(seen.insert(c.rgba.clone()), "{kind:?}: art repeated from another variant");
+            assert_eq!(c.size, [64, 64]);
+            // Square centre and arrow tip, matching the transform cursor's pointer position.
+            assert_eq!(c.hotspot, [32, 28]);
+            assert_eq!(c.rgba.len(), 64 * 64 * 4);
+            let at = |x: usize, y: usize| c.rgba[(y * 64 + x) * 4 + 3];
+            assert!(at(32, 28) > 0, "{kind:?}: arrow tip missing at the hotspot");
+            let labelled = c.rgba.chunks(4).enumerate().filter(|(i, p)| i / 64 >= 44 && p[3] > 0).count();
+            assert!(labelled > 4, "{kind:?}: no label pixels below the arrow");
+        }
     }
 }
