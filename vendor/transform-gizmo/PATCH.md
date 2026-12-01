@@ -41,6 +41,17 @@ behaviour:
   tool: 1 px, like Maya) without changing radii or the pick distance.
 - `GizmoVisuals::draw_all_when_active` keeps all rotation rings visible while one subgizmo
   (the gray Arcball) is being dragged, so the rotation is readable.
+- `GizmoVisuals::show_cones` can hide the translate arrow cones while keeping their shafts; Edit
+  Pivot uses it while the centre handle is held.
+- `GizmoVisuals::ring_scale` scales only the rotation-ring radius and pick, so Edit Pivot can keep
+  full-size Move handles while its orientation rings use Maya's much smaller pivot radius.
+- `GizmoVisuals::pick_padding` extends the handle pick radius independently of the drawn
+  stroke, so Inca's transform cursor square (about 11.3 px half-diagonal) is the hit area in
+  every direction.
+- `GizmoVisuals::arrow_start_px` moves the translate arrow shaft start out to the pivot
+  orientation ring radius, so the small sphere clips the axis handles like Maya.
+- `GizmoVisuals::plane_offset_px` places the Edit Pivot plane-handle centres on the corners of a
+  square inscribed in the axis-length circle, clear of the small rotation sphere.
 - Arcball rotation sensitivity is 120 instead of 80 (50% faster than the old trackball).
 - The Rotate view ring sits 15% of the gizmo radius outside the axis rings, matching the wider
   gap in Maya.

@@ -428,7 +428,7 @@ impl IncaApp {
         };
         self.world_space[i] = world;
         // picking World or Object drops a custom pivot orientation, like Maya's Custom axis
-        self.pivot_edit.orientation = None;
+        self.s.pivot_orientation = None;
     }
     pub fn set_shown(&mut self, element: &str, on: bool) {
         if on {

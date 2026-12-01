@@ -20,25 +20,16 @@ const MANIP_SIZE: f32 = 115.0;
 const MANIP_STROKE: f32 = 3.0;
 /// Move cone height in points; matches transform-gizmo's capped `cone_size_px` for a full arrow.
 const MOVE_CONE_HEIGHT: f32 = 20.0;
-/// Hover colour for manipulator handles: a pale yellow that stays distinct from the selected one.
-const MANIP_HOVER: Color32 = Color32::from_rgb(255, 245, 170);
+/// Hover colour for manipulator handles: the pale yellow sampled from Maya's pivot square.
+const MANIP_HOVER: Color32 = Color32::from_rgb(255, 211, 149);
 /// Colour of the remembered / active handle.
 const MANIP_SELECTED: Color32 = Color32::from_rgb(255, 255, 0);
 /// Manipulator axis colours, Maya's pure red / green / blue for X / Y / Z.
 const AXIS_COLORS: [Color32; 3] = [Color32::from_rgb(255, 0, 0), Color32::from_rgb(0, 255, 0), Color32::from_rgb(0, 0, 255)];
-/// The Move centre square at rest: Maya's pale yellow, drawn with a 1 px outline.
-const MOVE_CENTER_IDLE: Color32 = Color32::from_rgb(253, 255, 136);
-/// The Move centre square under the cursor: Maya's bright yellow, distinct from the pale idle one.
-const MOVE_CENTER_HOVER: Color32 = Color32::from_rgb(255, 255, 0);
-/// The transform cursor's square is ~16 px wide in its 64 px bitmap, centred on the pointer.
-/// Manipulator picking uses its top-left vertex, not the pointer/square centre.
-const TRANSFORM_CURSOR_PICK_PX: f32 = 8.0;
-
-/// The manipulator pick point: the transform cursor square's top-left vertex.
-fn transform_pick(hover: Pos2, pixels_per_point: f32) -> Pos2 {
-    let d = TRANSFORM_CURSOR_PICK_PX / pixels_per_point.max(0.1);
-    hover - vec2(d, d)
-}
+/// The Move centre square at rest: Maya's bright yellow.
+const MOVE_CENTER_IDLE: Color32 = Color32::from_rgb(255, 255, 0);
+/// The Move centre square under the cursor: Maya's pale yellow, distinct from the bright idle one.
+const MOVE_CENTER_HOVER: Color32 = Color32::from_rgb(255, 211, 149);
 
 /// Camera navigation mode of an Alt+drag in progress (JS `onDown`).
 #[derive(Clone, Copy, PartialEq)]
@@ -1780,6 +1771,9 @@ fn move_plane_solo(tool: Tool, handle: Option<GizmoMode>, js_drag: bool, pivot: 
 /// Move and Scale use the full manipulator size; Rotate is scaled down so its outer ring fits
 /// in roughly the same footprint as the Move arrows.
 const ROTATE_SIZE_SCALE: f32 = 0.85;
+/// Maya's Edit Pivot orientation rings sit close around the pivot, much smaller than the Rotate
+/// tool's rings (roughly half the Move handle radius).
+const PIVOT_RING_SCALE: f32 = 0.37;
 
 fn tool_gizmo_scale(tool: Tool) -> f32 {
     if tool == Tool::Rotate {
@@ -1792,7 +1786,14 @@ fn tool_gizmo_scale(tool: Tool) -> f32 {
 /// The manipulator's look for a tool: Maya's pure axis colours, and for Move its one-pixel,
 /// fully opaque shafts.
 fn manip_visuals(tool: Tool, manip_size: f32) -> GizmoVisuals {
-    let mut visuals = GizmoVisuals { gizmo_size: MANIP_SIZE * manip_size * tool_gizmo_scale(tool), stroke_width: MANIP_STROKE, ..Default::default() };
+    let mut visuals = GizmoVisuals {
+        gizmo_size: MANIP_SIZE * manip_size * tool_gizmo_scale(tool),
+        stroke_width: MANIP_STROKE,
+        // The transform cursor's 16 px square is the hit area; its half-diagonal is about
+        // 11.3 px, so picking clears the whole square in every direction.
+        pick_padding: 9.8,
+        ..Default::default()
+    };
     // Maya's axis/ring colours are fully opaque at rest; plane fills use their own alpha.
     visuals.inactive_alpha = 1.0;
     if matches!(tool, Tool::Move | Tool::Scale) {
@@ -2111,7 +2112,8 @@ fn draw_previous_state(painter: &egui::Painter, d: &GizmoDrag, cv: &CamView, rec
     let rot = DQuat::from(d.start.rotation);
     let Some((p, dirs)) = screen_axes(pivot, rot, cv, rect) else { return };
     let color = Color32::from_rgba_unmultiplied(190, 190, 190, 170);
-    let len = size * 0.65;
+    // Maya's previous-state ghost ends where the drawn shaft ends: at the arrow cone's base.
+    let len = (size - MANIP_STROKE * 2.0 - MOVE_CONE_HEIGHT).max(1.0);
     let r = (point * 0.5).max(1.0);
     for i in previous_state_axes(d.handle) {
         let Some(u) = dirs[i] else { continue };
@@ -2150,6 +2152,16 @@ fn center_square_color(active: Option<GizmoMode>) -> Color32 {
     }
 }
 
+/// The snapping centre: Maya keeps the centre circle at the size of the yellow square it
+/// replaces, not the larger transform-gizmo view circle.
+fn draw_center_circle(painter: &egui::Painter, pivot: DVec3, cv: &CamView, rect: Rect, scale: f32, color: Color32) {
+    if let Some(p) = cv.project(pivot, rect) {
+        let r = MANIP_SIZE * 0.107 * scale;
+        painter.circle_stroke(p, r, Stroke::new(1.0, color));
+        painter.rect_filled(Rect::from_center_size(p, vec2(1.0, 1.0)), 0.0, color);
+    }
+}
+
 fn draw_center_square(painter: &egui::Painter, pivot: DVec3, rot: DQuat, cv: &CamView, rect: Rect, scale: f32, locked: Option<usize>, color: Color32) {
     if let Some(axis) = locked {
         let (a, b) = match axis {
@@ -2170,10 +2182,10 @@ fn draw_center_square(painter: &egui::Painter, pivot: DVec3, rot: DQuat, cv: &Ca
             painter.add(egui::Shape::closed_line(pts, Stroke::new(1.0, color)));
         }
     } else if let Some(p) = cv.project(pivot, rect) {
-        // Maya: a thin square with a one-pixel dot at the pivot
+        // Maya: a thin square with a one-pixel point at the pivot
         let half = MANIP_SIZE * 0.107 * scale;
         painter.rect_stroke(Rect::from_center_size(p, vec2(half * 2.0, half * 2.0)), 0.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
-        painter.circle_filled(p, 1.0, color);
+        painter.rect_filled(Rect::from_center_size(p, vec2(1.0, 1.0)), 0.0, color);
     }
 }
 
@@ -2190,14 +2202,11 @@ pub struct PivotEdit {
     pub show_orientation_handle: bool,
     /// write every pivot orientation change into the objects' rotate axis straight away
     pub bake_orientation: bool,
-    /// The custom (unbaked) pivot orientation in world space, with the selection it was set on.
-    /// Like Maya's Custom axis orientation it lives in the tool, not in the scene.
-    pub orientation: Option<(Vec<String>, DQuat)>,
 }
 
 impl Default for PivotEdit {
     fn default() -> Self {
-        PivotEdit { snap_position: true, snap_orientation: true, pinned: false, show_orientation_handle: true, bake_orientation: false, orientation: None }
+        PivotEdit { snap_position: true, snap_orientation: true, pinned: false, show_orientation_handle: true, bake_orientation: false }
     }
 }
 
@@ -2206,10 +2215,11 @@ pub(crate) fn custom_pivot_orientation(app: &IncaApp) -> Option<DQuat> {
     if app.s.comp_mode.is_some() {
         return None;
     }
-    let (sel, q) = app.pivot_edit.orientation.as_ref()?;
+    let (sel, q) = app.s.pivot_orientation.as_ref()?;
+    let q = DQuat::from_array(*q).normalize();
     // the same objects, in any order (component-mode round trips reorder the selection)
     let same = sel.len() == app.s.sel.len() && sel.iter().all(|o| app.s.sel.contains(o));
-    (app.pivot_edit.pinned || same).then_some(*q)
+    (app.pivot_edit.pinned || same).then_some(q)
 }
 
 pub(crate) fn has_custom_pivot(app: &IncaApp) -> bool {
@@ -2218,7 +2228,7 @@ pub(crate) fn has_custom_pivot(app: &IncaApp) -> bool {
 
 /// Turn the custom pivot orientation (live, while the orientation rings are dragged).
 fn set_custom_pivot_orientation(app: &mut IncaApp, q: DQuat) {
-    app.pivot_edit.orientation = Some((app.s.sel.clone(), q.normalize()));
+    app.s.pivot_orientation = Some((app.s.sel.clone(), q.normalize().to_array()));
 }
 
 /// A finished pivot orientation change: baked into the selected objects' rotate axis when Bake
@@ -2289,7 +2299,7 @@ pub(crate) fn pivot_menu_action(app: &mut IncaApp, act: crate::marking::PivotAct
             pe.pinned = !pe.pinned;
             // Maya: unpinning resets the custom pivot
             if !pe.pinned {
-                pe.orientation = None;
+                app.s.pivot_orientation = None;
             }
         }
         P::SnapOrientation => pe.snap_orientation = !pe.snap_orientation,
@@ -2305,11 +2315,11 @@ pub(crate) fn pivot_menu_action(app: &mut IncaApp, act: crate::marking::PivotAct
             }
         }
         P::Exit => app.pivot_mode = false,
-        P::ResetOrientation => pe.orientation = None,
+        P::ResetOrientation => app.s.pivot_orientation = None,
         // Maya resets an object pivot to its bounding-box centre
         P::ResetPosition => app.action("centerPivot"),
         P::Reset => {
-            pe.orientation = None;
+            app.s.pivot_orientation = None;
             app.action("centerPivot");
         }
     }
@@ -2408,7 +2418,11 @@ fn draw_pivot_snap_target(painter: &egui::Painter, cv: &CamView, rect: Rect, t: 
             painter.line_segment([pts[0], pts[1]], Stroke::new(2.0, RED));
         }
         Comp::F(_) => {
-            painter.add(egui::Shape::closed_line(pts, Stroke::new(2.0, RED)));
+            painter.add(egui::Shape::convex_polygon(
+                pts,
+                Color32::from_rgba_unmultiplied(255, 0, 0, 70),
+                Stroke::new(2.0, RED),
+            ));
         }
     }
 }
@@ -2446,6 +2460,39 @@ fn auto_axis(tool: Tool, pivot: DVec3, rot: DQuat, cv: &CamView, rect: Rect, ori
         }
     }
     best
+}
+
+/// Edit Pivot draws rotation rings around the move handles. Give only the rings the current
+/// Rotate tool's 1 px width and keep them visible while one is dragged; the translation shafts
+/// keep their Move styling.
+fn pivot_ring_visuals(mut visuals: GizmoVisuals) -> GizmoVisuals {
+    visuals.ring_width = Some(1.0);
+    visuals.draw_all_when_active = true;
+    // Move handles keep their full radius; the rings use Maya's small Edit Pivot radius.
+    visuals.ring_scale = PIVOT_RING_SCALE;
+    // The translation arrows start outside the small orientation sphere, so they do not appear
+    // to pass through it, like Maya's Edit Pivot manipulator.
+    visuals.arrow_start_px = Some(visuals.gizmo_size * PIVOT_RING_SCALE + 2.0);
+    // Put the plane centres on the corners of a square inscribed in the axis-length circle:
+    // per-axis offset = axis length / sqrt(2), clear of the small rotation sphere.
+    let axis_len = visuals.gizmo_size - visuals.stroke_width * 2.0;
+    visuals.plane_offset_px = Some(axis_len * std::f32::consts::FRAC_1_SQRT_2);
+    visuals
+}
+
+/// Snapping settings for the manipulator. Rotation handles use the rotate step, never the Move
+/// grid step: passing `snapping = true` with a zero `snap_angle` makes transform-gizmo divide by
+/// zero while drawing the rotation ticks.
+fn gizmo_snap(mode_tool: Tool, rotating: bool, trans_step: Option<f64>, rot_step: Option<f64>, scl_step: Option<f64>) -> (bool, f32, f32, f32) {
+    if rotating {
+        (rot_step.is_some(), 0.0, (rot_step.unwrap_or(15.0) as f32).to_radians(), 0.0)
+    } else {
+        match mode_tool {
+            Tool::Move => (trans_step.is_some(), trans_step.unwrap_or(1.0) as f32, (15.0f32).to_radians(), 0.0),
+            Tool::Rotate => (rot_step.is_some(), 0.0, (rot_step.unwrap_or(15.0) as f32).to_radians(), 0.0),
+            _ => (scl_step.is_some(), 0.0, 0.0, scl_step.unwrap_or(1.0) as f32),
+        }
+    }
 }
 
 fn paint_gizmo(painter: &egui::Painter, draw: GizmoDrawData) {
@@ -2659,8 +2706,9 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         }
         _ => GizmoMode::all_scale(),
     };
-    // JS `manipPlaneHandles`; Edit Pivot also drops the plane handles (and the centre)
-    if pivot_mode || !app.prefs.manip_plane_handles {
+    // JS `manipPlaneHandles`: Edit Pivot keeps the plane handles; their normal offset is still
+    // outside the small pivot rotation sphere.
+    if !app.prefs.manip_plane_handles {
         for m in [GizmoMode::TranslateXY, GizmoMode::TranslateXZ, GizmoMode::TranslateYZ, GizmoMode::ScaleXY, GizmoMode::ScaleXZ, GizmoMode::ScaleYZ] {
             modes.remove(m);
         }
@@ -2680,10 +2728,10 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     let pointer = ui.input(|i| i.pointer.clone());
     let mods = ui.input(|i| i.modifiers);
     let ctrl = mods.ctrl || mods.command;
-    let hover = pointer.hover_pos().unwrap_or_default();
-    // The transform cursor's square is the target: picking uses its top-left vertex, so the
-    // square catches a handle before the pointer reaches it.
-    let cursor = if app.tool.is_manip() { transform_pick(hover, ppp) } else { hover };
+    let hover_pos = pointer.hover_pos().unwrap_or_default();
+    // Picking uses the pointer at the centre of the transform cursor's square; the enlarged
+    // gizmo pick radius makes the whole square the hit area.
+    let cursor = hover_pos;
     // Maya's Hide Manipulator preference hides the idle manipulator so clicks pass through
     // to component/object selection. Do not abort a drag that is already underway.
     if manipulator_hidden(&app.prefs, ctrl, mods.shift, app.vp_state.drag.is_some()) {
@@ -2714,13 +2762,16 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     }
     let g = &mut app.vp_state.gizmos[idx];
     let mut visuals = manip_visuals(mode_tool, app.manip_size);
+    if pivot_mode {
+        visuals = pivot_ring_visuals(visuals);
+    }
     // The interaction gizmo (drawn while rotating) keeps the strong yellow; the drawing gizmo
     // below overrides this to pale yellow so hover and selected stay distinct.
     visuals.highlight_color = Some(MANIP_SELECTED);
     // JS `dragStep`: grid snap (X) snaps translation to the grid spacing; discrete move / rotate /
     // scale each have their own step; holding J is a 15 degree rotate snap
     let key_x = mode_tool == Tool::Move && ui.input(|i| i.key_down(egui::Key::X));
-    let key_j = mode_tool == Tool::Rotate && ui.input(|i| i.key_down(egui::Key::J));
+    let key_j = (mode_tool == Tool::Rotate || pivot_mode) && ui.input(|i| i.key_down(egui::Key::J));
     let trans_step = if app.snap_grid || key_x {
         Some(app.prefs.grid_spacing)
     } else if app.vp_state.discrete[0] {
@@ -2736,11 +2787,6 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         None
     };
     let scl_step = app.vp_state.discrete[2].then_some(app.vp_state.snap_scale);
-    let (snapping, snap_distance, snap_angle, snap_scale) = match mode_tool {
-        Tool::Move => (trans_step.is_some(), trans_step.unwrap_or(1.0) as f32, 0.0, 0.0),
-        Tool::Rotate => (rot_step.is_some(), 0.0, (rot_step.unwrap_or(15.0) as f32).to_radians(), 0.0),
-        _ => (scl_step.is_some(), 0.0, 0.0, scl_step.unwrap_or(1.0) as f32),
-    };
     let mut base = GizmoConfig {
         view_matrix: cv.view.into(),
         projection_matrix: cv.proj.into(),
@@ -2749,16 +2795,34 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         orientation: if space_world && tool != Tool::Scale && app.s.comp_mode.is_none() { GizmoOrientation::Global } else { GizmoOrientation::Local },
         // MMB: drag the active handle from anywhere in the view; Ctrl+LMB / auto-axis force a handle
         mode_override: app.vp_state.force_handle.filter(|f| f.0 == idx).map(|f| f.1).or(if app.vp_state.mmb == Some(idx) { active } else { None }),
-        snapping,
-        snap_distance,
-        snap_angle,
-        snap_scale,
+        // Chosen below from the handle being picked/dragged; the initial values only need to be
+        // safe for handle_at and the first update.
+        snapping: false,
+        snap_distance: 1.0,
+        snap_angle: (15.0f32).to_radians(),
+        snap_scale: 1.0,
         visuals,
         pixels_per_point: ppp,
         ..Default::default()
     };
-    g.update_config(base);
     let tf = Transform::from_scale_rotation_translation(DVec3::ONE, rot, pivot);
+    let hover = if lmb_pressed || mmb_pressed {
+        handle_at(&base, cursor, &tf)
+    } else {
+        None
+    };
+    let snap_handle = app.vp_state.drag.as_ref().and_then(|d| d.handle)
+        .or(app.vp_state.force_handle.filter(|f| f.0 == idx).map(|f| f.1))
+        .or(app.vp_state.press_handle)
+        .or(hover)
+        .or(active);
+    let rotating = snap_handle.is_some_and(|m| matches!(m, GizmoMode::RotateX | GizmoMode::RotateY | GizmoMode::RotateZ | GizmoMode::RotateView));
+    let (snapping, snap_distance, snap_angle, snap_scale) = gizmo_snap(mode_tool, rotating, trans_step, rot_step, scl_step);
+    base.snapping = snapping;
+    base.snap_distance = snap_distance;
+    base.snap_angle = snap_angle;
+    base.snap_scale = snap_scale;
+    g.update_config(base);
     // A click / MMB press on a handle makes it the active one. Ctrl turns move/scale axes into
     // their drag plane and starts that drag at once; Shift on the centre (or Shift+MMB away from
     // a handle) picks the axis closest to the drag after 6 px, as the JS `middleDrag` does.
@@ -2769,11 +2833,6 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     let mut axis_lock: Option<usize> = None;
     let mut press = None;
     let mut mmb_press = None;
-    let hover = if lmb_pressed || mmb_pressed {
-        handle_at(g.config(), cursor, &tf)
-    } else {
-        None
-    };
     if let Some(h) = hover {
         let center = is_center_handle(h);
         let mut set_active = Some(h);
@@ -2834,7 +2893,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         app.vp_state.auto_drag = Some(AutoDrag {
             vp: idx,
             button: if mmb_pressed { egui::PointerButton::Middle } else { egui::PointerButton::Primary },
-            origin: pointer.press_origin().map(|p| if app.tool.is_manip() { transform_pick(p, ppp) } else { p }).unwrap_or(cursor),
+            origin: pointer.press_origin().unwrap_or(cursor),
             tool: mode_tool,
             pivot,
             rot,
@@ -2931,7 +2990,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         let clicked = resp.clicked_by(egui::PointerButton::Primary);
         let key = {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (idx, cursor.x.to_bits(), cursor.y.to_bits(), app.s.rev, &app.s.sel).hash(&mut h);
+            (idx, hover_pos.x.to_bits(), hover_pos.y.to_bits(), app.s.rev, &app.s.sel).hash(&mut h);
             for x in cv.view_proj().to_cols_array() {
                 x.to_bits().hash(&mut h);
             }
@@ -2946,7 +3005,9 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 t.clone()
             }
             _ => {
-                let t = pivot_snap_target(&app.s, &app.vps[idx], &mut app.mesh_cache, cv, cursor, &objects);
+                // Like component/object selection, the pivot snap uses the actual pointer, not
+                // the transform cursor's square offset (which only drives gizmo handles).
+                let t = pivot_snap_target(&app.s, &app.vps[idx], &mut app.mesh_cache, cv, hover_pos, &objects);
                 app.vp_state.pivot_snap = Some((key, std::time::Instant::now(), t.clone()));
                 t
             }
@@ -2981,6 +3042,12 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         && (plane_lock.is_some() || (modes.contains(GizmoMode::TranslateView) && !snap));
     let scale_center = mode_tool == Tool::Scale && solo.map_or(true, |h| h == GizmoMode::ScaleUniform);
     let center_square = move_center || scale_center;
+    // With a snap on, Maya replaces the yellow square with a same-size circle.
+    let center_circle = mode_tool == Tool::Move
+        && snap
+        && !center_square
+        && solo.map_or(true, |h| h == GizmoMode::TranslateView)
+        && modes.contains(GizmoMode::TranslateView);
     let center_color = if scale_center {
         if hover_handle == Some(GizmoMode::ScaleUniform) {
             MANIP_HOVER
@@ -3110,7 +3177,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             }
         }
     }
-    if center_square {
+    if center_square || center_circle {
         if solo == Some(GizmoMode::TranslateView) || solo == Some(GizmoMode::ScaleUniform) {
             draw_base.modes = EnumSet::new();
             draw_base.mode_override = None;
@@ -3119,12 +3186,32 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             draw_base.modes.remove(GizmoMode::ScaleUniform);
         }
     }
+    // Holding the Edit Pivot centre circle hides the arrow cones and the plane squares; the
+    // shafts and Maya's gray previous-state ghost stay.
+    let pivot_center_active = pivot_mode && (
+        app.vp_state.drag.as_ref().is_some_and(|d| d.vp == idx && d.handle == Some(GizmoMode::TranslateView))
+            || (pointer.button_down(egui::PointerButton::Primary) && app.vp_state.press_handle == Some(GizmoMode::TranslateView))
+    );
+    if pivot_center_active {
+        for m in [GizmoMode::TranslateXY, GizmoMode::TranslateXZ, GizmoMode::TranslateYZ] {
+            draw_base.modes.remove(m);
+        }
+        draw_base.visuals.show_cones = false;
+    }
     if mode_tool == Tool::Move {
         draw_base.visuals.s_color = center_color;
     }
     let mut draw_gizmo = Gizmo::new(draw_base);
-    draw_gizmo.update(GizmoInteraction { cursor_pos: (cursor.x, cursor.y), hovered: solo.is_some() || resp.hovered(), drag_started: false, dragging: false }, &[visual_tf]);
-    let draw = if mode_tool == Tool::Rotate && app.vp_state.drag.as_ref().is_some_and(|d| d.vp == idx) {
+    // While a drag is active, lock the highlights to the dragged handle: no hover tint on the
+    // other pivot rings or shafts, even with snapping on.
+    draw_gizmo.update(GizmoInteraction {
+        cursor_pos: (cursor.x, cursor.y),
+        hovered: app.vp_state.drag.is_none() && (solo.is_some() || resp.hovered()),
+        drag_started: false,
+        dragging: false,
+    }, &[visual_tf]);
+    let pivot_rotate_drag = pivot_mode && app.vp_state.drag.as_ref().is_some_and(|d| d.vp == idx && d.handle.is_some_and(|m| matches!(m, GizmoMode::RotateX | GizmoMode::RotateY | GizmoMode::RotateZ | GizmoMode::RotateView)));
+    let draw = if (mode_tool == Tool::Rotate && app.vp_state.drag.as_ref().is_some_and(|d| d.vp == idx)) || pivot_rotate_drag {
         // The interaction gizmo holds the active swept-arc state; the fresh drawing gizmo would
         // only show the idle rings.
         g.draw()
@@ -3136,30 +3223,39 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             draw_previous_state(painter, d, cv, app.vps[idx].rect, gizmo_size, app.prefs.manip_prev_size * app.manip_size);
         }
     }
-    // Edit Pivot: a blue ring around the pivot, kept while dragging; an inner ring while point snap is on
-    if pivot_mode {
-        if let Some(c) = cv.project(pivot, app.vps[idx].rect) {
-            let blue = Color32::from_rgb(95, 211, 255);
-            let r = MANIP_SIZE * 0.187 * app.manip_size;
-            painter.circle_stroke(c, r, Stroke::new(2.0, blue));
-            if app.snap_point || ui.input(|i| i.key_down(egui::Key::V)) {
-                painter.circle_stroke(c, r * 0.55, Stroke::new(2.0, blue));
-            }
-        }
-    }
     if let Some(h) = lmb_plane {
         // Under the plane handle: only the three axis lines, without the usual cones.
         let axis_rot = if base.orientation == GizmoOrientation::Global { DQuat::IDENTITY } else { draw_rot };
         draw_plane_drag_axes(painter, h, draw_pivot, axis_rot, cv, app.vps[idx].rect, gizmo_size);
     }
-    if mode_tool == Tool::Rotate {
+    if mode_tool == Tool::Rotate || pivot_mode {
         // Under the colored rings: the dark circle fills the halves the axis rings hide.
-        draw_rotate_inner_ring(painter, draw_pivot, cv, app.vps[idx].rect, gizmo_size);
+        let ring_size = if pivot_mode { gizmo_size * PIVOT_RING_SCALE } else { gizmo_size };
+        draw_rotate_inner_ring(painter, draw_pivot, cv, app.vps[idx].rect, ring_size);
     }
     paint_gizmo(painter, draw);
-    if mode_tool == Tool::Rotate {
+    if mode_tool == Tool::Rotate || pivot_mode {
         if let Some(d) = app.vp_state.drag.as_ref().filter(|d| d.vp == idx) {
-            draw_rotate_pie(painter, d, cv, app.vps[idx].rect, gizmo_size, app.prefs.manip_prev_size * app.manip_size);
+            let ring_size = if pivot_mode { gizmo_size * PIVOT_RING_SCALE } else { gizmo_size };
+            draw_rotate_pie(painter, d, cv, app.vps[idx].rect, ring_size, app.prefs.manip_prev_size * app.manip_size);
+        }
+    }
+    // Edit Pivot: Maya's small yellow pivot marker inside the Move centre square - a thin ring
+    // with a solid circle inscribed in it. Draw it above the axis lines so the N/S ticks are not
+    // clipped by the Y axis.
+    if pivot_mode {
+        if let Some(c) = cv.project(pivot, app.vps[idx].rect) {
+            let ring_r = MANIP_SIZE * 0.046 * app.manip_size;
+            let center_r = (MANIP_SIZE * 0.052 * app.manip_size * 0.42).max(1.5);
+            painter.circle_stroke(c, ring_r, Stroke::new(1.0, MANIP_SELECTED));
+            painter.circle_filled(c, center_r, MANIP_SELECTED);
+            // Maya's pivot icon has four 2 px screen-space ticks at N/S/E/W.
+            let tick = Stroke::new(1.0, MANIP_SELECTED);
+            let inner = ring_r + 0.5;
+            let outer = inner + 2.0;
+            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                painter.line_segment([c + vec2(dx * inner, dy * inner), c + vec2(dx * outer, dy * outer)], tick);
+            }
         }
     }
     if mode_tool == Tool::Scale {
@@ -3227,6 +3323,8 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         draw_scale_center_cube(painter, draw_pivot, draw_rot, cv, rect, app.manip_size, center_color);
     } else if center_square {
         draw_center_square(painter, draw_pivot, draw_rot, cv, rect, app.manip_size, plane_lock, center_color);
+    } else if center_circle {
+        draw_center_circle(painter, draw_pivot, cv, rect, app.manip_size, center_color);
     }
     match result {
         Some((_, new_tfs)) => {
@@ -3243,6 +3341,8 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 // drag start: snapshot what we move (one undo step per drag)
                 let label = if extrude.is_some() {
                     "extrude"
+                } else if pivot_mode {
+                    "pivot"
                 } else {
                     match app.tool {
                         Tool::Move => "move",
@@ -3250,11 +3350,9 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                         _ => "scale",
                     }
                 };
-                // turning the pivot orientation changes tool state, not the scene (a bake makes
-                // its own undo step when the drag ends)
-                if !(pivot_mode && drag_handle.is_some_and(|h| h.is_rotate())) {
-                    app.s.checkpoint(label);
-                }
+                // A drag is one undo step; pivot orientation is scene tool state now, so it is
+                // captured by the same snapshot.
+                app.s.checkpoint(label);
                 let objs: Vec<(String, DMat4)> = objects.iter().filter(|o| !objects.iter().any(|p| p != *o && app.s.is_ancestor(p, o))).map(|o| (o.clone(), app.s.world_matrix(o))).collect();
                 // soft selection widens the moved set with falloff weights; symmetry adds mirror partners
                 let mut comps = vec![];
@@ -4173,7 +4271,7 @@ mod tests {
     }
 
     /// The Move manipulator matches Maya's look: pure red / green / blue axes, one-pixel opaque
-    /// shafts and a pale yellow centre; the other tools keep their wider strokes.
+    /// shafts and a bright yellow centre; the other tools keep their wider strokes.
     #[test]
     fn move_manipulator_uses_mayas_look() {
         let v = manip_visuals(Tool::Move, 1.0);
@@ -4183,9 +4281,19 @@ mod tests {
         assert!(!v.draw_all_when_active);
         // the drawn shaft is thin, but sizes and picking keep the 3 px stroke
         assert_eq!(v.stroke_width, 3.0);
+        assert_eq!(v.pick_padding, 9.8);
         assert_eq!(v.inactive_alpha, 1.0);
-        assert_eq!(v.s_color, Color32::from_rgb(253, 255, 136));
-        assert_eq!(center_square_color(None), Color32::from_rgb(253, 255, 136));
+        assert_eq!(v.s_color, MOVE_CENTER_IDLE);
+  // Edit Pivot keeps the Move shafts but draws its orientation rings like the Rotate tool.
+  let p = pivot_ring_visuals(v);
+  assert_eq!(p.ring_width, Some(1.0));
+  assert!(p.draw_all_when_active);
+  assert_eq!(p.shaft_width, Some(1.0));
+  assert_eq!(p.ring_scale, PIVOT_RING_SCALE);
+  assert_eq!(p.arrow_start_px, Some(p.gizmo_size * PIVOT_RING_SCALE + 2.0));
+  assert_eq!(p.plane_offset_px, Some((p.gizmo_size - p.stroke_width * 2.0) * std::f32::consts::FRAC_1_SQRT_2));
+  assert_eq!(p.s_color, v.s_color);
+        assert_eq!(center_square_color(None), MOVE_CENTER_IDLE);
         assert_eq!(center_square_color(Some(GizmoMode::TranslateX)), Color32::from_rgb(0, 200, 200));
         assert_ne!(MOVE_CENTER_HOVER, MOVE_CENTER_IDLE, "hovering the centre must show");
         let r = manip_visuals(Tool::Rotate, 1.0);
@@ -4208,12 +4316,20 @@ mod tests {
         assert_eq!(rotate_inner_radius(115.0), 115.0);
     }
 
-    /// The manipulator picks at the transform cursor square's top-left vertex, not its centre.
+    /// Grid snapping moves pivots, not the pivot orientation rings; a rotation snap angle must
+    /// never be zero when snapping is enabled.
     #[test]
-    fn transform_cursor_picks_at_the_square_top_left_vertex() {
-        let hover = pos2(200.0, 150.0);
-        assert_eq!(transform_pick(hover, 1.0), pos2(192.0, 142.0));
-        assert_eq!(transform_pick(hover, 2.0), pos2(196.0, 146.0));
+    fn move_snapping_does_not_snap_pivot_rotation_rings() {
+        let (snapping, _, angle, _) = gizmo_snap(Tool::Move, true, Some(1.0), None, None);
+        assert!(!snapping, "Move grid snap must not rotate-snap the pivot rings");
+        assert!(angle > 0.0, "rotation snap angle must stay positive");
+        let (snapping, _, angle, _) = gizmo_snap(Tool::Move, true, Some(1.0), Some(15.0), None);
+        assert!(snapping);
+        assert!((angle - 15.0f32.to_radians()).abs() < 1e-6);
+        let (snapping, distance, angle, _) = gizmo_snap(Tool::Move, false, Some(2.0), None, None);
+        assert!(snapping);
+        assert!((distance - 2.0).abs() < 1e-6);
+        assert!(angle > 0.0);
     }
 
     /// A Scale plane handle highlights the cubes of its two free axes; the locked axis keeps its
@@ -4467,8 +4583,8 @@ mod tests {
     #[test]
     fn center_square_is_cyan_while_an_axis_or_plane_is_selected() {
         let cyan = Color32::from_rgb(0, 200, 200);
-        // Maya's pale yellow
-        let yellow = Color32::from_rgb(253, 255, 136);
+        // Maya's bright yellow
+        let yellow = MOVE_CENTER_IDLE;
         for handle in [
             GizmoMode::TranslateX,
             GizmoMode::TranslateY,
@@ -4922,6 +5038,27 @@ mod tests {
         assert!(!app.pivot_mode);
     }
 
+    /// The custom pivot orientation is part of the undo snapshot: orientation-ring drags are
+    /// undoable, not just position/bake edits.
+    #[test]
+    fn pivot_orientation_is_undoable() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        let id = app.s.create_mesh("polyCube", &Params::new(), None);
+        app.s.select(std::slice::from_ref(&id), SelMode::Replace);
+        let q1 = DQuat::from_rotation_z(0.4).normalize();
+        let q2 = DQuat::from_rotation_x(0.9).normalize();
+        set_custom_pivot_orientation(&mut app, q1);
+        app.s.checkpoint("pivot");
+        set_custom_pivot_orientation(&mut app, q2);
+        assert_eq!(custom_pivot_orientation(&app), Some(q2));
+        app.s.undo();
+        assert_eq!(custom_pivot_orientation(&app), Some(q1));
+        app.s.redo();
+        assert_eq!(custom_pivot_orientation(&app), Some(q2));
+    }
+
     /// Bake Pivot Orientation writes the orientation into rotateAxis / rotate: the object's axes
     /// take it, the object does not move, and one undo puts the channels back.
     #[test]
@@ -5047,6 +5184,43 @@ mod tests {
         assert!(app.s.world_matrix(&id).abs_diff_eq(before_t, 1e-9), "the object must not move");
         app.s.undo();
         assert!(app.s.world_pivot(&id).distance(DVec3::ZERO) < 1e-9, "undo restores the pivot");
+    }
+
+    #[test]
+    fn pivot_mode_drag_is_undoable() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let (s, id, vp, cv) = pivot_scene();
+        app.s = s;
+        let idx = app.active_vp;
+        app.vps[idx].camera = vp.camera.clone();
+        app.vps[idx].rect = vp.rect;
+        app.tool = Tool::Move;
+        app.pivot_mode = true;
+        let rect = vp.rect;
+        let c = cv.project(DVec3::ZERO, rect).unwrap();
+        let end = c + vec2(35.0, 0.0);
+        let mut run = |app: &mut IncaApp, events: Vec<egui::Event>, t: f64| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            raw.time = Some(t);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let resp = ui.interact(rect, egui::Id::new("pivot drag test"), Sense::click_and_drag());
+                let painter = ui.painter().clone();
+                gizmo(app, ui, idx, &resp, &cv, &painter, true);
+            });
+            out.textures_delta.clear();
+        };
+        run(&mut app, vec![egui::Event::PointerMoved(c)], 0.0);
+        run(&mut app, vec![egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], 0.1);
+        run(&mut app, vec![egui::Event::PointerMoved(end)], 0.2);
+        run(&mut app, vec![egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 0.3);
+        assert!(app.s.world_pivot(&id).distance(DVec3::ZERO) > 1e-3, "pivot drag did not move the pivot");
+        assert_eq!(app.s.undo_stack.last().map(|s| s.label.as_str()), Some("pivot"));
+        app.s.undo();
+        assert!(app.s.world_pivot(&id).distance(DVec3::ZERO) < 1e-9, "undo did not restore the pivot");
     }
 
     /// Unselected meshes are never targets, and one in front of the selected mesh hides it.

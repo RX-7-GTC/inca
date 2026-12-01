@@ -306,6 +306,6 @@ fn arc_radius(subgizmo: &SubGizmoConfig<Rotation>) -> f64 {
     if subgizmo.direction == GizmoDirection::View {
         outer_circle_radius(&subgizmo.config)
     } else {
-        (subgizmo.config.scale_factor * subgizmo.config.visuals.gizmo_size) as f64
+        (subgizmo.config.scale_factor * subgizmo.config.visuals.gizmo_size * subgizmo.config.visuals.ring_scale) as f64
     }
 }

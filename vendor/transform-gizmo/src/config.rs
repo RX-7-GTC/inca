@@ -228,7 +228,7 @@ impl PreparedGizmoConfig {
             -1.0,
         );
 
-        self.focus_distance = self.scale_factor * (self.config.visuals.stroke_width / 2.0 + 5.0);
+        self.focus_distance = self.scale_factor * (self.config.visuals.stroke_width / 2.0 + self.config.visuals.pick_padding);
 
         self.eye_to_model_dir = (gizmo_view_near - self.translation).normalize_or_zero();
     }
@@ -471,10 +471,25 @@ pub struct GizmoVisuals {
     pub highlight_color: Option<Color32>,
     /// Width (thickness) of the gizmo strokes
     pub stroke_width: f32,
+    /// Extra pick radius beyond half the stroke width, in screen pixels.
+    pub pick_padding: f32,
+    /// Start of translate/scale arrow shafts, in screen pixels from the pivot. `None` uses the
+    /// inner circle radius. Edit Pivot starts its arrows at the small rotation ring so they do
+    /// not draw through the orientation sphere.
+    pub arrow_start_px: Option<f32>,
+    /// Plane-handle centre distance from the pivot, in screen pixels. `None` uses half the gizmo
+    /// size. Edit Pivot moves the planes out to the edge of the axis-length square.
+    pub plane_offset_px: Option<f32>,
+    /// Scale applied only to the rotation-ring radius and pick. Lets a combined manipulator keep
+    /// full-size translation handles while its rings match a smaller Rotate tool.
+    pub ring_scale: f32,
     /// Drawn width of the translate arrow shafts, when it differs from `stroke_width`. Only the
     /// drawing changes: handle sizes, arrow lengths and the pick distance still follow
     /// `stroke_width`.
     pub shaft_width: Option<f32>,
+    /// Draw the translate arrow cones. Edit Pivot hides them while the centre handle is held,
+    /// leaving the shafts and the gray previous-state ghost.
+    pub show_cones: bool,
     /// Drawn width of the rotation rings, when it differs from `stroke_width`. Radii and the pick
     /// distance still follow `stroke_width`.
     pub ring_width: Option<f32>,
@@ -496,7 +511,12 @@ impl Default for GizmoVisuals {
             highlight_alpha: 1.0,
             highlight_color: None,
             stroke_width: 4.0,
+            pick_padding: 5.0,
+            arrow_start_px: None,
+            plane_offset_px: None,
+            ring_scale: 1.0,
             shaft_width: None,
+            show_cones: true,
             ring_width: None,
             draw_all_when_active: false,
             gizmo_size: 75.0,

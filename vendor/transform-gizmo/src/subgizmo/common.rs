@@ -62,7 +62,12 @@ fn arrow_params(config: &PreparedGizmoConfig, direction: DVec3, mode: GizmoMode)
 
         (start, length)
     } else {
-        let start = direction * (width * 0.5 + inner_circle_radius(config));
+        let start = direction
+            * (width * 0.5
+                + match config.visuals.arrow_start_px {
+                    Some(px) => (config.scale_factor * px) as f64,
+                    None => inner_circle_radius(config),
+                });
         let mut length = (config.scale_factor * config.visuals.gizmo_size) as f64 - start.length();
 
         if config.modes.len() > 1 {
@@ -217,8 +222,8 @@ pub(crate) fn draw_arrow(
         // Maya's cone: about 10 px across and 21 px long, shrunk on very small manipulators so
         // it never runs back past the start of the shaft
         let (cone_radius_px, cone_height_px) = cone_size_px((arrow_params.length / config.scale_factor as f64) as f32);
-        let cone_base = arrow_params.end
-            - arrow_params.direction * (cone_height_px * config.scale_factor) as f64;
+        let cone_height = (cone_height_px * config.scale_factor) as f64;
+        let cone_base = arrow_params.end - arrow_params.direction * cone_height;
         draw_data = draw_data.add(
             shape_builder
                 .line_segment(
@@ -228,14 +233,16 @@ pub(crate) fn draw_arrow(
                 )
                 .into(),
         );
-        draw_data = draw_data.add(draw_gizmo_cone(
-            config,
-            transform.transform_point3(cone_base),
-            transform.transform_vector3(arrow_params.direction).normalize_or_zero(),
-            cone_radius_px,
-            cone_height_px,
-            cone_color,
-        ));
+        if config.visuals.show_cones {
+            draw_data = draw_data.add(draw_gizmo_cone(
+                config,
+                transform.transform_point3(cone_base),
+                transform.transform_vector3(arrow_params.direction).normalize_or_zero(),
+                cone_radius_px,
+                cone_height_px,
+                cone_color,
+            ));
+        }
         return draw_data;
     }
 
@@ -570,7 +577,10 @@ pub(crate) fn plane_size(config: &PreparedGizmoConfig) -> f64 {
 }
 
 pub(crate) fn plane_local_origin(config: &PreparedGizmoConfig, direction: GizmoDirection) -> DVec3 {
-    let offset = config.scale_factor * config.visuals.gizmo_size * 0.5;
+    let offset = match config.visuals.plane_offset_px {
+        Some(px) => config.scale_factor * px,
+        None => config.scale_factor * config.visuals.gizmo_size * 0.5,
+    };
 
     let a = plane_bitangent(direction);
     let b = plane_tangent(direction);

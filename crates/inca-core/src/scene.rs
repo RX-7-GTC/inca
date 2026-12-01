@@ -640,6 +640,9 @@ pub struct Scene {
     pub undo_stack: Vec<Snapshot>,
     pub redo_stack: Vec<Snapshot>,
     pub undo_limit: usize,
+    /// Edit Pivot's custom world orientation: the selection it belongs to and the quaternion.
+    /// Tool state included in undo snapshots, not written to scene files.
+    pub pivot_orientation: Option<(Vec<String>, [f64; 4])>,
     /// default in / out tangents for new keys (Preferences > Animation)
     pub key_tangents: (String, String),
     /// bumped on every change (UI caches)
@@ -702,6 +705,7 @@ impl Scene {
             undo_stack: vec![],
             redo_stack: vec![],
             undo_limit: 100,
+            pivot_orientation: None,
             key_tangents: ("auto".into(), "auto".into()),
             rev: 0,
             version: env!("CARGO_PKG_VERSION").into(),
@@ -4478,6 +4482,7 @@ impl Scene {
         o.insert("hilite".into(), json!(self.hilite));
         let comp: serde_json::Map<String, Value> = self.comp.iter().map(|(id, c)| (id.clone(), json!({ "v": c.v, "e": c.e, "f": c.f }))).collect();
         o.insert("compSel".into(), Value::Object(comp));
+        o.insert("pivotOrientation".into(), serde_json::to_value(&self.pivot_orientation).unwrap_or(Value::Null));
         d
     }
     fn push_undo(&mut self, label: &str, data: Value, selection_only: bool) {
@@ -4541,6 +4546,7 @@ impl Scene {
         let hilite = self.hilite.clone();
         let next_rev = self.nodes.values().map(|n| n.rev).max().unwrap_or(0).wrapping_add(1);
         let _ = self.load(d);
+    self.pivot_orientation = d.get("pivotOrientation").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
         // Keep the viewport and mesh caches invalidating across repeated undo/redo restores.
         for n in self.nodes.values_mut() {
             n.rev = next_rev;
@@ -4789,6 +4795,7 @@ impl Scene {
             return Err("not an Inca scene".into());
         }
         self.clear();
+    self.pivot_orientation = None;
         self.id_counter = self.id_counter.max(data["idCounter"].as_u64().unwrap_or(1));
         self.deps = serde_json::from_value(data.get("deps").cloned().unwrap_or(Value::Null)).unwrap_or_default();
         let shading: ShadingData = serde_json::from_value(data["shading"].clone()).unwrap_or_default();

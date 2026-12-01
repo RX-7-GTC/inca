@@ -8752,11 +8752,6 @@ mod tests {
         raw
     }
 
-    /// The pointer position that puts the transform cursor's top-left vertex on `p`.
-    fn aim(p: egui::Pos2) -> egui::Pos2 {
-        p + egui::vec2(8.0, 8.0)
-    }
-
     #[test]
     fn channel_box_drag_selects_names_and_fields() {
         let ctx = egui::Context::default();
@@ -10325,7 +10320,7 @@ mod tests {
         let p = cv.project(app.s.world_pivot(&id), rect).expect("pivot on screen");
         let py = cv.project(app.s.world_pivot(&id) + glam::DVec3::Y, rect).expect("Y axis on screen");
         let u = (py - p).normalized();
-        let y = aim(p + u * 60.0);
+        let y = p + u * 60.0;
         run(&mut app, vec![
             egui::Event::PointerButton { pos: y, button: egui::PointerButton::Middle, pressed: false, modifiers: Default::default() },
             egui::Event::PointerMoved(y),
@@ -10358,7 +10353,7 @@ mod tests {
         for i in 0..5 {
             run(&mut app, vec![], i as f64 * 0.1);
         }
-        let y = aim(app.vps[app.active_vp].rect.center() + egui::vec2(0.0, -60.0));
+        let y = app.vps[app.active_vp].rect.center() + egui::vec2(0.0, -60.0);
         let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
         run(&mut app, vec![egui::Event::ModifiersChanged(ctrl)], 1.0);
         run(&mut app, vec![egui::Event::PointerMoved(y)], 1.05);
@@ -10403,7 +10398,7 @@ mod tests {
         // put the cube back under the gizmo centre, then click the Y arrow
         app.s.set_attr(&NodeRef::Dag(id.clone()), "translateX", serde_json::json!(0.0));
         run(&mut app, vec![], 1.5);
-        let y = aim(vp.center() + egui::vec2(0.0, -60.0));
+        let y = vp.center() + egui::vec2(0.0, -60.0);
         run(&mut app, vec![egui::Event::PointerMoved(y)], 1.6);
         run(&mut app, vec![egui::Event::PointerButton { pos: y, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], 1.7);
         run(&mut app, vec![egui::Event::PointerButton { pos: y, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 1.8);
