@@ -1734,26 +1734,11 @@ fn js_scale(handle: GizmoMode, drag: f64, snap: Option<f64>) -> DVec3 {
     DVec3::new(if ax[0] { f } else { 1.0 }, if ax[1] { f } else { 1.0 }, if ax[2] { f } else { 1.0 })
 }
 
-/// The pivot and the screen-space unit directions of the manipulator's three axes.
-fn screen_axes(pivot: DVec3, rot: DQuat, cv: &CamView, rect: Rect) -> Option<(Pos2, [Option<egui::Vec2>; 3])> {
-    let p = cv.project(pivot, rect)?;
-    let mut dirs = [None; 3];
-    for (i, ax) in [DVec3::X, DVec3::Y, DVec3::Z].into_iter().enumerate() {
-        if let Some(q) = cv.project(pivot + rot * ax, rect) {
-            let d = q - p;
-            let l = d.length();
-            if l > 1e-3 {
-                dirs[i] = Some(d / l);
-            }
-        }
-    }
-    Some((p, dirs))
-}
-
 /// The axis a Move LMB drag isolates: Maya hides the other axes and plane handles while the
-/// axis is held, leaving the clicked arrow and the centre square.
-fn move_axis_solo(tool: Tool, handle: Option<GizmoMode>, js_drag: bool, pivot: bool, extrude: bool) -> Option<GizmoMode> {
-    if tool != Tool::Move || js_drag || pivot || extrude {
+/// axis is held, leaving the clicked arrow and the centre. Edit Pivot drags the pivot with the
+/// Move manipulator, so it isolates the same way (its centre sphere stays).
+fn move_axis_solo(tool: Tool, handle: Option<GizmoMode>, js_drag: bool, extrude: bool) -> Option<GizmoMode> {
+    if tool != Tool::Move || js_drag || extrude {
         return None;
     }
     handle.filter(|h| matches!(h, GizmoMode::TranslateX | GizmoMode::TranslateY | GizmoMode::TranslateZ))
@@ -1761,8 +1746,8 @@ fn move_axis_solo(tool: Tool, handle: Option<GizmoMode>, js_drag: bool, pivot: b
 
 /// The plane a Move LMB drag isolates: Maya drops the arrowheads, draws the two free axes as
 /// yellow lines, leaves the locked axis in its own colour, and keeps the plane handle/centre.
-fn move_plane_solo(tool: Tool, handle: Option<GizmoMode>, js_drag: bool, pivot: bool, extrude: bool) -> Option<GizmoMode> {
-    if tool != Tool::Move || js_drag || pivot || extrude {
+fn move_plane_solo(tool: Tool, handle: Option<GizmoMode>, js_drag: bool, extrude: bool) -> Option<GizmoMode> {
+    if tool != Tool::Move || js_drag || extrude {
         return None;
     }
     handle.filter(|h| matches!(h, GizmoMode::TranslateXY | GizmoMode::TranslateXZ | GizmoMode::TranslateYZ))
@@ -2103,21 +2088,33 @@ fn previous_state_axes(handle: Option<GizmoMode>) -> Vec<usize> {
 }
 
 /// Previous-state feedback while dragging an axis/centre: the start transform's axes with square
-/// endpoints. Hidden for plane-handle drags, where Maya doesn't show it.
+/// endpoints. Hidden for plane-handle drags, where Maya doesn't show it. The endpoints are
+/// projected from the same world-space arrow, so a foreshortened axis gets a shorter ghost
+/// instead of a full-length screen-space stick.
 fn draw_previous_state(painter: &egui::Painter, d: &GizmoDrag, cv: &CamView, rect: Rect, size: f32, point: f32) {
     if point <= 0.0 {
         return;
     }
     let pivot = DVec3::from(d.start.translation);
     let rot = DQuat::from(d.start.rotation);
-    let Some((p, dirs)) = screen_axes(pivot, rot, cv, rect) else { return };
+    let Some(p) = cv.project(pivot, rect) else { return };
+    let scale_factor = {
+        let model = DMat4::from_scale_rotation_translation(DVec3::ONE, rot, pivot);
+        let mvp = cv.view_proj() * model;
+        mvp.w_axis.w / cv.proj.x_axis.x / rect.width() as f64 * 2.0
+    };
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return;
+    }
     let color = Color32::from_rgba_unmultiplied(190, 190, 190, 170);
     // Maya's previous-state ghost ends where the drawn shaft ends: at the arrow cone's base.
-    let len = (size - MANIP_STROKE * 2.0 - MOVE_CONE_HEIGHT).max(1.0);
+    let len = ((size - MANIP_STROKE * 2.0 - MOVE_CONE_HEIGHT) as f64).max(1.0) * scale_factor;
     let r = (point * 0.5).max(1.0);
     for i in previous_state_axes(d.handle) {
-        let Some(u) = dirs[i] else { continue };
-        let e = p + u * len;
+        let Some(e) = cv.project(pivot + rot * [DVec3::X, DVec3::Y, DVec3::Z][i] * len, rect) else { continue };
+        if e.distance(p) < 2.0 {
+            continue;
+        }
         painter.line_segment([p, e], Stroke::new(1.5, color));
         painter.rect_filled(Rect::from_center_size(e, vec2(r * 2.0, r * 2.0)), 0.0, color);
     }
@@ -3016,9 +3013,9 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     });
     app.vp_state.gizmo_solo[idx] = solo;
     // Maya's Move tool collapses to the clicked axis while the LMB is held; the centre square
-    // is drawn separately and stays.
-    let lmb_axis = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| move_axis_solo(d.tool, d.handle, d.js_drag.is_some(), pivot_mode, d.extrude.is_some()));
-    let lmb_plane = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| move_plane_solo(d.tool, d.handle, d.js_drag.is_some(), pivot_mode, d.extrude.is_some()));
+    // (or Edit Pivot's sphere) is drawn separately and stays.
+    let lmb_axis = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| move_axis_solo(d.tool, d.handle, d.js_drag.is_some(), d.extrude.is_some()));
+    let lmb_plane = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| move_plane_solo(d.tool, d.handle, d.js_drag.is_some(), d.extrude.is_some()));
     let plane_drag = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| d.handle).is_some_and(|h| matches!(h, GizmoMode::TranslateXY | GizmoMode::TranslateXZ | GizmoMode::TranslateYZ));
     // Handle under the cursor for the idle hover tint. During a press/drag the pressed-state
     // drawing takes over instead.
@@ -3306,6 +3303,21 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         draw_rotate_inner_ring(painter, draw_pivot, cv, app.vps[idx].rect, ring_size);
     }
     paint_gizmo(painter, draw);
+    // Edit Pivot keeps its orientation sphere - the three small rings - while an axis or plane
+    // handle is held; only the translation handles collapse, as in Maya.
+    if pivot_mode && (lmb_axis.is_some() || lmb_plane.is_some()) && draw_base.modes.contains(GizmoMode::RotateX) {
+        let mut rings = draw_base;
+        rings.mode_override = None;
+        rings.modes = EnumSet::only(GizmoMode::RotateX);
+        rings.modes.insert(GizmoMode::RotateY);
+        rings.modes.insert(GizmoMode::RotateZ);
+        let mut rings = Gizmo::new(rings);
+        rings.update(
+            GizmoInteraction { cursor_pos: (cursor.x, cursor.y), hovered: false, drag_started: false, dragging: false },
+            &[visual_tf],
+        );
+        paint_gizmo(painter, rings.draw());
+    }
     if mode_tool == Tool::Rotate || pivot_mode {
         if let Some(d) = app.vp_state.drag.as_ref().filter(|d| d.vp == idx) {
             let ring_size = if pivot_mode { gizmo_size * PIVOT_RING_SCALE } else { gizmo_size };
@@ -4431,33 +4443,33 @@ mod tests {
     }
 
     /// Maya collapses the Move gizmo to the clicked axis while the LMB is held; centre, plane,
-    /// MMB, pivot and extrude drags are not affected.
+    /// MMB and extrude drags are not affected. Edit Pivot drags with the Move manipulator, so it
+    /// collapses the same way.
     #[test]
     fn move_axis_drag_soloes_the_clicked_axis() {
         let x = Some(GizmoMode::TranslateX);
-        assert_eq!(move_axis_solo(Tool::Move, x, false, false, false), x);
-        assert_eq!(move_axis_solo(Tool::Move, Some(GizmoMode::TranslateY), false, false, false), Some(GizmoMode::TranslateY));
-        assert_eq!(move_axis_solo(Tool::Move, Some(GizmoMode::TranslateZ), false, false, false), Some(GizmoMode::TranslateZ));
-        assert_eq!(move_axis_solo(Tool::Move, Some(GizmoMode::TranslateView), false, false, false), None);
-        assert_eq!(move_axis_solo(Tool::Scale, Some(GizmoMode::ScaleX), false, false, false), None);
-        assert_eq!(move_axis_solo(Tool::Move, x, true, false, false), None, "MMB/Shift drags use the solo path");
-        assert_eq!(move_axis_solo(Tool::Move, x, false, true, false), None, "Edit Pivot keeps its gizmo");
-        assert_eq!(move_axis_solo(Tool::Move, x, false, false, true), None, "extrude manipulator");
+        assert_eq!(move_axis_solo(Tool::Move, x, false, false), x);
+        assert_eq!(move_axis_solo(Tool::Move, Some(GizmoMode::TranslateY), false, false), Some(GizmoMode::TranslateY));
+        assert_eq!(move_axis_solo(Tool::Move, Some(GizmoMode::TranslateZ), false, false), Some(GizmoMode::TranslateZ));
+        assert_eq!(move_axis_solo(Tool::Move, Some(GizmoMode::TranslateView), false, false), None);
+        assert_eq!(move_axis_solo(Tool::Scale, Some(GizmoMode::ScaleX), false, false), None);
+        assert_eq!(move_axis_solo(Tool::Move, x, true, false), None, "MMB/Shift drags use the solo path");
+        assert_eq!(move_axis_solo(Tool::Move, x, false, true), None, "extrude manipulator");
     }
 
     /// Maya's plane drag is a different display: no arrowheads, free axes yellow, locked axis in
-    /// its own colour. The clicked plane is isolated only for Move LMB drags.
+    /// its own colour. The clicked plane is isolated only for Move LMB drags (Edit Pivot included,
+    /// since it drags with the Move manipulator).
     #[test]
     fn move_plane_drag_soloes_the_clicked_plane() {
         for h in [GizmoMode::TranslateXY, GizmoMode::TranslateXZ, GizmoMode::TranslateYZ] {
-            assert_eq!(move_plane_solo(Tool::Move, Some(h), false, false, false), Some(h));
-            assert_eq!(move_plane_solo(Tool::Move, Some(h), true, false, false), None);
-            assert_eq!(move_plane_solo(Tool::Move, Some(h), false, true, false), None);
-            assert_eq!(move_plane_solo(Tool::Move, Some(h), false, false, true), None);
-            assert_eq!(move_plane_solo(Tool::Scale, Some(h), false, false, false), None);
+            assert_eq!(move_plane_solo(Tool::Move, Some(h), false, false), Some(h));
+            assert_eq!(move_plane_solo(Tool::Move, Some(h), true, false), None);
+            assert_eq!(move_plane_solo(Tool::Move, Some(h), false, true), None);
+            assert_eq!(move_plane_solo(Tool::Scale, Some(h), false, false), None);
         }
-        assert_eq!(move_plane_solo(Tool::Move, Some(GizmoMode::TranslateX), false, false, false), None);
-        assert_eq!(move_plane_solo(Tool::Move, Some(GizmoMode::TranslateView), false, false, false), None);
+        assert_eq!(move_plane_solo(Tool::Move, Some(GizmoMode::TranslateX), false, false), None);
+        assert_eq!(move_plane_solo(Tool::Move, Some(GizmoMode::TranslateView), false, false), None);
     }
 
     /// Plane-drag lines use the normal Move arrow shaft length: inside the centre to the cone
