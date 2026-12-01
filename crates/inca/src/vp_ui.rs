@@ -2326,28 +2326,22 @@ pub(crate) fn pivot_menu_action(app: &mut IncaApp, act: crate::marking::PivotAct
 }
 
 /// World orientation a component gives the pivot (Maya's Snap Pivot Orientation): X along a
-/// face's normal, along an edge, or along a vertex's normal; Y the face's first edge, the edge's
-/// faces' normal or the vertex's first edge, made perpendicular; Z completes the frame.
+/// face's normal, along the bisector of an edge's two faces, or along a vertex's normal; Y along
+/// the face's first edge, along the edge, or the anchoring of world -Z for a vertex; Z completes
+/// the frame. (Frames taken from Maya 2020 itself, not guessed.)
 pub(crate) fn component_frame(pm: &inca_core::mesh::PolyMesh, comp: &Comp) -> DQuat {
     let topo = pm.topo();
     let normal = |f: usize| pm.face_normal(f).normalize_or_zero();
+    let normal_sum = |fs: Option<&Vec<usize>>| fs.map(|fs| fs.iter().map(|&f| normal(f)).sum::<DVec3>()).unwrap_or(DVec3::ZERO);
     let (x, y_hint) = match *comp {
         Comp::F(f) => {
             let face = &pm.f[f];
             (normal(f), pm.v[face[1 % face.len()] as usize] - pm.v[face[0] as usize])
         }
-        Comp::E(a, b) => {
-            let n = topo.edge(a, b).map(|e| topo.edge_faces[e].iter().map(|&f| normal(f)).sum::<DVec3>()).unwrap_or(DVec3::ZERO);
-            (pm.v[b as usize] - pm.v[a as usize], n)
-        }
-        Comp::V(v) => {
-            let n: DVec3 = topo.vert_faces.get(v as usize).map(|fs| fs.iter().map(|&f| normal(f)).sum()).unwrap_or(DVec3::ZERO);
-            let e = topo.vert_edges.get(v as usize).and_then(|es| es.first()).map(|&e| {
-                let (a, b) = topo.edges[e];
-                pm.v[if a == v { b } else { a } as usize] - pm.v[v as usize]
-            });
-            (n, e.unwrap_or(DVec3::ZERO))
-        }
+        // X between the two faces, Y along the edge.
+        Comp::E(a, b) => (topo.edge(a, b).map(|e| normal_sum(Some(&topo.edge_faces[e]))).unwrap_or(DVec3::ZERO), pm.v[b as usize] - pm.v[a as usize]),
+        // X along the vertex normal; the roll does not follow the mesh's edge order.
+        Comp::V(v) => (normal_sum(topo.vert_faces.get(v as usize)), -DVec3::Z),
     };
     let x = x.normalize_or_zero();
     if x == DVec3::ZERO {
@@ -4963,19 +4957,38 @@ mod tests {
         orthonormal(q);
         assert!(axes(q).0.distance(DVec3::Y) < 1e-9);
         assert!(axes(q).1.dot(DVec3::Y).abs() < 1e-9);
-        // an edge: X along it, Y towards its two faces (their normals' bisector)
+        // an edge: X between its two faces, Y along the edge
         let t = pm.topo();
         let (e, &(a, b)) = t.edges.iter().enumerate().find(|(_, &(a, b))| (pm.v[b as usize] - pm.v[a as usize]).normalize().dot(DVec3::X).abs() > 0.99).unwrap();
         let q = component_frame(&pm, &Comp::E(a, b));
         orthonormal(q);
-        assert!(axes(q).0.dot(DVec3::X).abs() > 1.0 - 1e-9);
         let bis: DVec3 = t.edge_faces[e].iter().map(|&f| pm.face_normal(f).normalize()).sum::<DVec3>().normalize();
-        assert!(axes(q).1.distance(bis) < 1e-9);
-        // a corner: X along its normal (the diagonal)
+        assert!(axes(q).0.distance(bis) < 1e-9, "X should be the faces' bisector");
+        assert!(axes(q).1.dot(DVec3::X).abs() > 1.0 - 1e-9, "Y should run along the edge");
+        // a corner: X along its normal (the diagonal), Y anchored to world -Z
         let v = pm.v.iter().position(|p| p.x > 0.0 && p.y > 0.0 && p.z > 0.0).unwrap() as u32;
         let q = component_frame(&pm, &Comp::V(v));
         orthonormal(q);
-        assert!(axes(q).0.distance(DVec3::ONE.normalize()) < 1e-9);
+        let x = DVec3::ONE.normalize();
+        assert!(axes(q).0.distance(x) < 1e-9);
+        let y = (DVec3::NEG_Z - x * DVec3::NEG_Z.dot(x)).normalize();
+        assert!(axes(q).1.distance(y) < 1e-9, "vertex roll should not depend on the edge order");
+        // the numbers Maya 2020 itself reports for that corner (manipPivot -q -orientation)
+        assert!(axes(q).1.distance(DVec3::new(0.4082483, 0.4082483, -0.8164966)) < 1e-6);
+        assert!(axes(q).2.distance(DVec3::new(-0.7071068, 0.7071068, 0.0)) < 1e-6);
+        // Maya's vertical edge at +X/+Z: X between its faces, Y up the edge
+        let e = t
+            .edges
+            .iter()
+            .position(|&(a, b)| {
+                let (pa, pb) = (pm.v[a as usize], pm.v[b as usize]);
+                (pa.x - pb.x).abs() < 1e-9 && (pa.z - pb.z).abs() < 1e-9 && pa.x > 0.0 && pa.z > 0.0
+            })
+            .unwrap();
+        let (a, b) = t.edges[e];
+        let q = component_frame(&pm, &Comp::E(a, b));
+        assert!((axes(q).0 - DVec3::new(0.7071068, 0.0, 0.7071068)).length() < 1e-6, "X between the faces: {:?}", axes(q).0);
+        assert!(axes(q).1.distance(DVec3::Y) < 1e-6, "Y runs up the edge: {:?}", axes(q).1);
     }
 
     /// Maya's Edit Pivot marking menu: the items in place, the toggles, pin, resets and Exit.
