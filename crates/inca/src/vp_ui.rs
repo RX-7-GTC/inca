@@ -342,7 +342,10 @@ fn pane(app: &mut IncaApp, ui: &mut egui::Ui, frame: &mut eframe::Frame, idx: us
     viewport::draw_particles(&app.s, &app.vps[idx], &cv, &painter);
     viewport::draw_annotations(&app.s, &app.vps[idx], &cv, &painter);
     crate::anim_extras::overlay(app, &cv, img_rect, &painter);
-    let hover = if app.vp_state.drag.is_none() && app.tool.is_select() && app.prefs.preselect { resp.hover_pos() } else { None };
+    // Alt navigation (and the frames of a tumble/pan/dolly it started) must not preselect:
+    // Maya never highlights components while the camera moves.
+    let navigating = ui.input(|i| i.modifiers.alt) || app.vp_state.nav.is_some();
+    let hover = if app.vp_state.drag.is_none() && !navigating && app.tool.is_select() && app.prefs.preselect { resp.hover_pos() } else { None };
     let hover_comp = hover.and_then(|h| hover_pick(app, ui.ctx(), idx, &cv, h));
     let hover_selected = hover_comp.as_ref().is_some_and(|(id, c)| comp_is_selected(app, id, c));
     viewport::draw_component_overlay(&app.s, &app.vps[idx], &cv, &painter, hover_comp.as_ref().map(|(id, c)| (id.as_str(), c, hover_selected)));
@@ -2804,6 +2807,11 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     if app.vp_state.mmb == Some(idx) && !pointer.button_down(egui::PointerButton::Middle) {
         app.vp_state.mmb = None;
     }
+    // The pressed-handle look is only for the press that owns the button now. A stale handle
+    // made any later LMB press (Alt+LMB navigation included) draw the scale press state.
+    if app.vp_state.press_handle.is_some() && !pointer.button_down(egui::PointerButton::Primary) {
+        app.vp_state.press_handle = None;
+    }
     let g = &mut app.vp_state.gizmos[idx];
     let mut visuals = manip_visuals(mode_tool, app.manip_size);
     if pivot_mode {
@@ -3275,7 +3283,8 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     // other pivot rings or shafts, even with snapping on.
     draw_gizmo.update(GizmoInteraction {
         cursor_pos: (cursor.x, cursor.y),
-        hovered: app.vp_state.drag.is_none() && (solo.is_some() || resp.hovered()),
+        // No hover tint while Alt navigation runs: the handles must look inert as in Maya.
+        hovered: app.vp_state.drag.is_none() && (solo.is_some() || (resp.hovered() && !mods.alt && app.vp_state.nav.is_none())),
         drag_started: false,
         dragging: false,
     }, &[visual_tf]);
@@ -5381,6 +5390,40 @@ mod tests {
         assert_eq!(app.s.undo_stack.last().map(|s| s.label.as_str()), Some("pivot"));
         app.s.undo();
         assert!(app.s.world_pivot(&id).distance(DVec3::ZERO) < 1e-9, "undo did not restore the pivot");
+    }
+
+    /// A released press must not keep driving the pressed-handle drawing. It used to stay set
+    /// and made any later LMB press - Alt+LMB tumble included - look like a click on that handle.
+    #[test]
+    fn scale_press_does_not_outlive_its_button() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let (s, _id, vp, cv) = pivot_scene();
+        app.s = s;
+        let idx = app.active_vp;
+        app.vps[idx].camera = vp.camera.clone();
+        app.vps[idx].rect = vp.rect;
+        app.tool = Tool::Scale;
+        let rect = vp.rect;
+        let c = cv.project(DVec3::ZERO, rect).unwrap();
+        let mut run = |app: &mut IncaApp, events: Vec<egui::Event>, t: f64| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            raw.time = Some(t);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let resp = ui.interact(rect, egui::Id::new("scale press test"), Sense::click_and_drag());
+                let painter = ui.painter().clone();
+                gizmo(app, ui, idx, &resp, &cv, &painter, true);
+            });
+            out.textures_delta.clear();
+        };
+        run(&mut app, vec![egui::Event::PointerMoved(c)], 0.0);
+        run(&mut app, vec![egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], 0.1);
+        assert!(app.vp_state.press_handle.is_some(), "test setup: the press lands on a handle");
+        run(&mut app, vec![egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 0.2);
+        assert_eq!(app.vp_state.press_handle, None, "a released press must not be reused by a later drag");
     }
 
     /// Unselected meshes are never targets, and one in front of the selected mesh hides it.
