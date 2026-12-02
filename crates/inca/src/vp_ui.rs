@@ -58,10 +58,21 @@ pub struct AutoDrag {
     pub rot: DQuat,
 }
 
+/// Maya's marquee drag: the box follows the pointer; while Alt is held the shape is frozen and
+/// the button moves the box; releasing Alt resumes drawing from the moved start. Releasing the
+/// button selects the contents and removes the box.
+pub struct Marquee {
+    pub vp: usize,
+    pub start: Pos2,
+    pub end: Pos2,
+    /// pointer anchor while Alt freezes the shape; Some = the box is being moved
+    pub move_from: Option<Pos2>,
+}
+
 pub struct VpState {
     pub gizmos: Vec<Gizmo>,
     pub drag: Option<GizmoDrag>,
-    pub marquee: Option<(usize, Pos2)>,
+    pub marquee: Option<Marquee>,
     /// Lasso outline / paint stroke points of the drag in progress.
     pub stroke: Vec<Pos2>,
     pub nav: Option<(usize, NavMode)>,
@@ -755,6 +766,56 @@ fn sel_mode(m: egui::Modifiers) -> SelMode {
     }
 }
 
+/// Service an active marquee drag. Returns true while it owns the pointer and runs before the
+/// Alt gate: a drag that has already started is not stolen by navigation, because Maya chooses
+/// its alternate context (tumble/track/dolly) at press time. Alt is a latch during the drag:
+/// held, the shape freezes and the pointer moves the box; released, the box draws again.
+fn marquee_gesture(app: &mut IncaApp, ui: &egui::Ui, idx: usize, cv: &CamView, painter: &egui::Painter) -> bool {
+    let Some(mut m) = app.vp_state.marquee.take() else { return false };
+    if m.vp != idx || matches!(app.tool, Tool::Lasso | Tool::Paint) {
+        app.vp_state.marquee = Some(m);
+        return false;
+    }
+    let (mods, pointer) = ui.input(|i| (i.modifiers, i.pointer.clone()));
+    if let Some(cur) = pointer.interact_pos() {
+        if mods.alt {
+            match m.move_from {
+                Some(from) => {
+                    // carry the whole box with the pointer; the end stays under the cursor
+                    let d = cur - from;
+                    m.start += d;
+                    m.end += d;
+                    m.move_from = Some(cur);
+                }
+                None => {
+                    // freeze the box at its current shape
+                    m.end = cur;
+                    m.move_from = Some(cur);
+                }
+            }
+        } else {
+            // Alt released mid-drag: keep drawing from the start where the move left it
+            m.move_from = None;
+            m.end = cur;
+        }
+    }
+    theme::marquee(painter, Rect::from_two_pos(m.start, m.end));
+    if !pointer.button_down(egui::PointerButton::Primary) {
+        let r = Rect::from_two_pos(m.start, m.end);
+        if r.width() >= 3.0 || r.height() >= 3.0 {
+            region_select(app, idx, cv, &|q| r.contains(q), Some(r.center()), sel_mode(mods));
+        }
+        // A marquee keeps the Extrude show armed but collapses its Channel Box entry and forgets
+        // the previously selected manipulator axis.
+        app.collapse_extrude_entry();
+        app.vp_state.reset_active_handle(Tool::Move);
+        app.vp_state.stroke.clear();
+        return true;
+    }
+    app.vp_state.marquee = Some(m);
+    true
+}
+
 fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response, cv: &CamView, painter: &egui::Painter) {
     let (mods, pointer, scroll) = ui.input(|i| (i.modifiers, i.pointer.clone(), i.smooth_scroll_delta.y));
     // Clicks/drags that start on the floating In-View Editor belong to its widgets. Guard only
@@ -797,6 +858,9 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
                 return;
             }
         }
+    }
+    if marquee_gesture(app, ui, idx, cv, painter) {
+        return;
     }
     let cam = app.vps[idx].camera.clone();
     // ---- navigation (Alt + mouse, wheel)
@@ -956,63 +1020,52 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
         }
         return;
     }
-    // ---- selection: click, marquee, lasso or paint stroke (LMB)
+    // ---- selection: marquee, lasso or paint stroke (LMB). The active box is serviced by
+    // `marquee_gesture` above the Alt gate; this creates it and runs the one-shot strokes.
     if resp.drag_started_by(egui::PointerButton::Primary) {
         if let Some(p) = resp.interact_pointer_pos() {
             let p0 = p - resp.drag_delta();
-            app.vp_state.marquee = Some((idx, p0));
+            app.vp_state.marquee = Some(Marquee { vp: idx, start: p0, end: p0, move_from: None });
             app.vp_state.stroke = vec![p0];
         }
     }
-    if let Some((v, start)) = app.vp_state.marquee {
-        if v == idx {
-            if let Some(cur) = pointer.interact_pos() {
-                let tool = app.tool;
-                if tool != Tool::Select && app.vp_state.stroke.last().is_none_or(|l| l.distance(cur) > 2.0) {
-                    app.vp_state.stroke.push(cur);
+    if matches!(app.tool, Tool::Lasso | Tool::Paint) && app.vp_state.marquee.as_ref().is_some_and(|m| m.vp == idx) {
+        if let Some(cur) = pointer.interact_pos() {
+            let tool = app.tool;
+            if app.vp_state.stroke.last().is_none_or(|l| l.distance(cur) > 2.0) {
+                app.vp_state.stroke.push(cur);
+            }
+            let stroke = app.vp_state.stroke.clone();
+            let white = Stroke::new(1.0, Color32::WHITE);
+            match tool {
+                Tool::Lasso => {
+                    let mut pts = stroke.clone();
+                    pts.push(stroke[0]);
+                    painter.add(egui::Shape::dashed_line(&pts, white, 4.0, 3.0));
                 }
-                let stroke = app.vp_state.stroke.clone();
-                let white = Stroke::new(1.0, Color32::WHITE);
+                Tool::Paint => {
+                    let r = app.paint_radius;
+                    painter.add(egui::Shape::line(stroke.clone(), Stroke::new(r * 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30))));
+                    painter.circle_stroke(cur, r, Stroke::new(1.0, Color32::from_rgb(255, 80, 80)));
+                }
+                _ => {}
+            }
+            if resp.drag_stopped() || !pointer.primary_down() {
+                app.vp_state.marquee = None;
+                app.vp_state.stroke.clear();
+                let mode = sel_mode(mods);
                 match tool {
-                    Tool::Lasso => {
-                        let mut pts = stroke.clone();
-                        pts.push(stroke[0]);
-                        painter.add(egui::Shape::dashed_line(&pts, white, 4.0, 3.0));
-                    }
+                    Tool::Lasso if stroke.len() >= 3 => region_select(app, idx, cv, &|q| viewport::in_polygon(&stroke, q), None, mode),
                     Tool::Paint => {
                         let r = app.paint_radius;
-                        painter.add(egui::Shape::line(stroke.clone(), Stroke::new(r * 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30))));
-                        painter.circle_stroke(cur, r, Stroke::new(1.0, Color32::from_rgb(255, 80, 80)));
+                        // paint adds; Ctrl paints a deselection
+                        let mode = if mods.ctrl { SelMode::Remove } else if mode == SelMode::Replace { SelMode::Add } else { mode };
+                        region_select(app, idx, cv, &|q| viewport::on_stroke(&stroke, r, q), None, mode)
                     }
-                    _ => {
-                        crate::theme::marquee(&painter, Rect::from_two_pos(start, cur));
-                    }
+                    _ => {}
                 }
-                if resp.drag_stopped() || !pointer.primary_down() {
-                    app.vp_state.marquee = None;
-                    app.vp_state.stroke.clear();
-                    let mode = sel_mode(mods);
-                    match tool {
-                        Tool::Lasso if stroke.len() >= 3 => region_select(app, idx, cv, &|q| viewport::in_polygon(&stroke, q), None, mode),
-                        Tool::Paint => {
-                            let r = app.paint_radius;
-                            // paint adds; Ctrl paints a deselection
-                            let mode = if mods.ctrl { SelMode::Remove } else if mode == SelMode::Replace { SelMode::Add } else { mode };
-                            region_select(app, idx, cv, &|q| viewport::on_stroke(&stroke, r, q), None, mode)
-                        }
-                        Tool::Lasso => {}
-                        _ => {
-                            let r = Rect::from_two_pos(start, cur);
-                            if r.width() >= 3.0 || r.height() >= 3.0 {
-                                region_select(app, idx, cv, &|q| r.contains(q), Some(r.center()), mode);
-                            }
-                        }
-                    }
-                    // A marquee keeps the Extrude show armed but collapses its Channel Box
-                    // entry and forgets the previously selected manipulator axis.
-                    app.collapse_extrude_entry();
-                    app.vp_state.reset_active_handle(Tool::Move);
-                }
+                app.collapse_extrude_entry();
+                app.vp_state.reset_active_handle(Tool::Move);
             }
         }
     }
@@ -5424,6 +5477,78 @@ mod tests {
         assert!(app.vp_state.press_handle.is_some(), "test setup: the press lands on a handle");
         run(&mut app, vec![egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 0.2);
         assert_eq!(app.vp_state.press_handle, None, "a released press must not be reused by a later drag");
+    }
+
+    /// Alt held during an LMB marquee freezes its shape and moves it; releasing Alt while the
+    /// button is still down resumes drawing. Releasing the button fires and removes the box.
+    /// Without Alt the marquee stays one-shot (no box is left on screen).
+    #[test]
+    fn alt_toggles_the_marquee_move_and_draw() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let (mut s, id, vp, cv) = pivot_scene();
+        s.select(&[], SelMode::Replace);
+        app.s = s;
+        let idx = app.active_vp;
+        app.vps[idx].camera = vp.camera.clone();
+        app.vps[idx].rect = vp.rect;
+        app.tool = Tool::Select;
+        let rect = vp.rect;
+        let none = egui::Modifiers::NONE;
+        let run = |app: &mut IncaApp, events: Vec<egui::Event>, t: f64| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            raw.time = Some(t);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let resp = ui.interact(rect, egui::Id::new("marquee drag test"), Sense::click_and_drag());
+                let painter = ui.painter().clone();
+                interact(app, ui, idx, &resp, &cv, &painter);
+            });
+            out.textures_delta.clear();
+        };
+        let a = pos2(5.0, 5.0);
+        let b = pos2(rect.max.x - 5.0, rect.max.y - 5.0);
+        let alt = egui::Modifiers { alt: true, ..egui::Modifiers::NONE };
+        run(&mut app, vec![egui::Event::PointerMoved(a)], 0.0);
+        run(&mut app, vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: none }], 0.1);
+        run(&mut app, vec![egui::Event::PointerMoved(b)], 0.2);
+        // Alt arrives with the button still held: the box locks at its current shape.
+        run(&mut app, vec![egui::Event::ModifiersChanged(alt)], 0.3);
+        let m = app.vp_state.marquee.as_ref().expect("the drag is still live");
+        assert_eq!(m.move_from, Some(b), "Alt locked the box");
+        assert_eq!(Rect::from_two_pos(m.start, m.end), Rect::from_two_pos(a, b));
+
+        // the held button now moves the whole box, anywhere on screen
+        let drop = b + vec2(1000.0, 1000.0);
+        run(&mut app, vec![egui::Event::PointerMoved(drop)], 0.4);
+        let m = app.vp_state.marquee.as_ref().expect("the box is still being moved");
+        assert_eq!(m.start, a + (drop - b), "Alt-drag moved the box's start corner");
+        assert_eq!(m.end, b + (drop - b), "moving the box keeps its shape");
+        assert!(app.vp_state.nav.is_none(), "Alt moved the box instead of navigating");
+
+        // Alt released with the button still held: the box draws again from the moved start.
+        run(&mut app, vec![egui::Event::ModifiersChanged(none)], 0.5);
+        let m = app.vp_state.marquee.as_ref().expect("the drag is still live");
+        assert!(m.move_from.is_none(), "releasing Alt unfreezes the box");
+        let resume = b;
+        run(&mut app, vec![egui::Event::PointerMoved(resume)], 0.6);
+        let m = app.vp_state.marquee.as_ref().expect("the box is drawing again");
+        assert_eq!(m.start, a + (drop - b), "the moved start corner stays put");
+        assert_eq!(m.end, resume, "the box follows the pointer again");
+
+        run(&mut app, vec![egui::Event::PointerButton { pos: resume, button: egui::PointerButton::Primary, pressed: false, modifiers: none }], 0.7);
+        assert!(app.vp_state.marquee.is_none(), "releasing fires the selection and removes the box");
+        assert!(app.s.sel.is_empty(), "the selection fired at the resumed position, off the cube");
+
+        // Back to one-shot behaviour: a plain drag selects on release and leaves no box behind.
+        run(&mut app, vec![egui::Event::PointerMoved(a)], 0.8);
+        run(&mut app, vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: none }], 0.9);
+        run(&mut app, vec![egui::Event::PointerMoved(b)], 1.0);
+        run(&mut app, vec![egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: none }], 1.1);
+        assert!(app.s.sel.contains(&id), "the plain marquee still selects the cube");
+        assert!(app.vp_state.marquee.is_none(), "no marquee is left behind without Alt");
     }
 
     /// Unselected meshes are never targets, and one in front of the selected mesh hides it.
