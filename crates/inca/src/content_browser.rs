@@ -1362,21 +1362,53 @@ fn toolbar(app: &mut IncaApp, ui: &mut egui::Ui) {
     });
 }
 
-fn tree_panel(app: &mut IncaApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        let cur = app.windows_state.cb.prefs.tab;
-        for t in CbTab::ALL {
-            if ui.selectable_label(cur == t, RichText::new(t.label()).size(11.5)).clicked() && cur != t {
-                let loc = initial_loc(app, t);
-                let cb = &mut app.windows_state.cb;
-                // history records the tab we are leaving
-                cb.go(loc);
-                cb.prefs.tab = t;
+/// The Shelf/Layer Editor tab strip: transparent inactive tabs, the active one filled with the
+/// panel background, and the strip itself in the darker panel colour.
+fn tabs(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
+    let mut clicked = None;
+    egui::Frame::NONE.fill(theme::BG2).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.add_space(3.0);
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.bg_stroke = egui::Stroke::NONE;
+            w.hovered.bg_stroke = egui::Stroke::NONE;
+            w.active.bg_stroke = egui::Stroke::NONE;
+            w.open.bg_stroke = egui::Stroke::NONE;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (i, name) in labels.iter().enumerate() {
+                let on = selected == i;
+                let id = ui.next_auto_id();
+                let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+                let color = if on || hovered { Color32::WHITE } else { Color32::from_gray(0xbd) };
+                let t = RichText::new(*name).size(11.0).color(color);
+                let b = egui::Button::new(t)
+                    .fill(if on { theme::BG } else { Color32::TRANSPARENT })
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 });
+                if ui.add(b).clicked() {
+                    clicked = Some(i);
+                }
             }
-        }
+        });
     });
-    ui.separator();
+    clicked
+}
+
+fn tree_panel(app: &mut IncaApp, ui: &mut egui::Ui) {
+    let cur = app.windows_state.cb.prefs.tab;
+    let labels = CbTab::ALL.map(|t| t.label());
+    let selected = CbTab::ALL.iter().position(|t| *t == cur).unwrap_or(0);
+    if let Some(i) = tabs(ui, &labels, selected) {
+        let t = CbTab::ALL[i];
+        if cur != t {
+            let loc = initial_loc(app, t);
+            let cb = &mut app.windows_state.cb;
+            // history records the tab we are leaving
+            cb.go(loc);
+            cb.prefs.tab = t;
+        }
+    }
     egui::ScrollArea::both().id_salt("cb_tree_scroll").auto_shrink([false, false]).show(ui, |ui| match app.windows_state.cb.prefs.tab {
         CbTab::Projects => {
             let root = crate::project::default_dir(app, "");

@@ -181,7 +181,6 @@ pub fn common(name: &str) -> Vec<M> {
             Sub("Animation Editors", vec![A("graphEditor"), A("dopeSheet")]),
             Sep,
             A("outlinerWindow"),
-            A("contentBrowser"),
             A("attributeEditor"),
             A("channelBox"),
             A("toolSettings"),
@@ -1016,6 +1015,20 @@ pub fn hotbox(app: &mut IncaApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use egui::{pos2, vec2, Rect};
+
+    #[test]
+    fn content_browser_is_only_in_general_editors() {
+        let windows = common("Windows");
+        assert!(!windows.iter().any(|m| matches!(m, M::A("contentBrowser"))), "top-level duplicate");
+        let general = windows
+            .iter()
+            .find_map(|m| match m {
+                M::Sub(name, items) if *name == "General Editors" => Some(items),
+                _ => None,
+            })
+            .expect("General Editors submenu");
+        assert!(general.iter().any(|m| matches!(m, M::A("contentBrowser"))), "missing from General Editors");
+    }
 
     #[test]
     fn open_menu_does_not_eat_a_viewport_marquee() {
