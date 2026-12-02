@@ -6,7 +6,13 @@ use eframe::egui_wgpu::{self, wgpu};
 use std::collections::HashMap;
 
 pub const DEFAULT_MSAA: u32 = 4;
-const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// Plain 8-bit target: the viewport shaders already write gamma-encoded colour (three.js
+/// `linear_to_srgb` at the end of the mesh shader, sRGB-space colours for wires and UI), so
+/// the bytes are stored as written. An sRGB target encoded them a second time, which left
+/// only 68 levels instead of 128 for the brighter half of the range and turned smooth
+/// shading into visible steps (#40). egui samples the texture as gamma either way, so what is on
+/// screen does not change.
+const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const DRAW_SLOT: u64 = 512;
 /// Punctual lights per frame. The JS has no fixed limit; this keeps the frame uniform small
@@ -438,7 +444,7 @@ impl Gpu {
     pub fn new(rs: &egui_wgpu::RenderState, msaa: u32) -> Self {
         let device = rs.device.clone();
         let queue = rs.queue.clone();
-        // WebGPU guarantees only 1 and 4 samples for Rgba8UnormSrgb; 2 needs an optional
+        // WebGPU guarantees only 1 and 4 samples for Rgba8Unorm; 2 needs an optional
         // adapter feature that eframe's device may not request.
         let msaa = match msaa {
             1 | 4 => msaa,
@@ -1018,8 +1024,8 @@ impl Gpu {
             self.device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: ext, mip_level_count: 1, sample_count: samples, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
         };
         let color = tex("vp color", COLOR_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC);
-        // Raw (non-sRGB) copy: `_color` holds the hardware-encoded bytes of the shader's own
-        // gamma-encoded output, so the transmission shader decodes the stored value explicitly.
+        // Copy of `_color`, which holds the shader's own gamma-encoded output; the
+        // transmission shader decodes it back to linear.
         let trans = tex("vp transmission", wgpu::TextureFormat::Rgba8Unorm, 1, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         let msaa = tex("vp msaa", COLOR_FORMAT, self.msaa, wgpu::TextureUsages::RENDER_ATTACHMENT);
         let depth = tex("vp depth", DEPTH_FORMAT, self.msaa, wgpu::TextureUsages::RENDER_ATTACHMENT);
@@ -1067,19 +1073,11 @@ impl Gpu {
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         let Ok(data) = slice.get_mapped_range() else { return vec![] };
-        // the target stores sRGB-encoded bytes of what the shader wrote, and the shader already
-        // gamma-encodes (the viewport shows the decoded values): undo the storage encoding once
-        let lut: Vec<u8> = (0..256).map(|i| {
-            let x = i as f32 / 255.0;
-            let l = if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
-            (l * 255.0 + 0.5) as u8
-        }).collect();
+        // the target holds exactly what the shader wrote, which is already gamma-encoded
         let mut out = Vec::with_capacity((size[0] * size[1] * 4) as usize);
         for y in 0..size[1] {
             let r = (y * row) as usize;
-            for px in data[r..r + (size[0] * 4) as usize].chunks(4) {
-                out.extend_from_slice(&[lut[px[0] as usize], lut[px[1] as usize], lut[px[2] as usize], px[3]]);
-            }
+            out.extend_from_slice(&data[r..r + (size[0] * 4) as usize]);
         }
         drop(data);
         buf.unmap();
@@ -1370,6 +1368,16 @@ mod tests {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         }
+    }
+
+    /// The shaders gamma-encode themselves, so the colour target must store bytes as
+    /// written. An sRGB target encodes them twice and bands smooth shading (#40); the
+    /// transmission decode and the offscreen readback also assume a plain target.
+    #[test]
+    fn viewport_target_is_not_srgb() {
+        assert!(!COLOR_FORMAT.is_srgb());
+        let src = include_str!("shader.wgsl");
+        assert!(!src.contains("srgb_to_linear(srgb_to_linear("), "transmission must decode the copy only once");
     }
 
     #[test]
