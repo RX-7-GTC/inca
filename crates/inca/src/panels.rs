@@ -499,6 +499,13 @@ enum AttrGroup {
     Dynamic,
 }
 
+/// A scene replacement waiting for the save-changes answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingScene {
+    New,
+    Open(std::path::PathBuf),
+}
+
 #[derive(Default)]
 pub struct PanelState {
     pub outliner_filter: String,
@@ -508,6 +515,7 @@ pub struct PanelState {
     pub input_mode: usize,
     pub quit: bool,
     pub quit_confirm: bool,
+    pub pending_scene: Option<PendingScene>,
     /// a channel drag is in progress (one undo step per drag)
     pub editing: bool,
     /// the channel row that owns the active edit gesture

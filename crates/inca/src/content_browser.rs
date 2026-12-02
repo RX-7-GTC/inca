@@ -2441,6 +2441,38 @@ select -r $b[0];
     }
 
     #[test]
+    fn new_scene_asks_before_discarding_changes() {
+        let mut app = test_app();
+        app.run_mel("make", "polyCube -n keep;").unwrap();
+        assert!(app.s.modified);
+        app.action("newScene");
+        assert_eq!(app.panels.pending_scene, Some(crate::panels::PendingScene::New), "the save prompt is up");
+        assert!(app.s.find("keep").is_some(), "nothing replaced yet");
+        // Cancel leaves the scene alone (the UI clears the flag).
+        app.panels.pending_scene = None;
+        assert!(app.s.find("keep").is_some());
+        // Don't Save (or a completed Save) clears the scene.
+        crate::actions::new_scene(&mut app);
+        assert!(app.s.find("keep").is_none());
+        // An unmodified scene does not prompt.
+        app.action("newScene");
+        assert!(app.panels.pending_scene.is_none());
+    }
+
+    #[test]
+    fn open_scene_asks_before_discarding_changes() {
+        let mut app = test_app();
+        app.run_mel("make", "polyCube -n keep;").unwrap();
+        let path = std::env::temp_dir().join("inca_cb_open_prompt.inca");
+        crate::actions::open_scene_with_confirm(&mut app, path.clone());
+        assert_eq!(app.panels.pending_scene, Some(crate::panels::PendingScene::Open(path)), "the save prompt is up");
+        assert!(app.s.find("keep").is_some(), "nothing replaced yet");
+        // Cancel leaves the scene alone.
+        app.panels.pending_scene = None;
+        assert!(app.s.find("keep").is_some());
+    }
+
+    #[test]
     fn image_names_and_paths_make_valid_mel() {
         assert_eq!(mel_escape(r#"C:/a "b"/c"#), r#"C:/a \"b\"/c"#);
         let mut app = test_app();

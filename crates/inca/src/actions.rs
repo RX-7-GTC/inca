@@ -656,6 +656,28 @@ fn ungroup_mel(app: &IncaApp) -> Option<String> {
     Some(m)
 }
 
+/// Clear the scene for File > New Scene; the caller has already handled unsaved changes.
+pub(crate) fn new_scene(app: &mut IncaApp) {
+    app.s.checkpoint("new scene");
+    app.s.reset();
+    // the startup cameras/materials touch the scene; a new file is clean
+    app.s.modified = false;
+    app.echo("file -f -new;");
+    app.smooth_cache.clear();
+    app.windows_state.hs.reset_work_tabs();
+    app.reset_camera_names();
+    app.clear_view_history();
+}
+
+/// Open a scene after the file dialog's Open button, asking to save first.
+pub(crate) fn open_scene_with_confirm(app: &mut IncaApp, path: std::path::PathBuf) {
+    if app.s.modified && app.test.is_none() {
+        app.panels.pending_scene = Some(crate::panels::PendingScene::Open(path));
+    } else {
+        app.open_path(&path);
+    }
+}
+
 /// Actions that aren't plain MEL.
 pub fn builtin(app: &mut IncaApp, id: &str) {
     let vp = app.active_vp;
@@ -705,17 +727,15 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
             }
         }
         "newScene" => {
-            app.s.checkpoint("new scene");
-            app.s.reset();
-            app.echo("file -f -new;");
-            app.smooth_cache.clear();
-            app.windows_state.hs.reset_work_tabs();
-            app.reset_camera_names();
-            app.clear_view_history();
+            if app.s.modified && app.test.is_none() {
+                app.panels.pending_scene = Some(crate::panels::PendingScene::New);
+            } else {
+                new_scene(app);
+            }
         }
         "openScene" => {
             if let Some(p) = rfd::FileDialog::new().add_filter("Scenes", &["inca", "ma", "mb", "fbx"]).add_filter("Inca scene", &["inca"]).add_filter("Maya ASCII", &["ma"]).add_filter("FBX", &["fbx"]).set_directory(crate::project::default_dir(app, "scenes")).pick_file() {
-                app.open_path(&p);
+                open_scene_with_confirm(app, p);
             }
         }
         "saveScene" if app.prefs.incremental_save && app.s.file.is_some() => crate::project::increment_and_save(app),

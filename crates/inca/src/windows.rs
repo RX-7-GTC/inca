@@ -299,6 +299,13 @@ pub(crate) fn place_window<R>(
     resp
 }
 
+fn perform_pending_scene(app: &mut IncaApp, action: &crate::panels::PendingScene) {
+    match action {
+        crate::panels::PendingScene::New => crate::actions::new_scene(app),
+        crate::panels::PendingScene::Open(p) => app.open_path(p),
+    }
+}
+
 pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) {
     if app.playblast.running.is_some() {
         // floating windows would end up in the captured frames
@@ -529,6 +536,48 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
                 app.panels.quit = true;
             }
             Some(_) => app.panels.quit_confirm = false,
+            None => {}
+        }
+    }
+    if let Some(action) = app.panels.pending_scene.clone() {
+        let mut decided = None;
+        let detail = match &action {
+            crate::panels::PendingScene::New => "Creating a new scene will replace it.".to_string(),
+            crate::panels::PendingScene::Open(p) => format!(
+                "Opening \"{}\" will replace it.",
+                p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+            ),
+        };
+        egui::Modal::new(egui::Id::new("scene_confirm")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(RichText::new("Save changes to the current scene?").strong());
+            ui.label(detail);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    decided = Some(1);
+                }
+                if ui.button("Don't Save").clicked() {
+                    decided = Some(2);
+                }
+                if ui.button("Cancel").clicked() {
+                    decided = Some(0);
+                }
+            });
+        });
+        match decided {
+            Some(1) => {
+                app.panels.pending_scene = None;
+                app.action("saveScene");
+                if !app.s.modified {
+                    perform_pending_scene(app, &action);
+                }
+            }
+            Some(2) => {
+                app.panels.pending_scene = None;
+                perform_pending_scene(app, &action);
+            }
+            Some(_) => app.panels.pending_scene = None,
             None => {}
         }
     }
