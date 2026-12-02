@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/examples_gen.rs"));
@@ -288,12 +288,7 @@ impl ThumbWorker {
                         queue.push(more);
                     }
                     let Some((key, path, gen)) = queue.pop() else { break };
-                    let answer = if gen != current.load(Ordering::Relaxed) {
-                        Err(())
-                    } else {
-                        // a broken file must not take the worker down with it
-                        Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thumbnail_for(&path))).ok().flatten())
-                    };
+                    let answer = answer_thumb(&key, &path, gen, &current);
                     if res_tx.send((key, answer)).is_err() {
                         return;
                     }
@@ -301,6 +296,63 @@ impl ThumbWorker {
             }
         });
         ThumbWorker { tx, rx, generation }
+    }
+}
+
+/// Thumbnail work for the background worker: the disk cache first, then a render on a miss.
+/// Both the read and the cache write stay off the UI thread.
+fn answer_thumb(key: &str, path: &Path, gen: u64, current: &AtomicU64) -> Result<Option<Pixels>, ()> {
+    if gen != current.load(Ordering::Relaxed) {
+        return Err(());
+    }
+    if let Some(px) = thumb_cache_path(key).and_then(|c| std::fs::read(c).ok()).and_then(|b| decode_png(&b)) {
+        if gen != current.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        return Ok(Some(px));
+    }
+    // a broken file must not take the worker down with it
+    let px = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thumbnail_for(path))).ok().flatten();
+    if gen != current.load(Ordering::Relaxed) {
+        return Err(());
+    }
+    if let Some((w, h, rgba)) = &px {
+        if let Some(cache) = thumb_cache_path(key) {
+            if let Some(dir) = cache.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = image::save_buffer(&cache, rgba, *w, *h, image::ColorType::Rgba8);
+        }
+    }
+    Ok(px)
+}
+
+/// One worker scans directories and returns their items. The UI only reads the cache; it never
+/// waits for the disk, so a sleeping network share cannot freeze the browser.
+struct DirWorker {
+    tx: mpsc::Sender<(PathBuf, u64)>,
+    rx: mpsc::Receiver<(PathBuf, u64, Vec<Item>)>,
+    generation: Arc<AtomicU64>,
+}
+
+impl DirWorker {
+    fn start() -> Self {
+        let (tx, req_rx) = mpsc::channel::<(PathBuf, u64)>();
+        let (res_tx, rx) = mpsc::channel::<(PathBuf, u64, Vec<Item>)>();
+        let generation = Arc::new(AtomicU64::new(0));
+        let current = generation.clone();
+        std::thread::spawn(move || {
+            while let Ok((dir, gen)) = req_rx.recv() {
+                if gen != current.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let items = read_dir_items(&dir);
+                if res_tx.send((dir, gen, items)).is_err() {
+                    return;
+                }
+            }
+        });
+        DirWorker { tx, rx, generation }
     }
 }
 
@@ -317,8 +369,8 @@ pub struct CbState {
     fwd_tabs: Vec<CbTab>,
     /// the visible items, kept until the folder, search, sort or listing changes
     view_cache: Option<(u64, Arc<Vec<Item>>)>,
-    /// favorite entries checked on disk, kept for a few seconds
-    fav_cache: HashMap<String, (Instant, Option<Item>)>,
+    /// favorite entries checked on disk once, until Refresh
+    fav_cache: HashMap<String, Option<Item>>,
     /// drive roots, read once per File System visit or Refresh
     drives: Option<Vec<PathBuf>>,
     /// frame counter and the frame each thumbnail texture was last used (for eviction)
@@ -331,8 +383,14 @@ pub struct CbState {
     /// folders expanded in the tree
     pub expanded: HashSet<PathBuf>,
     pub examples_expanded: HashSet<String>,
-    /// directory listings, kept for a few seconds
-    listing: HashMap<PathBuf, (Instant, Vec<Item>)>,
+    /// directory listings, with the revision each was read at
+    listing: HashMap<PathBuf, (u64, Arc<Vec<Item>>)>,
+    /// directory scans in flight
+    dir_pending: HashSet<PathBuf>,
+    /// background directory scanner
+    dir_worker: Option<DirWorker>,
+    /// next directory listing revision
+    dir_rev: u64,
     /// thumbnails by key (example path, or file path + size + mtime)
     textures: HashMap<String, egui::TextureHandle>,
     /// thumbnail keys with no image (failed or not renderable)
@@ -413,12 +471,15 @@ impl CbState {
 
     /// The window closed: stop background work and free the thumbnail textures.
     pub fn idle(&mut self) {
-        if self.worker.is_some() || !self.textures.is_empty() {
-            self.cancel_thumbs();
-            self.textures.clear();
-            self.used.clear();
-            self.view_cache = None;
-        }
+        // dropping the senders makes the workers exit once their current job finishes
+        self.cancel_thumbs();
+        self.worker = None;
+        self.pending.clear();
+        self.dir_worker = None;
+        self.dir_pending.clear();
+        self.textures.clear();
+        self.used.clear();
+        self.view_cache = None;
         self.validated = false;
     }
 
@@ -437,29 +498,69 @@ impl CbState {
     }
 
     fn favorite(&mut self, key: &str) -> Option<Item> {
-        if let Some((at, it)) = self.fav_cache.get(key) {
-            if at.elapsed().as_secs_f32() < 3.0 {
-                return it.clone();
-            }
+        if let Some(it) = self.fav_cache.get(key) {
+            return it.clone();
         }
         let it = favorite_item(key);
-        self.fav_cache.insert(key.to_string(), (Instant::now(), it.clone()));
+        self.fav_cache.insert(key.to_string(), it.clone());
         it
     }
 
-    fn list_dir(&mut self, dir: &Path) -> Vec<Item> {
-        if let Some((at, items)) = self.listing.get(dir) {
-            if at.elapsed().as_secs_f32() < 3.0 {
-                return items.clone();
+    /// Cached items of a directory. A missing listing is requested from the background worker
+    /// and this returns what is cached (empty on the first visit) without touching the disk.
+    fn list_dir(&mut self, dir: &Path) -> Arc<Vec<Item>> {
+        self.ensure_listing(dir);
+        self.listing.get(dir).map(|(_, items)| items.clone()).unwrap_or_default()
+    }
+
+    fn ensure_listing(&mut self, dir: &Path) {
+        if self.listing.contains_key(dir) || !self.dir_pending.insert(dir.to_path_buf()) {
+            return;
+        }
+        let w = self.dir_worker.get_or_insert_with(DirWorker::start);
+        if w.tx.send((dir.to_path_buf(), w.generation.load(Ordering::Relaxed))).is_err() {
+            self.dir_worker = None;
+            self.dir_pending.remove(dir);
+        }
+    }
+
+    /// Take finished background directory scans.
+    fn poll_dirs(&mut self, ctx: &egui::Context) {
+        let mut done = vec![];
+        let mut dead = false;
+        if let Some(w) = &self.dir_worker {
+            loop {
+                match w.rx.try_recv() {
+                    Ok(r) => done.push(r),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        dead = true;
+                        break;
+                    }
+                }
             }
         }
-        let items = read_dir_items(dir);
-        self.listing.insert(dir.to_path_buf(), (Instant::now(), items.clone()));
-        items
+        let current = self.dir_worker.as_ref().map_or(0, |w| w.generation.load(Ordering::Relaxed));
+        if dead {
+            self.dir_worker = None;
+            self.dir_pending.clear();
+        }
+        for (dir, gen, items) in done {
+            self.dir_pending.remove(&dir);
+            if gen != current {
+                continue;
+            }
+            self.dir_rev += 1;
+            self.listing.insert(dir, (self.dir_rev, Arc::new(items)));
+            ctx.request_repaint();
+        }
+        if !self.dir_pending.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
     }
 
     fn subdirs(&mut self, dir: &Path) -> Vec<PathBuf> {
-        self.list_dir(dir).into_iter().filter_map(|i| if let Target::Folder(Loc::Dir(p)) = i.target { Some(p) } else { None }).collect()
+        self.list_dir(dir).iter().filter_map(|i| if let Target::Folder(Loc::Dir(p)) = &i.target { Some(p.clone()) } else { None }).collect()
     }
 
     /// Forget cached listings (after a change on disk).
@@ -469,18 +570,33 @@ impl CbState {
         self.drives = None;
         self.view_cache = None;
         self.no_thumb.clear();
+        self.dir_pending.clear();
+        if let Some(w) = &self.dir_worker {
+            w.generation.fetch_add(1, Ordering::Relaxed);
+        }
+        self.cancel_thumbs();
+        self.pending.clear();
     }
 
     /// The items of a place, unfiltered and unsorted.
     pub fn items_at(&mut self, loc: &Loc) -> Vec<Item> {
         match loc {
-            Loc::Dir(d) => self.list_dir(d),
+            Loc::Dir(d) => (*self.list_dir(d)).clone(),
             Loc::Examples(folder) => example_items(folder),
             Loc::Favorites => {
                 let favs = self.prefs.favorites.clone();
                 favs.iter().filter_map(|f| self.favorite(f)).collect()
             }
         }
+    }
+
+    /// Test hook: list synchronously, as the worker would.
+    #[cfg(test)]
+    fn scan_now(&mut self, dir: &Path) {
+        self.dir_rev += 1;
+        self.listing.insert(dir.to_path_buf(), (self.dir_rev, Arc::new(read_dir_items(dir))));
+        self.dir_pending.remove(dir);
+        self.view_cache = None;
     }
 }
 
@@ -753,21 +869,16 @@ impl CbState {
         let px = match &item.target {
             Target::Example(i) => examples()[*i].thumb.and_then(decode_png),
             Target::File(p) => {
-                // the disk cache, else ask the worker
-                match thumb_cache_path(&key).and_then(|c| std::fs::read(c).ok()).and_then(|b| decode_png(&b)) {
-                    Some(px) => Some(px),
-                    None => {
-                        let w = self.worker.get_or_insert_with(ThumbWorker::start);
-                        let gen = w.generation.load(Ordering::Relaxed);
-                        if w.tx.send((key.clone(), p.clone(), gen)).is_ok() {
-                            self.pending.insert(key);
-                        } else {
-                            // the worker is gone: start a fresh one next time
-                            self.worker = None;
-                        }
-                        return None;
-                    }
+                // the worker checks the disk cache and renders on a miss
+                let w = self.worker.get_or_insert_with(ThumbWorker::start);
+                let gen = w.generation.load(Ordering::Relaxed);
+                if w.tx.send((key.clone(), p.clone(), gen)).is_ok() {
+                    self.pending.insert(key);
+                } else {
+                    // the worker is gone: start a fresh one next time
+                    self.worker = None;
                 }
+                return None;
             }
             Target::Folder(_) => None,
         };
@@ -819,12 +930,6 @@ impl CbState {
             self.pending.remove(&key);
             // skipped as stale: it may be asked for again later
             let Ok(px) = answer else { continue };
-            if let (Some((w, h, rgba)), Some(path)) = (&px, thumb_cache_path(&key)) {
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = image::save_buffer(&path, rgba, *w, *h, image::ColorType::Rgba8);
-            }
             self.store_thumb(ctx, key, px);
         }
         if !self.pending.is_empty() {
@@ -1015,6 +1120,7 @@ pub fn drop_item(app: &mut IncaApp, item: &Item, q: egui::Pos2) -> bool {
 pub fn window(app: &mut IncaApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     app.windows_state.cb.poll_thumbs(&ctx);
+    app.windows_state.cb.poll_dirs(&ctx);
     if !app.windows_state.cb.validated {
         // a remembered folder may be gone, or belong to another project
         app.windows_state.cb.validated = true;
@@ -1417,11 +1523,11 @@ pub fn visible_items(app: &mut IncaApp) -> Arc<Vec<Item>> {
     use std::hash::{Hash, Hasher};
     let loc = app.windows_state.cb.loc();
     let cb = &mut app.windows_state.cb;
-    // the listing time stamp (or favorites list) is part of the key, so a re-read rebuilds it
+    // the listing revision (or favorites list) is part of the key, so a new scan rebuilds it
     let stamp = match &loc {
         Loc::Dir(d) => {
-            cb.list_dir(d);
-            cb.listing.get(d).map(|(at, _)| *at)
+            cb.ensure_listing(d);
+            cb.listing.get(d).map(|(rev, _)| *rev)
         }
         _ => None,
     };
@@ -1429,7 +1535,7 @@ pub fn visible_items(app: &mut IncaApp) -> Arc<Vec<Item>> {
     (&loc, &cb.filter, cb.prefs.sort as u8, stamp, &cb.prefs.favorites).hash(&mut h);
     let key = h.finish();
     if let Some((k, items)) = &cb.view_cache {
-        if *k == key && !matches!(loc, Loc::Favorites) {
+        if *k == key {
             return items.clone();
         }
     }
@@ -1479,10 +1585,15 @@ fn content(app: &mut IncaApp, ui: &mut egui::Ui) {
     let scroll_id = ("cb_content", app.windows_state.cb.loc());
     egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
         if items.is_empty() {
-            let msg = match app.windows_state.cb.loc() {
-                Loc::Favorites => "No favorites yet. Select a file or example and click the star.",
-                _ if !app.windows_state.cb.filter.is_empty() => "Nothing matches the search.",
-                _ => "This folder is empty.",
+            let loading = matches!(app.windows_state.cb.loc(), Loc::Dir(d) if app.windows_state.cb.dir_pending.contains(&d));
+            let msg = if loading {
+                "Loading..."
+            } else {
+                match app.windows_state.cb.loc() {
+                    Loc::Favorites => "No favorites yet. Select a file or example and click the star.",
+                    _ if !app.windows_state.cb.filter.is_empty() => "Nothing matches the search.",
+                    _ => "This folder is empty.",
+                }
             };
             ui.add_space(20.0);
             ui.vertical_centered(|ui| ui.label(RichText::new(msg).color(theme::TEXT_DIM)));
@@ -1782,6 +1893,20 @@ fn fmt_time(t: Option<SystemTime>) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rem / 3600, rem % 3600 / 60)
 }
 
+/// The first 200 lines of a text file, read through a buffered reader so a large file is not
+/// loaded whole just for the preview.
+fn read_preview_text(path: &Path) -> String {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = std::fs::File::open(path) else { return String::new() };
+    let mut out = String::new();
+    for line in BufReader::new(file).lines().take(200) {
+        let Ok(line) = line else { break };
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
 fn info_panel(app: &mut IncaApp, ui: &mut egui::Ui, show_meta: bool, show_preview: bool) {
     let ctx = ui.ctx().clone();
     let loc = app.windows_state.cb.loc();
@@ -1843,7 +1968,7 @@ fn info_panel(app: &mut IncaApp, ui: &mut egui::Ui, show_meta: bool, show_previe
             Target::File(p) if TEXT_EXTS.contains(&ext_of(p).as_str()) && it.size.unwrap_or(0) < 4 << 20 => {
                 let cb = &mut app.windows_state.cb;
                 if cb.preview_text.as_ref().map(|(q, m, _)| (q, *m)) != Some((p, it.modified)) {
-                    let t = std::fs::read_to_string(p).map(|s| s.lines().take(200).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+                    let t = read_preview_text(p);
                     cb.preview_text = Some((p.clone(), it.modified, t));
                 }
                 cb.preview_text.as_ref().map(|(_, _, t)| t.clone())
@@ -1994,6 +2119,7 @@ mod tests {
         std::fs::write(dir.join("box.obj"), "v 0 0 0\n").unwrap();
         std::fs::write(dir.join(".hidden"), "").unwrap();
         let mut cb = CbState::default();
+        cb.scan_now(&dir);
         let items = cb.items_at(&Loc::Dir(dir.clone()));
         let names: HashSet<String> = items.iter().map(|i| i.name.clone()).collect();
         assert_eq!(names, ["scenes".to_string(), "box.obj".to_string()].into_iter().collect());
@@ -2004,6 +2130,37 @@ mod tests {
         assert_eq!(favs.len(), 1);
         assert_eq!(favs[0].target, Target::File(dir.join("box.obj")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_listing_does_not_read_on_the_ui_thread() {
+        let dir = std::env::temp_dir().join(format!("inca_cb_async_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("box.obj"), "v 0 0 0\n").unwrap();
+        let mut cb = CbState::default();
+        // the first call queues a scan and returns the (empty) cache at once
+        assert!(cb.items_at(&Loc::Dir(dir.clone())).is_empty());
+        assert!(cb.dir_pending.contains(&dir));
+        // the worker's result lands in the cache
+        cb.scan_now(&dir);
+        let names: HashSet<String> = cb.items_at(&Loc::Dir(dir.clone())).into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["box.obj".to_string()].into_iter().collect());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_stops_the_background_workers() {
+        let mut cb = CbState::default();
+        cb.worker = Some(ThumbWorker::start());
+        cb.dir_worker = Some(DirWorker::start());
+        cb.pending.insert("thumb".into());
+        cb.dir_pending.insert(PathBuf::from("dir"));
+        cb.idle();
+        assert!(cb.worker.is_none());
+        assert!(cb.dir_worker.is_none());
+        assert!(cb.pending.is_empty());
+        assert!(cb.dir_pending.is_empty());
     }
 
     fn test_app() -> IncaApp {
@@ -2060,7 +2217,7 @@ mod tests {
             if only.as_ref().is_some_and(|o| !e.path.contains(o.as_str())) {
                 continue;
             }
-            let t0 = Instant::now();
+            let t0 = std::time::Instant::now();
             let mut app = test_app();
             let (cam, w, h, samples) = match e.kind {
                 ExampleKind::Scene => {
