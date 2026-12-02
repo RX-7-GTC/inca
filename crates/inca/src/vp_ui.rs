@@ -356,9 +356,10 @@ fn pane(app: &mut IncaApp, ui: &mut egui::Ui, frame: &mut eframe::Frame, idx: us
     viewport::draw_annotations(&app.s, &app.vps[idx], &cv, &painter);
     crate::anim_extras::overlay(app, &cv, img_rect, &painter);
     // Alt navigation (and the frames of a tumble/pan/dolly it started) must not preselect:
-    // Maya never highlights components while the camera moves.
+    // Maya never highlights components while the camera moves. Edit Pivot owns the highlight
+    // while it is on: its snap target would otherwise overlap the normal face preselection.
     let navigating = ui.input(|i| i.modifiers.alt) || app.vp_state.nav.is_some();
-    let hover = if app.vp_state.drag.is_none() && !navigating && app.tool.is_select() && app.prefs.preselect { resp.hover_pos() } else { None };
+    let hover = if app.vp_state.drag.is_none() && !navigating && !app.pivot_mode && app.tool.is_select() && app.prefs.preselect { resp.hover_pos() } else { None };
     let hover_comp = hover.and_then(|h| hover_pick(app, ui.ctx(), idx, &cv, h));
     let hover_selected = hover_comp.as_ref().is_some_and(|(id, c)| comp_is_selected(app, id, c));
     viewport::draw_component_overlay(&app.s, &app.vps[idx], &cv, &painter, hover_comp.as_ref().map(|(id, c)| (id.as_str(), c, hover_selected)));
