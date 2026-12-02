@@ -2744,10 +2744,12 @@ pub fn draw_component_overlay(s: &Scene, vp: &Viewport, cv: &CamView, painter: &
         }
         Comp::F(f) => {
             let Some(pm) = n.mesh().map(|m| &m.mesh) else { return };
-            // the JS hover face is a translucent fill (0.35, no outline)
+            // Maya's prehighlight face: a translucent fill with a contour in the same red
+            // (would add) or green (already selected) colour, like the Edit Pivot snap highlight.
             let pts: Vec<Pos2> = pm.f[*f].iter().filter_map(|&v| pr(v)).collect();
             if pts.len() >= 3 {
-                painter.add(egui::Shape::convex_polygon(pts, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 89), egui::Stroke::NONE));
+                let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 89);
+                painter.add(egui::Shape::convex_polygon(pts, fill, egui::Stroke::new(2.0, color)));
             }
         }
     }
