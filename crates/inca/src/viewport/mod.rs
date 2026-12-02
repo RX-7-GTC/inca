@@ -2457,10 +2457,73 @@ pub fn pick_best_component(s: &Scene, vp: &Viewport, cv: &CamView, ids: &[Id], m
 
 #[cfg(test)]
 pub fn marquee_components(s: &Scene, vp: &Viewport, cv: &CamView, id: &str, mode: CompMode, r: Rect) -> Vec<Comp> {
-    region_components(s, vp, cv, id, mode, &|q| r.contains(q), &mut MeshCache::default())
+    region_components(s, vp, cv, id, mode, &|q| r.contains(q), Some(r), &mut MeshCache::default())
 }
 
-pub fn region_components(s: &Scene, vp: &Viewport, cv: &CamView, id: &str, mode: CompMode, region: &dyn Fn(Pos2) -> bool, mesh_cache: &mut MeshCache) -> Vec<Comp> {
+/// True when the segment touches the rectangle (Liang-Barsky).
+fn segment_rect_hit(r: Rect, a: Pos2, b: Pos2) -> bool {
+    if r.contains(a) || r.contains(b) {
+        return true;
+    }
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (p, q) in [(-d.x, a.x - r.min.x), (d.x, r.max.x - a.x), (-d.y, a.y - r.min.y), (d.y, r.max.y - a.y)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Even-odd point-in-polygon for a face given by its vertex indices, without allocating the
+/// projected polygon for every face.
+fn face_contains(p: Pos2, verts: &[u32], screen: &[Option<Pos2>]) -> bool {
+    let mut inside = false;
+    let n = verts.len();
+    for i in 0..n {
+        let (Some(a), Some(b)) = (screen[verts[i] as usize], screen[verts[(i + 1) % n] as usize]) else { return false };
+        if (a.y > p.y) != (b.y > p.y) {
+            let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+            if p.x < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// True when any part of the projected face is in the rectangle. A box wholly inside a big face
+/// has no vertex or edge in it, so the face's centre point settles that case.
+fn face_rect_hit(verts: &[u32], screen: &[Option<Pos2>], r: Rect) -> bool {
+    let n = verts.len();
+    let mut complete = true;
+    for i in 0..n {
+        let (Some(a), Some(b)) = (screen[verts[i] as usize], screen[verts[(i + 1) % n] as usize]) else {
+            complete = false;
+            continue;
+        };
+        if segment_rect_hit(r, a, b) {
+            return true;
+        }
+    }
+    complete && face_contains(r.center(), verts, screen)
+}
+
+/// Components inside `region`. When the region is a marquee box (`rect`), an edge or face is
+/// selected if any part of it is in the box, not only when its midpoint / centre is.
+pub fn region_components(s: &Scene, vp: &Viewport, cv: &CamView, id: &str, mode: CompMode, region: &dyn Fn(Pos2) -> bool, rect: Option<Rect>, mesh_cache: &mut MeshCache) -> Vec<Comp> {
     let Some(n) = s.node(id) else { return vec![] };
     let wm = s.world_matrix(id);
     let inside = |p: DVec3| cv.project(wm.transform_point3(p), vp.rect).is_some_and(region);
@@ -2477,22 +2540,42 @@ pub fn region_components(s: &Scene, vp: &Viewport, cv: &CamView, id: &str, mode:
     let exact = shaded && marquee_exact(pm);
     let occ = if exact { scene_occluders(s, mesh_cache) } else { vec![] };
     let vis = Vis::new(pm, wm, cv, exact, facing, topo.clone(), &occ);
+    let screen: Vec<Option<Pos2>> = if mode == CompMode::Edge || (mode == CompMode::Face && rect.is_some()) {
+        pm.v.iter().map(|p| cv.project(wm.transform_point3(*p), vp.rect)).collect()
+    } else {
+        vec![]
+    };
     match mode {
         CompMode::Vertex => (0..pm.v.len()).filter(|&i| inside(pm.v[i]) && vis.vertex(i as u32)).map(|i| Comp::V(i as u32)).collect(),
         CompMode::Edge => {
             let Some(topo) = topo else { return vec![] };
-            let screen: Vec<Option<Pos2>> = pm.v.iter().map(|p| cv.project(wm.transform_point3(*p), vp.rect)).collect();
             topo.edges
                 .iter()
                 .enumerate()
                 .filter(|(ei, &(a, b))| {
-                    let postedge = screen[a as usize].is_some_and(region) && screen[b as usize].is_some_and(region);
-                    (postedge || inside((pm.v[a as usize] + pm.v[b as usize]) * 0.5)) && vis.edge_idx(*ei, a, b)
+                    let (pa, pb) = (screen[a as usize], screen[b as usize]);
+                    let hit = match rect {
+                        Some(r) => match (pa, pb) {
+                            (Some(pa), Some(pb)) => segment_rect_hit(r, pa, pb),
+                            _ => pa.is_some_and(region) || pb.is_some_and(region),
+                        },
+                        None => pa.is_some_and(region) || pb.is_some_and(region) || inside((pm.v[a as usize] + pm.v[b as usize]) * 0.5),
+                    };
+                    hit && vis.edge_idx(*ei, a, b)
                 })
                 .map(|(_, &(a, b))| Comp::E(a, b))
                 .collect()
         }
-        CompMode::Face => (0..pm.f.len()).filter(|&f| inside(pm.face_center(f)) && vis.face(f)).map(Comp::F).collect(),
+        CompMode::Face => (0..pm.f.len())
+            .filter(|&f| {
+                let hit = match rect {
+                    Some(r) => face_rect_hit(&pm.f[f], &screen, r),
+                    None => inside(pm.face_center(f)) || pm.f[f].iter().any(|&v| inside(pm.v[v as usize])),
+                };
+                hit && vis.face(f)
+            })
+            .map(Comp::F)
+            .collect(),
     }
 }
 
@@ -3406,9 +3489,9 @@ mod tests {
         assert_eq!(comp, Comp::V(0));
         // the marquee treats CVs like vertices, in every component mode
         let inside = |r: Pos2| vp.rect.contains(r);
-        assert_eq!(region_components(&s, &vp, &cv, &c, CompMode::Vertex, &inside, &mut cache), vec![Comp::V(0), Comp::V(1)]);
+        assert_eq!(region_components(&s, &vp, &cv, &c, CompMode::Vertex, &inside, None, &mut cache), vec![Comp::V(0), Comp::V(1)]);
         for mode in [CompMode::Edge, CompMode::Face] {
-            assert_eq!(region_components(&s, &vp, &cv, &c, mode, &inside, &mut cache), vec![Comp::V(0), Comp::V(1)]);
+            assert_eq!(region_components(&s, &vp, &cv, &c, mode, &inside, None, &mut cache), vec![Comp::V(0), Comp::V(1)]);
             // JS pickComponent has a curve branch that picks CVs in edge and face mode too
             assert_eq!(pick_component(&s, &vp, &cv, &c, mode, q, &mut cache), Some(Comp::V(0)));
         }
@@ -3439,14 +3522,39 @@ mod tests {
         let (s, vp, cv, id) = setup();
         let faces = s.node(&id).unwrap().mesh().unwrap().mesh.f.len();
         let mut cache = MeshCache::default();
-        let shaded = region_components(&s, &vp, &cv, &id, CompMode::Face, &|_| true, &mut cache);
+        let shaded = region_components(&s, &vp, &cv, &id, CompMode::Face, &|_| true, None, &mut cache);
         assert!(shaded.len() < faces, "back faces are not selectable in shaded mode");
         assert!(!shaded.is_empty());
         // x-ray shows every face, so all of them can be selected
         let mut xray = vp;
         xray.xray = true;
-        let all = region_components(&s, &xray, &cv, &id, CompMode::Face, &|_| true, &mut cache);
+        let all = region_components(&s, &xray, &cv, &id, CompMode::Face, &|_| true, None, &mut cache);
         assert_eq!(all.len(), faces);
+    }
+
+    #[test]
+    fn marquee_selects_edges_and_faces_by_their_area_not_their_middle() {
+        let (s, vp, cv, id) = setup();
+        let pm = &s.node(&id).unwrap().mesh().unwrap().mesh;
+        let vi = pm.v.iter().position(|v| v.x > 0.0 && v.y > 0.0 && v.z > 0.0).unwrap() as u32;
+        let top = (0..pm.f.len()).find(|&f| pm.face_normal(f).y > 0.9).unwrap();
+        let &(a, b) = pm.topo().edges.iter().find(|(a, b)| (*a == vi || *b == vi) && pm.f[top].contains(a) && pm.f[top].contains(b)).unwrap();
+
+        // A small box on the edge's endpoint: only one endpoint is inside, not the middle.
+        let q = cv.project(pm.v[vi as usize], vp.rect).unwrap();
+        let r = Rect::from_center_size(q, egui::vec2(5.0, 5.0));
+        let edges = marquee_components(&s, &vp, &cv, &id, CompMode::Edge, r);
+        assert!(edges.contains(&Comp::E(a, b)), "an edge whose endpoint is in the marquee must be selected: {edges:?}");
+
+        // The same box between the top face's centre and one of its corners.
+        let poly: Vec<Pos2> = pm.f[top].iter().map(|&v| cv.project(pm.v[v as usize], vp.rect).unwrap()).collect();
+        let n = poly.len() as f32;
+        let c = Pos2::new(poly.iter().map(|p| p.x).sum::<f32>() / n, poly.iter().map(|p| p.y).sum::<f32>() / n);
+        let p = c + (poly[0] - c) * 0.6;
+        assert!(in_polygon(&poly, p), "test setup: the sample is inside the face");
+        let r = Rect::from_center_size(p, egui::vec2(5.0, 5.0));
+        let faces = marquee_components(&s, &vp, &cv, &id, CompMode::Face, r);
+        assert!(faces.contains(&Comp::F(top)), "a face must be selected when the box is on any part of it: {faces:?}");
     }
 
     #[test]

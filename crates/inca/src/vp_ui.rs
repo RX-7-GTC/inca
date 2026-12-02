@@ -803,7 +803,7 @@ fn marquee_gesture(app: &mut IncaApp, ui: &egui::Ui, idx: usize, cv: &CamView, p
     if !pointer.button_down(egui::PointerButton::Primary) {
         let r = Rect::from_two_pos(m.start, m.end);
         if r.width() >= 3.0 || r.height() >= 3.0 {
-            region_select(app, idx, cv, &|q| r.contains(q), Some(r.center()), sel_mode(mods));
+            region_select(app, idx, cv, &|q| r.contains(q), Some(r.center()), Some(r), sel_mode(mods));
         }
         // A marquee keeps the Extrude show armed but collapses its Channel Box entry and forgets
         // the previously selected manipulator axis.
@@ -1055,12 +1055,12 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
                 app.vp_state.stroke.clear();
                 let mode = sel_mode(mods);
                 match tool {
-                    Tool::Lasso if stroke.len() >= 3 => region_select(app, idx, cv, &|q| viewport::in_polygon(&stroke, q), None, mode),
+                    Tool::Lasso if stroke.len() >= 3 => region_select(app, idx, cv, &|q| viewport::in_polygon(&stroke, q), None, None, mode),
                     Tool::Paint => {
                         let r = app.paint_radius;
                         // paint adds; Ctrl paints a deselection
                         let mode = if mods.ctrl { SelMode::Remove } else if mode == SelMode::Replace { SelMode::Add } else { mode };
-                        region_select(app, idx, cv, &|q| viewport::on_stroke(&stroke, r, q), None, mode)
+                        region_select(app, idx, cv, &|q| viewport::on_stroke(&stroke, r, q), None, None, mode)
                     }
                     _ => {}
                 }
@@ -1550,7 +1550,7 @@ fn item_selected(app: &IncaApp, name: &str) -> bool {
     }
 }
 
-fn region_select(app: &mut IncaApp, idx: usize, cv: &CamView, region: &dyn Fn(Pos2) -> bool, center: Option<Pos2>, mode: SelMode) {
+fn region_select(app: &mut IncaApp, idx: usize, cv: &CamView, region: &dyn Fn(Pos2) -> bool, center: Option<Pos2>, rect: Option<Rect>, mode: SelMode) {
     if app.lock_selection {
         return;
     }
@@ -1564,7 +1564,7 @@ fn region_select(app: &mut IncaApp, idx: usize, cv: &CamView, region: &dyn Fn(Po
             let name = app.s.name_of(&id);
             let topo = app.mesh_cache.topo(&app.s, &id);
             let is_curve = app.s.node(&id).is_some_and(|n| n.curve().is_some());
-            for c in viewport::region_components(&app.s, &vp, cv, &id, cm, region, &mut app.mesh_cache) {
+            for c in viewport::region_components(&app.s, &vp, cv, &id, cm, region, rect, &mut app.mesh_cache) {
                 parts.push(match c {
                     Comp::V(v) => format!("{name}.{}[{v}]", if is_curve { "cv" } else { "vtx" }),
                     Comp::E(a, b) => format!("{name}.e[{}]", topo.as_ref().and_then(|t| t.edge(a, b)).unwrap_or(0)),
