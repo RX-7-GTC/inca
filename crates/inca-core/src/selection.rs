@@ -1,7 +1,7 @@
 //! Component selection helpers: grow/shrink, conversion, edge loops/rings, borders.
 
 use crate::mesh::{edge_loop, edge_ring, epair, PolyMesh, Topo};
-use crate::scene::{CompMode, Scene};
+use crate::scene::{CompMode, CompSel, Scene};
 use std::collections::BTreeSet;
 
 /// Explicit Maya Convert Selection: convert the active mode's selection to `to` on every
@@ -215,6 +215,17 @@ pub fn face_path(pm: &PolyMesh, topo: &Topo, fa: usize, fb: usize) -> Option<Vec
     best
 }
 
+/// The face loop through `face` and a selected face on it. Adjacent pairs use the edge ring;
+/// non-adjacent pairs use the straight path between them.
+fn selected_loop(pm: &PolyMesh, topo: &Topo, sel: &CompSel, face: usize) -> Option<Vec<usize>> {
+    sel.f
+        .iter()
+        .copied()
+        .filter(|&f| f != face)
+        .find_map(|f| face_loop(pm, topo, f, face))
+        .or_else(|| sel.f.iter().copied().filter(|&f| f != face).filter_map(|f| face_path(pm, topo, f, face)).min_by_key(|p| p.len()))
+}
+
 /// Add the face loop through `face` and a selected face (Shift+double-click a face next to a
 /// selected one; non-adjacent faces select the partial loop between them). Returns false when
 /// there is no selected face on the same loop.
@@ -222,14 +233,27 @@ pub fn add_face_loop(s: &mut Scene, id: &str, face: usize) -> bool {
     let Some(pm) = s.node(id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { return false };
     let topo = pm.topo();
     let sel = s.comp_sel(id);
-    let selected: Vec<usize> = sel.f.iter().copied().filter(|&f| f != face).collect();
-    if selected.is_empty() {
-        return false;
-    }
-    let lp = selected.iter().find_map(|&f| face_loop(&pm, &topo, f, face)).or_else(|| selected.iter().filter_map(|&f| face_path(&pm, &topo, f, face)).min_by_key(|p| p.len()));
-    let Some(lp) = lp else { return false };
+    let Some(lp) = selected_loop(&pm, &topo, &sel, face) else { return false };
     let mut out = sel.clone();
     out.f.extend(lp);
+    s.comp.insert(id.to_string(), out);
+    s.comp_mode = Some(CompMode::Face);
+    s.rev += 1;
+    true
+}
+
+/// Remove the face loop through `face` and a selected face (Ctrl+double-click a face next to a
+/// selected one; non-adjacent faces remove the partial loop between them). Returns false when
+/// there is no selected face on the same loop.
+pub fn remove_face_loop(s: &mut Scene, id: &str, face: usize) -> bool {
+    let Some(pm) = s.node(id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { return false };
+    let topo = pm.topo();
+    let sel = s.comp_sel(id);
+    let Some(lp) = selected_loop(&pm, &topo, &sel, face) else { return false };
+    let mut out = sel;
+    for f in lp {
+        out.f.remove(&f);
+    }
     s.comp.insert(id.to_string(), out);
     s.comp_mode = Some(CompMode::Face);
     s.rev += 1;
@@ -378,6 +402,27 @@ mod tests {
         let edges = s.node(&id).unwrap().mesh().unwrap().mesh.topo().edges.len();
         assert_eq!(s.comp_sel(&id).e.len(), edges);
         assert_eq!(s.comp_sel(&id).f.iter().copied().collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[test]
+    fn ctrl_face_loop_removes_the_loop() {
+        let mut s = Scene::new();
+        let mut p = Params::new();
+        p.insert("subdivisionsWidth".into(), serde_json::json!(4));
+        p.insert("subdivisionsHeight".into(), serde_json::json!(4));
+        let id = s.create_mesh("polyPlane", &p, None);
+        s.select(std::slice::from_ref(&id), crate::scene::SelMode::Replace);
+        s.set_comp_mode(Some(CompMode::Face));
+        // 5 and 9 are on different loops; Ctrl+double-click 6 removes the row 4..8
+        s.comp.insert(id.clone(), CompSel { f: [5, 9].into_iter().collect(), ..Default::default() });
+        assert!(remove_face_loop(&mut s, &id, 6));
+        assert_eq!(s.comp_sel(&id).f.iter().copied().collect::<Vec<_>>(), vec![9]);
+        // no selected face on 6's loop: nothing to remove
+        s.comp.insert(id.clone(), CompSel { f: [9].into_iter().collect(), ..Default::default() });
+        assert!(!remove_face_loop(&mut s, &id, 6));
+        // only the clicked face selected is not an anchor either
+        s.comp.insert(id.clone(), CompSel { f: [6].into_iter().collect(), ..Default::default() });
+        assert!(!remove_face_loop(&mut s, &id, 6));
     }
 
     #[test]

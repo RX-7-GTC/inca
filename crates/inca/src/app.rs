@@ -244,6 +244,8 @@ pub struct IncaApp {
     pub pivot_hold: Option<(egui::Key, bool, f64, bool)>,
     /// Whether something was selected last frame (Edit Pivot ends when the selection is cleared).
     pub pivot_had_selection: bool,
+    /// Last Shift/Ctrl click on a face, for the face-loop double-click: position, time, remove.
+    pub face_loop_click: Option<(egui::Pos2, f64, bool)>,
     /// Key holding a snap toggle: key, action, and the state to restore on release.
     pub snap_hold: Option<(egui::Key, String, bool)>,
     /// Last known window focus, so hold keys are only released on an actual focus loss.
@@ -500,6 +502,7 @@ impl IncaApp {
         } else {
             self.vp_state.pivot_snap = None;
         }
+        self.face_loop_click = None;
     }
 
     pub fn toggle_pivot_mode(&mut self) {
@@ -603,6 +606,7 @@ impl IncaApp {
             pivot_edit: Default::default(),
             pivot_hold: None,
             pivot_had_selection: false,
+            face_loop_click: None,
             snap_hold: None,
             was_focused: true,
             gpu,
@@ -1201,6 +1205,7 @@ impl IncaApp {
         }
         if self.tool != t {
             self.vp_state.tool_pts.clear();
+            self.face_loop_click = None;
             if self.tool == Tool::MultiCut {
                 crate::mesh_tools::multi_cut_complete(self);
             }
@@ -1257,6 +1262,7 @@ impl IncaApp {
         if self.s.comp_mode == m {
             return;
         }
+        self.face_loop_click = None;
         self.s.checkpoint("selection mode");
         if let Some(c) = m {
             self.last_comp_mode = c;

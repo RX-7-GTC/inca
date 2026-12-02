@@ -179,6 +179,8 @@ pub struct GizmoDrag {
     pub pivots: Option<Vec<DVec3>>,
     /// Edit Pivot in component mode: start world pivot of the component manipulator
     pub comp_pivot: Option<DVec3>,
+    /// undo stack length before this drag's checkpoint (a click with no movement removes it)
+    pub undo_len: usize,
     /// per comps entry: soft selection weights (empty = all 1) and symmetry partner map
     pub weights: Vec<Vec<f64>>,
     pub mirror: Vec<Option<Vec<i64>>>,
@@ -947,6 +949,50 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
     if resp.clicked_by(egui::PointerButton::Primary) {
         app.panels.cb_armed = false;
     }
+    // Maya's face-loop double-click follows the desktop double-click speed (500 ms on Windows)
+    // and tolerates a little hand movement between clicks. egui's defaults (300 ms, 6 px) were
+    // too tight: a slower or slightly moved second click became a separate Shift/Ctrl click and
+    // only toggled the face.
+    const FACE_LOOP_CLICK_MS: f64 = 0.5;
+    const FACE_LOOP_CLICK_DIST: f32 = 20.0;
+    let ctrl = mods.ctrl || mods.command;
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        app.face_loop_click = None;
+    }
+    if resp.clicked_by(egui::PointerButton::Primary) {
+        let face = app.s.comp_mode == Some(CompMode::Face) && !app.pivot_mode && !app.lock_selection;
+        let remove = ctrl && !mods.shift;
+        let mut loop_click = false;
+        if face && (mods.shift || remove) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let now = ui.input(|i| i.time);
+                let repeat = app.face_loop_click.is_some_and(|(q, t, r)| {
+                    r == remove && now - t <= FACE_LOOP_CLICK_MS && q.distance(p) <= FACE_LOOP_CLICK_DIST
+                });
+                if repeat {
+                    app.face_loop_click = None;
+                    // The first click may have started a manipulator press; discard a click
+                    // with no movement so it leaves no move in the undo stack.
+                    if let Some(d) = app.vp_state.drag.take() {
+                        if gizmo_drag_is_click(&d) {
+                            finish_drag(app, d);
+                        } else {
+                            app.vp_state.drag = Some(d);
+                        }
+                    }
+                    if app.vp_state.drag.is_none() && face_loop_double_click(app, idx, cv, p, mods) {
+                        return;
+                    }
+                } else {
+                    app.face_loop_click = Some((p, now, remove));
+                }
+                loop_click = true;
+            }
+        }
+        if !loop_click {
+            app.face_loop_click = None;
+        }
+    }
     // ---- manipulator
     let gizmo_used = gizmo(app, ui, idx, resp, cv, painter, true);
     if gizmo_used {
@@ -1091,20 +1137,7 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
             app.disarm_manip();
         }
         if let Some(p) = resp.interact_pointer_pos() {
-            let mut handled = false;
-            if mods.shift && app.s.comp_mode == Some(inca_core::scene::CompMode::Face) && !app.lock_selection {
-                if let Some((id, f)) = pick_face(app, idx, cv, p) {
-                    app.s.checkpoint_selection("select");
-                    if inca_core::selection::add_face_loop(&mut app.s, &id, f) {
-                        let faces: Vec<String> = app.s.comp_sel(&id).f.iter().map(|f| format!("{}.f[{f}]", app.s.name_of(&id))).collect();
-                        app.echo(format!("select -r {};", faces.join(" ")));
-                        handled = true;
-                    } else {
-                        app.s.undo_stack.pop();
-                    }
-                }
-            }
-            if !handled {
+            if !face_loop_double_click(app, idx, cv, p, mods) {
                 double_click(app, idx, cv, p, mods.shift);
             }
         }
@@ -1415,6 +1448,37 @@ fn pick_face(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2) -> Option<(St
             _ => None,
         }
     })
+}
+
+/// Shift/Ctrl+double-click a face beside a selected one: add or remove its face loop. This runs
+/// before the manipulator: the gizmo's handles sit over neighbouring faces, but a double-click
+/// is a selection gesture, not a manipulator drag. Returns true when it owns the click.
+fn face_loop_double_click(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2, mods: egui::Modifiers) -> bool {
+    if app.lock_selection || app.pivot_mode || app.s.comp_mode != Some(CompMode::Face) {
+        return false;
+    }
+    let ctrl = mods.ctrl || mods.command;
+    let remove = ctrl && !mods.shift;
+    if !mods.shift && !remove {
+        return false;
+    }
+    if app.s.comp_mode.is_some() {
+        app.disarm_manip();
+    }
+    let Some((id, f)) = pick_face(app, idx, cv, p) else { return remove };
+    app.s.checkpoint_selection("select");
+    let changed = if remove {
+        inca_core::selection::remove_face_loop(&mut app.s, &id, f)
+    } else {
+        inca_core::selection::add_face_loop(&mut app.s, &id, f)
+    };
+    if changed {
+        let faces: Vec<String> = app.s.comp_sel(&id).f.iter().map(|f| format!("{}.f[{f}]", app.s.name_of(&id))).collect();
+        app.echo(format!("select -r {};", faces.join(" ")));
+    } else {
+        app.s.undo_stack.pop();
+    }
+    true
 }
 
 /// JS `onDbl`: double-clicking an edge selects its loop, double-clicking a face selects all
@@ -3597,6 +3661,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 let comp_pivot = (pivot_mode && app.s.comp_mode.is_some()).then_some(pivot);
                 // A drag is one undo step; pivot orientation is scene tool state now, so it is
                 // captured by the same snapshot.
+                let undo_len = app.s.undo_stack.len();
                 app.s.checkpoint(label);
                 if comp_pivot.is_some() {
                     app.s.comp_pivot_sel = Some(app.component_sel_key());
@@ -3629,7 +3694,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 let pivots = if comp_pivot.is_some() { None } else { pivot_mode.then(|| objs.iter().map(|(o, _)| app.s.world_pivot(o)).collect()) };
                 let (comps, weights, mirror) = if extrude.is_some() || comp_pivot.is_some() { (vec![], vec![], vec![]) } else { (comps, weights, mirror) };
                 let local_scales: Vec<DVec3> = objs.iter().map(|(o, _)| app.s.node(o).map(|n| DVec3::from(n.xf.s)).unwrap_or(DVec3::ONE)).collect();
-                app.vp_state.drag = Some(GizmoDrag { vp: idx, start: tf, cur: tf, objects: objs, local_scales, comps, tool: if extrude.is_some() || pivot_mode { Tool::Move } else { app.tool }, pivots, comp_pivot, weights, mirror, extrude, handle: drag_handle, axis_lock, js_drag, press_px: auto_origin.or(mmb_press).unwrap_or(cursor), rebase });
+                app.vp_state.drag = Some(GizmoDrag { vp: idx, start: tf, cur: tf, objects: objs, local_scales, comps, tool: if extrude.is_some() || pivot_mode { Tool::Move } else { app.tool }, pivots, comp_pivot, weights, mirror, extrude, handle: drag_handle, axis_lock, js_drag, press_px: auto_origin.or(mmb_press).unwrap_or(cursor), rebase, undo_len });
             }
             let d = app.vp_state.drag.as_mut().unwrap();
             if let Some(n) = new_tfs.first() {
@@ -4235,8 +4300,18 @@ fn grid_snap_center(cv: &CamView, rect: Rect, st: DVec3, cursor: Pos2, press: Po
     }
 }
 
+/// A press on a manipulator handle without movement: no transform and no undo step.
+fn gizmo_drag_is_click(d: &GizmoDrag) -> bool {
+    (tf_matrix(&d.cur) * tf_matrix(&d.start).inverse()).abs_diff_eq(DMat4::IDENTITY, 1e-9)
+}
+
 fn finish_drag(app: &mut IncaApp, d: GizmoDrag) {
     let delta = tf_matrix(&d.cur) * tf_matrix(&d.start).inverse();
+    if delta.abs_diff_eq(DMat4::IDENTITY, 1e-9) {
+        // A click on a handle must not leave a zero move in the undo stack.
+        app.s.undo_stack.truncate(d.undo_len);
+        return;
+    }
     let (s, r, t) = delta.to_scale_rotation_translation();
     let names: Vec<String> = d.objects.iter().map(|o| app.s.name_of(&o.0)).collect();
     let f = inca_core::math::fmt_num;
@@ -5627,6 +5702,76 @@ mod tests {
         app.s.comp.get_mut(&id).unwrap().v.remove(&(other as u32));
         app.end_pivot_mode_on_deselect();
         assert_eq!(app.s.comp_pivot, Some(cp), "Pin Component Pivot keeps it across component changes");
+    }
+
+    /// Maya's Shift+double-click face loop and Ctrl+double-click deselection, through the
+    /// viewport input path (the click selection before the double-click included).
+    #[test]
+    fn shift_and_ctrl_double_click_select_face_loops() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let mut s = Scene::new();
+        let mut p = Params::new();
+        p.insert("subdivisionsWidth".into(), serde_json::json!(4));
+        p.insert("subdivisionsHeight".into(), serde_json::json!(4));
+        let id = s.create_mesh("polyPlane", &p, None);
+        s.select(std::slice::from_ref(&id), SelMode::Replace);
+        s.set_comp_mode(Some(CompMode::Face));
+        let mut cs = inca_core::scene::CompSel::default();
+        cs.f.insert(5);
+        s.comp.insert(id.clone(), cs);
+        let mut vp = viewport::Viewport::new("persp");
+        vp.rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let b = s.world_bbox(&id);
+        viewport::frame_box(&mut s, "persp", &b, 800.0 / 600.0);
+        let cv = viewport::cam_view(&s, "persp", [800.0, 600.0]);
+        let p6 = cv.project(s.mesh_world(&id).unwrap().face_center(6), vp.rect).unwrap();
+        app.s = s;
+        let idx = app.active_vp;
+        app.vps[idx].camera = vp.camera.clone();
+        app.vps[idx].rect = vp.rect;
+        app.tool = Tool::Move;
+        let rect = vp.rect;
+        let run = |app: &mut IncaApp, events: Vec<egui::Event>, t: f64| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            raw.time = Some(t);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let resp = ui.interact(rect, egui::Id::new("face loop double click test"), Sense::click_and_drag());
+                let painter = ui.painter().clone();
+                interact(app, ui, idx, &resp, &cv, &painter);
+            });
+            out.textures_delta.clear();
+        };
+        let shift = egui::Modifiers { shift: true, ..egui::Modifiers::NONE };
+        run(&mut app, vec![egui::Event::ModifiersChanged(shift), egui::Event::PointerMoved(p6)], 0.0);
+        for (t, pressed) in [(0.1, true), (0.12, false), (0.2, true), (0.22, false)] {
+            run(&mut app, vec![egui::Event::PointerButton { pos: p6, button: egui::PointerButton::Primary, pressed, modifiers: shift }], t);
+        }
+        let faces: Vec<usize> = app.s.comp_sel(&id).f.iter().copied().collect();
+        assert_eq!(faces, vec![4, 5, 6, 7], "Shift+double-click must select the face loop");
+        let ctrl = egui::Modifiers { ctrl: true, ..egui::Modifiers::NONE };
+        run(&mut app, vec![egui::Event::ModifiersChanged(ctrl), egui::Event::PointerMoved(p6)], 1.0);
+        for (t, pressed) in [(1.1, true), (1.12, false), (1.2, true), (1.22, false)] {
+            run(&mut app, vec![egui::Event::PointerButton { pos: p6, button: egui::PointerButton::Primary, pressed, modifiers: ctrl }], t);
+        }
+        assert!(app.s.comp_sel(&id).f.is_empty(), "Ctrl+double-click must deselect the face loop, got {:?}", app.s.comp_sel(&id).f);
+        // A little hand movement between the clicks still counts as a double-click (Maya).
+        let mut cs = inca_core::scene::CompSel::default();
+        cs.f.insert(5);
+        app.s.comp.insert(id.clone(), cs);
+        app.face_loop_click = None;
+        let p6b = p6 + vec2(10.0, 0.0);
+        run(&mut app, vec![egui::Event::ModifiersChanged(shift), egui::Event::PointerMoved(p6)], 2.0);
+        run(&mut app, vec![egui::Event::PointerButton { pos: p6, button: egui::PointerButton::Primary, pressed: true, modifiers: shift }], 2.1);
+        run(&mut app, vec![egui::Event::PointerButton { pos: p6, button: egui::PointerButton::Primary, pressed: false, modifiers: shift }], 2.12);
+        run(&mut app, vec![egui::Event::PointerMoved(p6b)], 2.2);
+        run(&mut app, vec![egui::Event::PointerButton { pos: p6b, button: egui::PointerButton::Primary, pressed: true, modifiers: shift }], 2.3);
+        run(&mut app, vec![egui::Event::PointerButton { pos: p6b, button: egui::PointerButton::Primary, pressed: false, modifiers: shift }], 2.32);
+        let faces: Vec<usize> = app.s.comp_sel(&id).f.iter().copied().collect();
+        assert_eq!(faces, vec![4, 5, 6, 7], "10 px of hand movement between clicks must still select the loop");
     }
 
     /// A released press must not keep driving the pressed-handle drawing. It used to stay set
