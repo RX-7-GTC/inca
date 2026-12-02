@@ -50,7 +50,7 @@ Legend: ✅ built · 🟡 partial / simplified · ⏭ planned
 - ⏭ Shadows in the viewport (the path tracer renders them)
 
 ## 4. Selection & transforms
-- ✅ Click/Shift/Ctrl/Ctrl+Shift, marquee, lasso, paint selection, Tab+drag select (whatever the pointer passes over; Ctrl+Tab+drag deselects), select all/inverse/by type/hierarchy/similar/by name
+- ✅ Click/Shift/Ctrl/Ctrl+Shift, marquee, lasso, paint selection, Tab toggle select (hold Tab and click or drag: each item the pointer passes over is toggled once, unselected ones are added and selected ones removed; the cursor shows + or -), select all/inverse/by type/hierarchy/similar/by name
 - ✅ Move/Rotate/Scale manipulators (world/object space), MMB drag along the active handle (dragging a handle makes it active; Ctrl+click an axis to lock it and work in the other two, Ctrl+click the centre for the view plane), Discrete Move/Rotate/Scale with step size, grid snap (X; the centre handle snaps onto the ground grid in persp), point snap (V), curve snap (C), discrete rotate (J), manipulator size +/- (with a size readout and Reset)
 - ✅ Hold W / E / R + LMB: tool marking menus (axis orientation, edit pivot, soft select, discrete step, symmetry, tool settings)
 - ✅ Edit Pivot shows its blue ring (and an inner ring while point snapping); manipulator guide lines along the dragged axis (Preferences ▸ Manipulators ▸ Show manipulator guides)
