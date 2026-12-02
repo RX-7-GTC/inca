@@ -710,13 +710,12 @@ fn fs_mesh(i: MeshOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32
             let ndc = frame.view_proj * vec4<f32>(exit, 1.0);
             let w = max(ndc.w, 1e-5);
             let uv = clamp(vec2<f32>(ndc.x / w * 0.5 + 0.5, 0.5 - ndc.y / w * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-            // `_trans` stores the same bytes as `color_view`: the shader applies
-            // `linear_to_srgb` and the sRGB target encodes again. Undo both to recover the
-            // linear shading value that the opaque pass sampled (there is no linear target).
-            // The copy already contains the viewport exposure, which is applied again at the
-            // end of this shader, so divide it back out here.
+            // `_trans` stores the same bytes as `color_view`, i.e. the opaque pass's output
+            // after `linear_to_srgb`. Decode it to recover the linear shading value (there is
+            // no linear target). The copy already contains the viewport exposure, which is
+            // applied again at the end of this shader, so divide it back out here.
             let raw = textureSample(transmission_tex, transmission_samp, uv).rgb;
-            let bg = srgb_to_linear(srgb_to_linear(raw)) / exp2(frame.post.x);
+            let bg = srgb_to_linear(raw) / exp2(frame.post.x);
             let spec_k = clamp(draw.params.w, 0.0, 1.0);
             let dielectric = (ior_t - 1.0) / (ior_t + 1.0);
             let f0 = mix(min(vec3<f32>(dielectric * dielectric) * tint, vec3<f32>(1.0)) * spec_k, base, metal);
