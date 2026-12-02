@@ -43,6 +43,13 @@ You can also download the **`.tar.gz`**, unpack it and run `./inca` inside the f
 
 Inca needs a Vulkan or OpenGL driver (Mesa is fine) and the usual X11 / Wayland libraries.
 
+**Navigation:** Inca uses Maya's controls: hold **Alt** and drag with the left (tumble), middle (track)
+or right (dolly) mouse button. Many Linux desktops use Alt+drag to move or resize windows, so the
+window moves and only the scroll wheel reaches Inca. Change the window manager's modifier to Super:
+- **KDE Plasma:** System Settings → Window Management → Window Behavior → Window Actions → Modifier key → Meta.
+- **GNOME:** `gsettings set org.gnome.desktop.wm.preferences mouse-button-modifier '<Super>'`
+- **Xfce:** Settings Editor → xfwm4 → `easy_click` → `Super`.
+
 ### macOS
 1. Download **`Inca-<version>-mac-arm64.dmg`** for Apple Silicon Macs (M1 and newer), or **`Inca-<version>-mac-x64.dmg`** for older Intel Macs.
    To check which you have, open the Apple menu → **About This Mac**: "Chip: Apple M…" means Apple Silicon.
