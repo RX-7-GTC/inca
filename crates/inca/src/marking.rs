@@ -119,7 +119,7 @@ pub fn open_rmb(app: &mut IncaApp, idx: usize, cv: &CamView, pos: Pos2, mods: eg
     let r = egui::PointerButton::Secondary;
     let vp = app.vps[idx].clone();
     // Edit Pivot (D): Maya's pivot marking menu, whatever is under the cursor
-    if app.pivot_mode && app.s.comp_mode.is_none() {
+    if app.pivot_mode {
         app.marking_target = None;
         let (radial, list) = pivot_menu_items(app);
         app.marking = Some(menu(pos, idx, r, None, radial, list, now));
@@ -397,7 +397,7 @@ fn run(app: &mut IncaApp, act: Act) {
                 Tool::Scale => app.vp_state.snap_scale = 1.0,
                 _ => app.vp_state.snap_step = 1.0,
             }
-            app.pivot_mode = false;
+            app.set_pivot_mode(false);
             app.vp_state.reset_active_handle(app.tool);
         }
         Act::AssignExisting(m) => {

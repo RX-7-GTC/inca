@@ -521,6 +521,14 @@ pub struct CompSel {
     pub f: BTreeSet<usize>,
 }
 
+/// Edit Pivot's component pivot: the manipulator pivot for the selected components, in world
+/// space. Tool state kept in undo snapshots, not written to scene files.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompPivot {
+    pub pos: DVec3,
+    pub ori: Option<DQuat>,
+}
+
 impl CompSel {
     pub fn is_empty(&self) -> bool {
         self.v.is_empty() && self.e.is_empty() && self.f.is_empty()
@@ -643,6 +651,11 @@ pub struct Scene {
     /// Edit Pivot's custom world orientation: the selection it belongs to and the quaternion.
     /// Tool state included in undo snapshots, not written to scene files.
     pub pivot_orientation: Option<(Vec<String>, [f64; 4])>,
+    /// Edit Pivot's component pivot (world position, optional orientation). Tool state included
+    /// in undo snapshots, not written to scene files.
+    pub comp_pivot: Option<CompPivot>,
+    /// The active component selection the component pivot was edited for (see `CompPivot`).
+    pub comp_pivot_sel: Option<u64>,
     /// default in / out tangents for new keys (Preferences > Animation)
     pub key_tangents: (String, String),
     /// bumped on every change (UI caches)
@@ -706,6 +719,8 @@ impl Scene {
             redo_stack: vec![],
             undo_limit: 100,
             pivot_orientation: None,
+            comp_pivot: None,
+            comp_pivot_sel: None,
             key_tangents: ("auto".into(), "auto".into()),
             rev: 0,
             version: env!("CARGO_PKG_VERSION").into(),
@@ -4473,6 +4488,8 @@ impl Scene {
             "compMode": self.comp_mode,
             "hilite": self.hilite,
             "compSel": Value::Object(comp),
+            "compPivot": serde_json::to_value(self.comp_pivot).unwrap_or(Value::Null),
+            "compPivotSel": self.comp_pivot_sel,
         })
     }
     fn snapshot_data(&self) -> Value {
@@ -4483,6 +4500,8 @@ impl Scene {
         let comp: serde_json::Map<String, Value> = self.comp.iter().map(|(id, c)| (id.clone(), json!({ "v": c.v, "e": c.e, "f": c.f }))).collect();
         o.insert("compSel".into(), Value::Object(comp));
         o.insert("pivotOrientation".into(), serde_json::to_value(&self.pivot_orientation).unwrap_or(Value::Null));
+        o.insert("compPivot".into(), serde_json::to_value(self.comp_pivot).unwrap_or(Value::Null));
+        o.insert("compPivotSel".into(), serde_json::to_value(self.comp_pivot_sel).unwrap_or(Value::Null));
         d
     }
     fn push_undo(&mut self, label: &str, data: Value, selection_only: bool) {
@@ -4536,6 +4555,8 @@ impl Scene {
             self.comp = serde_json::from_value::<HashMap<Id, CompSel>>(cs.clone()).unwrap_or_default();
             self.comp.retain(|id, _| self.nodes.contains_key(id));
         }
+        self.comp_pivot = d.get("compPivot").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
+        self.comp_pivot_sel = d.get("compPivotSel").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
         self.rev += 1;
     }
     fn restore(&mut self, d: &Value) {
@@ -4547,6 +4568,8 @@ impl Scene {
         let next_rev = self.nodes.values().map(|n| n.rev).max().unwrap_or(0).wrapping_add(1);
         let _ = self.load(d);
     self.pivot_orientation = d.get("pivotOrientation").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
+        self.comp_pivot = d.get("compPivot").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
+        self.comp_pivot_sel = d.get("compPivotSel").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
         // Keep the viewport and mesh caches invalidating across repeated undo/redo restores.
         for n in self.nodes.values_mut() {
             n.rev = next_rev;
@@ -4787,6 +4810,8 @@ impl Scene {
         self.hilite.clear();
         self.comp.clear();
         self.comp_mode = None;
+        self.comp_pivot = None;
+        self.comp_pivot_sel = None;
         self.touch();
     }
 

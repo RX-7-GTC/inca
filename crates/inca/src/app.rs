@@ -444,12 +444,75 @@ impl IncaApp {
             v.backface = on;
         }
     }
+    /// Edit Pivot needs a transform tool and something to transform: selected objects, or in
+    /// component mode selected components on the hilited meshes.
+    pub fn has_pivot_selection(&self) -> bool {
+        if let Some(mode) = self.s.comp_mode {
+            self.s.hilite.iter().any(|id| {
+                self.s.node(id).is_some_and(|n| n.mesh().is_some() || n.curve().is_some())
+                    && self.s.comp.get(id).is_some_and(|c| match mode {
+                        CompMode::Vertex => !c.v.is_empty(),
+                        CompMode::Edge => !c.e.is_empty(),
+                        CompMode::Face => !c.f.is_empty(),
+                    })
+            })
+        } else {
+            !self.s.sel.is_empty()
+        }
+    }
+
+    pub fn can_edit_pivot(&self) -> bool {
+        self.tool.is_manip() && self.has_pivot_selection()
+    }
+
+    /// Hash of the active component selection. The unpinned component pivot resets when this
+    /// changes; Pin Component Pivot keeps it in place instead.
+    pub(crate) fn component_sel_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.s.comp_mode.hash(&mut h);
+        // object order is not part of the selection: a mode round trip may rebuild the hilite
+        // list in a different order without selecting different components
+        let mut ids: Vec<&String> = self.s.hilite.iter().collect();
+        ids.sort_unstable();
+        for id in ids {
+            id.hash(&mut h);
+            if let Some(c) = self.s.comp.get(id) {
+                c.v.hash(&mut h);
+                c.e.hash(&mut h);
+                c.f.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    /// Enter or leave Edit Pivot. It is a mode of the Move/Rotate/Scale tools, so it cannot be
+    /// entered without one of them and a selection. Leaving it keeps the edited pivot, as the
+    /// object-mode pivot stays; Pin only controls whether later selection changes keep it.
+    pub fn set_pivot_mode(&mut self, on: bool) {
+        let on = on && self.can_edit_pivot();
+        if on == self.pivot_mode {
+            return;
+        }
+        self.pivot_mode = on;
+        if on {
+            self.pivot_had_selection = true;
+        } else {
+            self.vp_state.pivot_snap = None;
+        }
+    }
+
+    pub fn toggle_pivot_mode(&mut self) {
+        self.set_pivot_mode(!self.pivot_mode);
+    }
+
     /// Maya leaves Edit Pivot when the selection is cleared (a click on empty space, Deselect
     /// All, ...). A held D stays down but no longer turns the mode back on when released.
     pub fn end_pivot_mode_on_deselect(&mut self) {
-        let has = !self.s.sel.is_empty();
+        let has = self.has_pivot_selection();
         if self.pivot_mode && self.pivot_had_selection && !has {
             self.pivot_mode = false;
+            self.vp_state.pivot_snap = None;
             // the release must neither restore it nor count as a tap that turns it back on
             if let Some(h) = self.pivot_hold.as_mut() {
                 h.1 = false;
@@ -457,6 +520,15 @@ impl IncaApp {
             }
         }
         self.pivot_had_selection = has;
+        // Maya resets an unpinned component pivot when a different component is selected;
+        // Pin Component Pivot locks it across selection and object-mode changes.
+        if !self.pivot_edit.pinned && self.vp_state.drag.is_none() && self.s.comp_pivot.is_some() {
+            if self.s.comp_pivot_sel != Some(self.component_sel_key()) {
+                self.s.comp_pivot = None;
+                self.s.comp_pivot_sel = None;
+                self.vp_state.pivot_snap = None;
+            }
+        }
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -1136,6 +1208,10 @@ impl IncaApp {
             self.rig_tool.ik_start = None;
         }
         self.tool = t;
+        // Edit Pivot belongs to the transform tools; choosing any other tool leaves it.
+        if self.pivot_mode && !t.is_manip() {
+            self.set_pivot_mode(false);
+        }
         self.help = match t {
             Tool::Select => "Select Tool: select an object",
             Tool::Lasso => "Lasso Tool: drag a freehand outline around objects or components",
@@ -1314,7 +1390,7 @@ impl IncaApp {
     /// key-up event.
     fn end_pivot_hold(&mut self) {
         if let Some((_, was_on, _, _)) = self.pivot_hold.take() {
-            self.pivot_mode = was_on;
+            self.set_pivot_mode(was_on);
         }
     }
 
@@ -1426,9 +1502,9 @@ impl IncaApp {
                     if let Some((id, press, release)) = crate::hotkey_editor::hold_binding(self, key, modifiers, scope) {
                         if release {
                             if id == "pivotEdit" {
-                                if self.pivot_hold.is_none() {
+                                if self.can_edit_pivot() && self.pivot_hold.is_none() {
                                     self.pivot_hold = Some((key, self.pivot_mode, now, press));
-                                    self.pivot_mode = true;
+                                    self.set_pivot_mode(true);
                                 }
                             } else if self.snap_hold.is_none() {
                                 let was_on = self.snap_state(&id);
@@ -1455,7 +1531,7 @@ impl IncaApp {
                     if let Some((hold, was_on, t0, both)) = self.pivot_hold {
                         if hold == key {
                             let tap = both && now - t0 < 0.25;
-                            self.pivot_mode = if tap { !was_on } else { was_on };
+                            self.set_pivot_mode(if tap { !was_on } else { was_on });
                             self.pivot_hold = None;
                             continue;
                         }
@@ -1914,19 +1990,20 @@ mod tests {
         let mut app = IncaApp::new(&cc);
         let id = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
         app.s.select(std::slice::from_ref(&id), inca_core::scene::SelMode::Replace);
-        app.pivot_mode = true;
+        app.tool = Tool::Move;
+        app.set_pivot_mode(true);
         app.end_pivot_mode_on_deselect();
         assert!(app.pivot_mode, "still on while the cube is selected");
         // a click on empty space / Deselect All clears the selection: Maya leaves Edit Pivot
         app.s.select(&[], inca_core::scene::SelMode::Replace);
         app.end_pivot_mode_on_deselect();
         assert!(!app.pivot_mode);
-        // turning it on with nothing selected is not undone by this (no selection was lost)
-        app.pivot_mode = true;
-        app.end_pivot_mode_on_deselect();
-        assert!(app.pivot_mode);
+        // turning it on with nothing selected is rejected
+        app.set_pivot_mode(true);
+        assert!(!app.pivot_mode);
         // while D is held, clearing the selection ends the mode and the release keeps it off
         app.s.select(std::slice::from_ref(&id), inca_core::scene::SelMode::Replace);
+        app.set_pivot_mode(true);
         app.end_pivot_mode_on_deselect();
         app.pivot_hold = Some((egui::Key::D, true, 0.0, true));
         app.s.select(&[], inca_core::scene::SelMode::Replace);
@@ -1935,12 +2012,46 @@ mod tests {
         assert_eq!(app.pivot_hold.map(|h| (h.1, h.3)), Some((false, false)), "releasing D must not turn it back on, even as a quick tap");
     }
 
+    /// Edit Pivot is a Move/Rotate/Scale mode: no other tool and no empty selection.
+    #[test]
+    fn edit_pivot_needs_a_transform_tool_and_a_selection() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let id = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
+        app.tool = Tool::Move;
+        app.set_pivot_mode(true);
+        assert!(!app.pivot_mode, "nothing selected");
+        app.s.select(std::slice::from_ref(&id), inca_core::scene::SelMode::Replace);
+        app.set_pivot_mode(true);
+        assert!(app.pivot_mode);
+        app.set_tool(Tool::Select);
+        assert!(!app.pivot_mode, "Select is not a transform tool");
+        app.set_tool(Tool::Move);
+        app.set_pivot_mode(true);
+        assert!(app.pivot_mode);
+        // Component mode needs actual components, not just the hilited mesh.
+        app.s.comp_mode = Some(CompMode::Vertex);
+        app.s.sel.clear();
+        app.s.hilite = vec![id.clone()];
+        app.end_pivot_mode_on_deselect();
+        assert!(!app.pivot_mode);
+        let mut cs = inca_core::scene::CompSel::default();
+        cs.v.insert(0);
+        app.s.comp.insert(id.clone(), cs);
+        app.set_pivot_mode(true);
+        assert!(app.pivot_mode, "a selected component is enough in component mode");
+    }
+
     #[test]
     fn edit_pivot_d_taps_toggle_and_holds_restore() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = IncaApp::new(&cc);
+        app.tool = Tool::Move;
+        let id = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
+        app.s.select(std::slice::from_ref(&id), inca_core::scene::SelMode::Replace);
         app.keymap.clear();
         let (id, press, release) = crate::hotkey_editor::hold_binding(&app, egui::Key::D, egui::Modifiers::default(), crate::hotkey_editor::Scope::Application)
             .expect("D is bound to Edit Pivot");

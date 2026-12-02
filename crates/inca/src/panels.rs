@@ -8699,6 +8699,32 @@ fn tool_settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 app.set_space_world(app.tool, world);
             }
         });
+        // Maya's Pivot row: Edit Pivot is a mode of this tool, not a global toggle.
+        let can_pivot = app.can_edit_pivot();
+        let mut edit = app.pivot_mode;
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            ui.label("Pivot:");
+            if ui.add_enabled(can_pivot || edit, egui::Button::new("Edit Pivot").selected(edit)).clicked() {
+                edit = !edit;
+            }
+            if ui.button("Reset").clicked() {
+                reset = true;
+            }
+        });
+        if edit != app.pivot_mode {
+            app.set_pivot_mode(edit);
+        }
+        if reset {
+            crate::vp_ui::reset_pivot(app);
+        }
+        ui.checkbox(&mut app.pivot_edit.snap_position, "Position");
+        ui.checkbox(&mut app.pivot_edit.snap_orientation, "Orientation");
+        let mut pinned = app.pivot_edit.pinned;
+        if ui.checkbox(&mut pinned, "Pin Component Pivot").changed() {
+            crate::vp_ui::set_pivot_pinned(app, pinned);
+        }
+        ui.checkbox(&mut app.pivot_edit.show_orientation_handle, "Show Orientation Handle");
         // JS Tool Settings: each tool has its own discrete toggle and step size
         let mi = crate::vp_ui::mode_index(app.tool);
         let label = match app.tool {

@@ -1379,12 +1379,7 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
             app.manip_size = (app.manip_size * f).clamp(0.2, 4.0);
             app.manip_size_shown = 2.5;
         }
-        "pivotEdit" => {
-            app.pivot_mode = !app.pivot_mode;
-            if app.pivot_mode && !app.tool.is_manip() {
-                app.set_tool(Tool::Move);
-            }
-        }
+        "pivotEdit" => app.toggle_pivot_mode(),
         "toggleWorld" => {
             let t = app.manip_tool();
             app.set_space_world(t, !app.space_world(t));

@@ -7,7 +7,7 @@ use egui::{pos2, vec2, Color32, Pos2, Rect, RichText, Sense, Stroke};
 use glam::{DMat4, DQuat, DVec3};
 use inca_core::math::quat_from_euler_deg;
 use inca_core::mesh::epair;
-use inca_core::scene::{CompMode, NodeRef, SelMode, Shape};
+use inca_core::scene::{CompMode, CompPivot, NodeRef, SelMode, Shape};
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use transform_gizmo_egui::math::Transform;
@@ -177,6 +177,8 @@ pub struct GizmoDrag {
     pub tool: Tool,
     /// Edit Pivot drag: start world pivots of the objects
     pub pivots: Option<Vec<DVec3>>,
+    /// Edit Pivot in component mode: start world pivot of the component manipulator
+    pub comp_pivot: Option<DVec3>,
     /// per comps entry: soft selection weights (empty = all 1) and symmetry partner map
     pub weights: Vec<Vec<f64>>,
     pub mirror: Vec<Option<Vec<i64>>>,
@@ -2276,7 +2278,11 @@ pub(crate) fn custom_pivot_orientation(app: &IncaApp) -> Option<DQuat> {
 }
 
 pub(crate) fn has_custom_pivot(app: &IncaApp) -> bool {
-    custom_pivot_orientation(app).is_some()
+    if app.s.comp_mode.is_some() {
+        app.s.comp_pivot.is_some()
+    } else {
+        custom_pivot_orientation(app).is_some()
+    }
 }
 
 /// Turn the custom pivot orientation (live, while the orientation rings are dragged).
@@ -2346,38 +2352,80 @@ fn bake_pivot_orientation(app: &mut IncaApp, q: DQuat) {
     run_pivot_edit(app, &mel, &skipped, Some(q));
 }
 
+/// Maya's Pin Component Pivot. Unpinning drops the component pivot (and the object custom
+/// orientation) so the manipulator follows the selection again.
+pub(crate) fn set_pivot_pinned(app: &mut IncaApp, pinned: bool) {
+    app.pivot_edit.pinned = pinned;
+    if !pinned {
+        if app.s.comp_pivot.is_some() {
+            app.s.checkpoint("pivot");
+            app.s.comp_pivot = None;
+            app.s.comp_pivot_sel = None;
+        }
+        app.s.pivot_orientation = None;
+    }
+}
+
+/// The Pivot Reset button: back to the selection's centre and the object's axes.
+pub(crate) fn reset_pivot(app: &mut IncaApp) {
+    if app.s.comp_mode.is_some() {
+        if app.s.comp_pivot.is_some() {
+            app.s.checkpoint("pivot");
+            app.s.comp_pivot = None;
+            app.s.comp_pivot_sel = None;
+        }
+    } else {
+        app.s.pivot_orientation = None;
+        app.action("centerPivot");
+    }
+}
+
 /// An item of the Edit Pivot marking menu.
 pub(crate) fn pivot_menu_action(app: &mut IncaApp, act: crate::marking::PivotAct) {
     use crate::marking::PivotAct as P;
-    let pe = &mut app.pivot_edit;
     match act {
         P::PinComponentPivot => {
-            pe.pinned = !pe.pinned;
-            // Maya: unpinning resets the custom pivot
-            if !pe.pinned {
-                app.s.pivot_orientation = None;
-            }
+            let pinned = !app.pivot_edit.pinned;
+            set_pivot_pinned(app, pinned);
         }
-        P::SnapOrientation => pe.snap_orientation = !pe.snap_orientation,
-        P::SnapPosition => pe.snap_position = !pe.snap_position,
-        P::ShowOrientationHandle => pe.show_orientation_handle = !pe.show_orientation_handle,
+        P::SnapOrientation => app.pivot_edit.snap_orientation = !app.pivot_edit.snap_orientation,
+        P::SnapPosition => app.pivot_edit.snap_position = !app.pivot_edit.snap_position,
+        P::ShowOrientationHandle => app.pivot_edit.show_orientation_handle = !app.pivot_edit.show_orientation_handle,
         P::BakeOrientation => {
-            pe.bake_orientation = !pe.bake_orientation;
+            app.pivot_edit.bake_orientation = !app.pivot_edit.bake_orientation;
             // Maya bakes the custom orientation that is already there
-            if pe.bake_orientation {
+            if app.pivot_edit.bake_orientation {
                 if let Some(q) = custom_pivot_orientation(app) {
                     bake_pivot_orientation(app, q);
                 }
             }
         }
-        P::Exit => app.pivot_mode = false,
-        P::ResetOrientation => app.s.pivot_orientation = None,
-        // Maya resets an object pivot to its bounding-box centre
-        P::ResetPosition => app.action("centerPivot"),
-        P::Reset => {
-            app.s.pivot_orientation = None;
-            app.action("centerPivot");
+        P::Exit => app.set_pivot_mode(false),
+        P::ResetOrientation => {
+            if app.s.comp_mode.is_some() {
+                if app.s.comp_pivot.is_some_and(|c| c.ori.is_some()) {
+                    app.s.checkpoint("pivot");
+                    if let Some(cp) = app.s.comp_pivot.as_mut() {
+                        cp.ori = None;
+                    }
+                }
+            } else {
+                app.s.pivot_orientation = None;
+            }
         }
+        // Maya resets an object pivot to its bounding-box centre
+        P::ResetPosition => {
+            if app.s.comp_mode.is_some() {
+                if app.s.comp_pivot.is_some() {
+                    app.s.checkpoint("pivot");
+                    app.s.comp_pivot = None;
+                    app.s.comp_pivot_sel = None;
+                }
+            } else {
+                app.action("centerPivot");
+            }
+        }
+        P::Reset => reset_pivot(app),
     }
 }
 
@@ -2440,7 +2488,8 @@ pub(crate) fn pivot_cursor_mode(mods: &egui::Modifiers, handle: Option<GizmoMode
 
 /// The pivot handle picked in the active viewport: Maya's active handle.
 pub(crate) fn pivot_active_handle(app: &IncaApp) -> Option<GizmoMode> {
-    app.vp_state.active_handles[mode_index(app.tool)]
+    let tool = if app.pivot_mode { Tool::Move } else { app.tool };
+    app.vp_state.active_handles[mode_index(tool)]
 }
 
 /// Maya's pos x / pos xy: the component point, projected onto the pivot axes the active handle
@@ -2737,7 +2786,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     if comp_targets.is_empty() && objects.is_empty() && app.vp_state.drag.is_none() && !extrude_active {
         return false;
     }
-    let pivot_mode = app.pivot_mode && app.s.comp_mode.is_none();
+    let pivot_mode = app.pivot_mode;
     let tool = if extrude_active { Tool::Move } else { chan.map(|c| c.0).unwrap_or(app.tool) };
     // a custom pivot orientation (Edit Pivot) orients the pivot manipulator and the Move and
     // Rotate tools, as Maya's Custom axis orientation does; Scale keeps the object's axes
@@ -2768,7 +2817,14 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 rot = finite_quat(wm.to_scale_rotation_translation().1);
             }
         }
-        (c / n.max(1) as f64, rot)
+        let mut pos = c / n.max(1) as f64;
+        if let Some(cp) = app.s.comp_pivot {
+            pos = cp.pos;
+            if let Some(q) = cp.ori {
+                rot = q;
+            }
+        }
+        (pos, rot)
     } else if let Some(lead) = objects.last() {
         let rot = if let Some(q) = custom_ori {
             q
@@ -2824,7 +2880,8 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     };
     let mut active = app.vp_state.active_handles[mi].filter(|m| modes.contains(*m)).or_else(|| modes.contains(default_handle).then_some(default_handle)).or_else(|| modes.iter().next());
     let ppp = ui.ctx().pixels_per_point();
-    let space_world = app.space_world(tool) && extrude_axes.is_none() && custom_ori.is_none();
+    let custom_axes = custom_ori.is_some() || app.s.comp_pivot.is_some_and(|c| c.ori.is_some());
+    let space_world = app.space_world(tool) && extrude_axes.is_none() && !custom_axes;
     let pointer = ui.input(|i| i.pointer.clone());
     let mods = ui.input(|i| i.modifiers);
     let ctrl = mods.ctrl || mods.command;
@@ -3091,6 +3148,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     // Tab and Lock Selection keep their usual meaning.
     let selection_edit = ui.input(|i| i.key_down(egui::Key::Tab)) || app.lock_selection;
     let snaps = app.pivot_edit.snap_position || app.pivot_edit.snap_orientation;
+    let snap_objects: Vec<String> = if app.s.comp_mode.is_some() { app.s.hilite() } else { objects.clone() };
     if pivot_mode && snaps && interact && resp.hovered() && hover_handle.is_none() && app.vp_state.drag.is_none() && !interaction.dragging {
         let clicked = resp.clicked_by(egui::PointerButton::Primary);
         let key = {
@@ -3112,7 +3170,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             _ => {
                 // Like component/object selection, the pivot snap uses the actual pointer, not
                 // the transform cursor's square offset (which only drives gizmo handles).
-                let t = pivot_snap_target(&app.s, &app.vps[idx], &mut app.mesh_cache, cv, hover_pos, &objects);
+                let t = pivot_snap_target(&app.s, &app.vps[idx], &mut app.mesh_cache, cv, hover_pos, &snap_objects);
                 app.vp_state.pivot_snap = Some((key, std::time::Instant::now(), t.clone()));
                 t
             }
@@ -3122,7 +3180,44 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             if clicked && !selection_edit {
                 use crate::icons::PivotCursor as C;
                 let mode = pivot_cursor_mode(&mods, app.vp_state.active_handles[mi]);
-                let frame = custom_pivot_orientation(app).unwrap_or(DQuat::IDENTITY);
+                let frame = custom_pivot_orientation(app).or_else(|| app.s.comp_pivot.and_then(|c| c.ori)).unwrap_or(DQuat::IDENTITY);
+                // In component mode the pivot is tool state, not an object channel: snapping
+                // only moves the component pivot, never the mesh or the object's pivot.
+                if app.s.comp_mode.is_some() {
+                    let before = app.s.comp_pivot;
+                    let axes: Vec<usize> = match mode {
+                        C::PosX => vec![0],
+                        C::PosY => vec![1],
+                        C::PosZ => vec![2],
+                        C::PosXY => vec![0, 1],
+                        C::PosYZ => vec![1, 2],
+                        C::PosXZ => vec![0, 2],
+                        _ => vec![0, 1, 2],
+                    };
+                    let mut cp = before.unwrap_or(CompPivot { pos: pivot, ori: None });
+                    if matches!(mode, C::Align | C::Pos | C::PosX | C::PosY | C::PosZ | C::PosXY | C::PosYZ | C::PosXZ) && app.pivot_edit.snap_position {
+                        cp.pos = constrained_point(pivot, target.point, frame, &axes);
+                    }
+                    let dir = target.point - pivot;
+                    let ori = match mode {
+                        C::Align | C::Orient => Some(target.frame),
+                        C::AimX => aim_frame(frame, 0, dir),
+                        C::AimY => aim_frame(frame, 1, dir),
+                        C::AimZ => aim_frame(frame, 2, dir),
+                        _ => None,
+                    };
+                    if let Some(q2) = ori.filter(|_| app.pivot_edit.snap_orientation) {
+                        cp.ori = Some(q2);
+                    }
+                    if before != Some(cp) {
+                        app.s.checkpoint("pivot");
+                        app.s.comp_pivot = Some(cp);
+                        app.s.comp_pivot_sel = Some(app.component_sel_key());
+                    }
+                    app.vp_state.pivot_snap = None;
+                    ui.ctx().request_repaint();
+                    return true;
+                }
                 // position and a baked orientation go in as one undo step (the bake keeps the
                 // object's world matrix, so it does not depend on where the pivot is)
                 let mut mel = if matches!(mode, C::Align | C::Pos | C::PosX | C::PosY | C::PosZ | C::PosXY | C::PosYZ | C::PosXZ) && app.pivot_edit.snap_position {
@@ -3496,9 +3591,15 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                         _ => "scale",
                     }
                 };
+                // Edit Pivot in component mode edits tool state, which the scene snapshot keeps
+                // with the rest of the undo data (`compPivot`).
+                let comp_pivot = (pivot_mode && app.s.comp_mode.is_some()).then_some(pivot);
                 // A drag is one undo step; pivot orientation is scene tool state now, so it is
                 // captured by the same snapshot.
                 app.s.checkpoint(label);
+                if comp_pivot.is_some() {
+                    app.s.comp_pivot_sel = Some(app.component_sel_key());
+                }
                 let objs: Vec<(String, DMat4)> = objects.iter().filter(|o| !objects.iter().any(|p| p != *o && app.s.is_ancestor(p, o))).map(|o| (o.clone(), app.s.world_matrix(o))).collect();
                 // soft selection widens the moved set with falloff weights; symmetry adds mirror partners
                 let mut comps = vec![];
@@ -3524,10 +3625,10 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                     weights.push(w);
                     mirror.push(m);
                 }
-                let pivots = pivot_mode.then(|| objs.iter().map(|(o, _)| app.s.world_pivot(o)).collect());
-                let (comps, weights, mirror) = if extrude.is_some() { (vec![], vec![], vec![]) } else { (comps, weights, mirror) };
+                let pivots = if comp_pivot.is_some() { None } else { pivot_mode.then(|| objs.iter().map(|(o, _)| app.s.world_pivot(o)).collect()) };
+                let (comps, weights, mirror) = if extrude.is_some() || comp_pivot.is_some() { (vec![], vec![], vec![]) } else { (comps, weights, mirror) };
                 let local_scales: Vec<DVec3> = objs.iter().map(|(o, _)| app.s.node(o).map(|n| DVec3::from(n.xf.s)).unwrap_or(DVec3::ONE)).collect();
-                app.vp_state.drag = Some(GizmoDrag { vp: idx, start: tf, cur: tf, objects: objs, local_scales, comps, tool: if extrude.is_some() || pivot_mode { Tool::Move } else { app.tool }, pivots, weights, mirror, extrude, handle: drag_handle, axis_lock, js_drag, press_px: auto_origin.or(mmb_press).unwrap_or(cursor), rebase });
+                app.vp_state.drag = Some(GizmoDrag { vp: idx, start: tf, cur: tf, objects: objs, local_scales, comps, tool: if extrude.is_some() || pivot_mode { Tool::Move } else { app.tool }, pivots, comp_pivot, weights, mirror, extrude, handle: drag_handle, axis_lock, js_drag, press_px: auto_origin.or(mmb_press).unwrap_or(cursor), rebase });
             }
             let d = app.vp_state.drag.as_mut().unwrap();
             if let Some(n) = new_tfs.first() {
@@ -3641,6 +3742,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             let objs = d.objects.clone();
             let local_scales = d.local_scales.clone();
             let pivots = d.pivots.clone();
+            let comp_pivot = d.comp_pivot;
             let (d_handle, d_cur_rot) = (d.handle, DQuat::from(d.cur.rotation));
             let comps: Vec<(String, Vec<u32>, DragGeom)> = d.comps.iter().map(|(a, b, c)| match c {
                 DragGeom::Mesh(pm) => (a.clone(), b.clone(), DragGeom::Mesh(pm.clone())),
@@ -3648,17 +3750,24 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             }).collect();
             let (weights, mirror) = (d.weights.clone(), d.mirror.clone());
             let sym = app.symmetry;
-            match pivots {
+            match (comp_pivot, pivots) {
+                // Edit Pivot in component mode: move/turn the component pivot, not the mesh.
+                (Some(p0), _) => {
+                    let rotate = d_handle.is_some_and(|h| h.is_rotate());
+                    let pos = if rotate { p0 } else { delta.transform_point3(p0) };
+                    let ori = if rotate { Some(d_cur_rot) } else { app.s.comp_pivot.and_then(|c| c.ori) };
+                    app.s.comp_pivot = Some(CompPivot { pos, ori });
+                }
                 // Edit Pivot orientation handle: turn the custom pivot orientation, not the object
-                Some(_) if d_handle.is_some_and(|h| h.is_rotate()) => {
+                (None, Some(_)) if d_handle.is_some_and(|h| h.is_rotate()) => {
                     set_custom_pivot_orientation(app, d_cur_rot);
                 }
-                Some(pv) => {
+                (None, Some(pv)) => {
                     for ((id, _), p0) in objs.iter().zip(pv) {
                         app.s.set_pivot_world(id, delta.transform_point3(p0));
                     }
                 }
-                None => {
+                (None, None) => {
                     if mode_tool == Tool::Scale && comps.is_empty() {
                         // Apply signed scale directly to the local channels. Going through the
                         // world matrix forces the negative sign onto X during decomposition.
@@ -4143,6 +4252,10 @@ fn finish_drag(app: &mut IncaApp, d: GizmoDrag) {
         p.insert("verts".into(), serde_json::json!(verts));
         p.insert("deltas".into(), serde_json::json!(deltas));
         app.s.apply_op(id, "polyTweak", p, true);
+    }
+    if d.comp_pivot.is_some() {
+        // The component pivot is tool state, not a scene channel: nothing to echo or tweak.
+        return;
     }
     if d.pivots.is_some() && d.handle.is_some_and(|h| h.is_rotate()) {
         let q = DQuat::from(d.cur.rotation);
@@ -5443,6 +5556,76 @@ mod tests {
         assert_eq!(app.s.undo_stack.last().map(|s| s.label.as_str()), Some("pivot"));
         app.s.undo();
         assert!(app.s.world_pivot(&id).distance(DVec3::ZERO) < 1e-9, "undo did not restore the pivot");
+    }
+
+    /// Edit Pivot in component mode: the gizmo sits on the component pivot and dragging it
+    /// moves the pivot, not the selected vertices.
+    #[test]
+    fn component_edit_pivot_drags_the_pivot_not_the_mesh() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let (mut s, id, vp, cv) = pivot_scene();
+        s.select(&[], SelMode::Replace);
+        s.comp_mode = Some(CompMode::Vertex);
+        s.hilite = vec![id.clone()];
+        let pm = s.mesh_world(&id).unwrap();
+        let vi = (0..pm.v.len()).min_by(|&a, &b| pm.v[a].distance(cv.eye).total_cmp(&pm.v[b].distance(cv.eye))).unwrap() as u32;
+        let p0 = pm.v[vi as usize];
+        let mut cs = inca_core::scene::CompSel::default();
+        cs.v.insert(vi);
+        s.comp.insert(id.clone(), cs);
+        app.s = s;
+        let idx = app.active_vp;
+        app.vps[idx].camera = vp.camera.clone();
+        app.vps[idx].rect = vp.rect;
+        app.tool = Tool::Move;
+        app.set_pivot_mode(true);
+        assert!(app.pivot_mode && app.s.comp_pivot.is_none(), "starts on the component selection");
+        let rect = vp.rect;
+        let c = cv.project(p0, rect).unwrap();
+        let end = c + vec2(35.0, 0.0);
+        let mut run = |app: &mut IncaApp, events: Vec<egui::Event>, t: f64| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            raw.time = Some(t);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let resp = ui.interact(rect, egui::Id::new("component pivot drag test"), Sense::click_and_drag());
+                let painter = ui.painter().clone();
+                gizmo(app, ui, idx, &resp, &cv, &painter, true);
+            });
+            out.textures_delta.clear();
+        };
+        run(&mut app, vec![egui::Event::PointerMoved(c)], 0.0);
+        run(&mut app, vec![egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], 0.1);
+        run(&mut app, vec![egui::Event::PointerMoved(end)], 0.2);
+        run(&mut app, vec![egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 0.3);
+        let cp = app.s.comp_pivot.expect("dragging the gizmo sets the component pivot");
+        assert!(cp.pos.distance(p0) > 1e-3, "the pivot follows the drag");
+        assert!((app.s.mesh_world(&id).unwrap().v[vi as usize] - p0).length() < 1e-9, "the mesh must not move");
+        app.end_pivot_mode_on_deselect();
+        assert_eq!(app.s.comp_pivot, Some(cp), "a frame tick keeps the pivot while the component selection is unchanged");
+        assert_eq!(app.s.undo_stack.last().map(|s| s.label.as_str()), Some("pivot"), "the pivot drag is one undo step");
+        app.s.undo();
+        assert!(app.s.comp_pivot.is_none(), "undo returns to the pre-drag component pivot");
+        assert!((app.s.mesh_world(&id).unwrap().v[vi as usize] - p0).length() < 1e-9, "undo must not move the mesh either");
+        app.s.redo();
+        assert_eq!(app.s.comp_pivot, Some(cp), "redo restores the moved component pivot");
+        app.set_pivot_mode(false);
+        assert_eq!(app.s.comp_pivot, Some(cp), "leaving Edit Pivot keeps the component pivot, as in Object mode");
+        // Unpinned: choosing a different component resets the custom pivot (Maya).
+        let other = (vi as usize + 1) % app.s.mesh_world(&id).unwrap().v.len();
+        app.s.comp.get_mut(&id).unwrap().v.insert(other as u32);
+        app.end_pivot_mode_on_deselect();
+        assert!(app.s.comp_pivot.is_none(), "a different component resets the unpinned pivot");
+        // Pinned: the same selection change keeps it.
+        app.pivot_edit.pinned = true;
+        app.s.comp_pivot = Some(cp);
+        app.s.comp_pivot_sel = Some(app.component_sel_key());
+        app.s.comp.get_mut(&id).unwrap().v.remove(&(other as u32));
+        app.end_pivot_mode_on_deselect();
+        assert_eq!(app.s.comp_pivot, Some(cp), "Pin Component Pivot keeps it across component changes");
     }
 
     /// A released press must not keep driving the pressed-handle drawing. It used to stay set
