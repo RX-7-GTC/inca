@@ -4204,7 +4204,15 @@ impl Scene {
                     let q = DQuat::from_axis_angle(dir, ang) * q1;
                     DMat4::from_scale_rotation_translation(cs, q, ct)
                 }
-                _ => tw[0] * off, // parent
+                _ => {
+                    // Maya's parent constraint follows the target's position and rotation, but
+                    // leaves the constrained object's own scale alone. Do not decompose the
+                    // target-scaled matrix: a non-uniform target scale turns its rotation into
+                    // shear, so compose the target and offset rotations directly.
+                    let (_, tq, _) = tw[0].to_scale_rotation_translation();
+                    let (_, oq, _) = off.to_scale_rotation_translation();
+                    DMat4::from_scale_rotation_translation(cs, tq * oq, (tw[0] * off).w_axis.truncate())
+                }
             };
             if (new - cur).to_cols_array().iter().any(|x| x.abs() > 1e-9) {
                 let pinv = self.parent_world(&c.driven).inverse();
@@ -4248,13 +4256,18 @@ impl Scene {
                     let ds = dw.to_scale_rotation_translation().0;
                     Some(DMat4::from_scale(ds / ts.max(DVec3::splat(1e-9))).to_cols_array())
                 }
-                "parent" => Some((self.world_matrix(&targets[0]).inverse() * dw).to_cols_array()),
+                "parent" => {
+                    let tw = self.world_matrix(&targets[0]);
+                    let (_, tq, _) = tw.to_scale_rotation_translation();
+                    let (_, dq, _) = dw.to_scale_rotation_translation();
+                    let t = tw.inverse().transform_point3(dw.w_axis.truncate());
+                    Some(DMat4::from_rotation_translation(tq.inverse() * dq, t).to_cols_array())
+                }
                 _ => None,
             }
         } else if kind == "parent" {
-            // snap: keep the driven object's own scale
-            let (s, _, _) = dw.to_scale_rotation_translation();
-            Some(DMat4::from_scale(s).to_cols_array())
+            // snap: eval keeps the driven object's own scale
+            Some(DMat4::IDENTITY.to_cols_array())
         } else {
             None
         };

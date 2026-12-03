@@ -1102,7 +1102,11 @@ fn offset_between(kind: &str, dw: DMat4, tw: &[DMat4], dpivot: DVec3, tpivots: V
             DMat4::from_quat(q.inverse() * dq)
         }
         "scale" => DMat4::from_scale(ds / (tw.iter().map(|m| m.to_scale_rotation_translation().0).sum::<DVec3>() / n).max(DVec3::splat(1e-9))),
-        "parent" => tw[0].inverse() * dw,
+        "parent" => {
+            let (_, tq, _) = tw[0].to_scale_rotation_translation();
+            let t = tw[0].inverse().transform_point3(dw.w_axis.truncate());
+            DMat4::from_rotation_translation(tq.inverse() * dq, t)
+        }
         _ => return None,
     })
 }
@@ -1390,9 +1394,13 @@ pub fn export_fbx(s: &Scene, sel_only: bool) -> Vec<u8> {
             pd3("Lcl Scaling", "Lcl Scaling", "A", sc),
             pp("Visibility", "Visibility", "", "A", vec![Prop::F64(if nd.visible { 1.0 } else { 0.0 })]),
         ];
-        if jo != DVec3::ZERO {
+        if jo != DVec3::ZERO || ro != 0 {
+            // FBX only honours RotationOrder when RotationActive is set; without it Maya
+            // converts the local rotation to XYZ before importing.
             p70.push(pp("RotationActive", "bool", "", "", vec![Prop::I32(1)]));
-            p70.push(pd3("PreRotation", "Vector3D", "Vector", jo));
+            if jo != DVec3::ZERO {
+                p70.push(pd3("PreRotation", "Vector3D", "Vector", jo));
+            }
         }
         if p != DVec3::ZERO {
             p70.push(pd3("RotationPivot", "Vector3D", "Vector", p));
@@ -1542,7 +1550,10 @@ pub fn export_fbx(s: &Scene, sel_only: bool) -> Vec<u8> {
         let (dw, tw): (DMat4, Vec<DMat4>) = (fw(&c.driven), c.targets.iter().map(|t| fw(t)).collect());
         let off = offset_between(&c.kind, dw, &tw, s.world_pivot(&c.driven), c.targets.iter().map(|t| s.world_pivot(t)).collect()).unwrap_or(DMat4::IDENTITY);
         let (os, oq, ot) = off.to_scale_rotation_translation();
-        let deg = |q: glam::DQuat| DVec3::from_array(euler_deg_from_quat(q, "xyz"));
+        // The offset is applied to the driven object, so its Euler order must match the driven
+        // object's rotate order. Maya reads these values in that order.
+        let order = s.node(&c.driven).map(|n| n.xf.ro.as_str()).unwrap_or("xyz");
+        let deg = |q: glam::DQuat| DVec3::from_array(euler_deg_from_quat(q, order));
         let b = |name: &str, v: bool| pp(name, "bool", "", "", vec![Prop::I32(v as i32)]);
         let obj_p = |name: &str| pp(name, "object", "", "", vec![]);
         let (driven_p, source_p) = match c.kind.as_str() {
@@ -1816,9 +1827,9 @@ mod tests {
             let (o1, o2) = (c.offset.unwrap_or(DMat4::IDENTITY.to_cols_array()), d.offset.unwrap_or(DMat4::IDENTITY.to_cols_array()));
             assert!(o1.iter().zip(o2).all(|(x, y)| (x - y).abs() < 1e-6), "{}: {o1:?} {o2:?}", c.kind);
         }
-        // the imported constraints keep driving: move the targets in both scenes
+        // the imported constraints keep driving: move and scale the targets in both scenes
         for sc in [&mut s, &mut t] {
-            run(sc, "move -r 1 -2 3 a; rotate -r 0 40 10 b; scale -r 1 1 2 b;");
+            run(sc, "move -r 1 -2 3 a; rotate -r 0 40 10 b; scale -r 1 1 2 b; scale -r 2 1 1 a;");
             settle(sc);
         }
         for n in ["pc", "oc", "sc", "prc", "ac"] {
@@ -1826,6 +1837,70 @@ mod tests {
             assert!(m1.abs_diff_eq(m2, 1e-6), "{n}: {m1} {m2}");
         }
         assert!(t.msgs.iter().all(|m| !m.1.contains("constraints")), "{:?}", t.msgs);
+    }
+
+    #[test]
+    fn parent_constraint_keeps_the_driven_objects_scale() {
+        let mut s = Scene::new();
+        run(&mut s, "polyCube -n a; move 5 1 0; rotate 10 20 30; scale 1 2 1; polyCube -n c; move 0 4 0; rotate 5 15 25; select -r a c; parentConstraint -mo; scale 2 1 1 a;");
+        settle(&mut s);
+        let c = s.find("c").unwrap();
+        let got = s.world_matrix(&c);
+        let want = DMat4::from_cols_array(&[
+            0.875426098065593, 0.4082178936767348, -0.25881904510252074, 0.0,
+            -0.4005659738378925, 0.9123922516650138, 0.0841859828293693, 0.0,
+            0.2705107159225886, 0.029975496389152874, 0.9622501868990582, 0.0,
+            -1.0943423894496682, 0.609128449478104, 0.5136764393291693, 1.0,
+        ]);
+        assert!(got.abs_diff_eq(want, 1e-9), "{got}");
+        assert!(got.to_scale_rotation_translation().0.abs_diff_eq(DVec3::ONE, 1e-9));
+    }
+
+    #[test]
+    fn parent_constraint_snap_keeps_the_driven_objects_scale() {
+        let mut s = Scene::new();
+        run(&mut s, "spaceLocator -n a; move 5 1 0; rotate 10 20 30; polyCube -n c; move 10 0 0; scale 2 2 2; select -r a c; parentConstraint;");
+        settle(&mut s);
+        let a = s.find("a").unwrap();
+        let c = s.find("c").unwrap();
+        let (_, aq, at) = s.world_matrix(&a).to_scale_rotation_translation();
+        let (cs, cq, ct) = s.world_matrix(&c).to_scale_rotation_translation();
+        assert!(ct.distance(at) < 1e-9, "{ct:?} != {at:?}");
+        assert!(cq.dot(aq).abs() > 1.0 - 1e-9);
+        assert!(cs.abs_diff_eq(DVec3::splat(2.0), 1e-9), "{cs:?}");
+    }
+
+    #[test]
+    fn orient_and_parent_offsets_use_the_driven_rotate_order() {
+        for (name, cmd) in [
+            ("oc_orientConstraint1", "polyCube -n oc; setAttr oc.rotateOrder 2; move -5 0 0; rotate 5 15 25; select -r a oc; orientConstraint -mo;"),
+            ("prc_parentConstraint1", "polyCube -n prc; setAttr prc.rotateOrder 2; move 0 4 0; rotate 5 15 25; select -r a prc; parentConstraint -mo;"),
+        ] {
+            let mut s = Scene::new();
+            run(&mut s, &format!("spaceLocator -n a; rotate 10 20 30; {cmd}"));
+            let (_, nodes) = parse(&export_fbx(&s, false)).unwrap();
+            let objs = nodes.iter().find(|n| n.name == "Objects").unwrap();
+            let p = objs.kids.iter().find(|o| o.name == "Constraint" && obj_name(o) == name).unwrap().props70();
+            let a = s.find("a").unwrap();
+            let driven = s.find(if name.starts_with("oc_") { "oc" } else { "prc" }).unwrap();
+            let q = s.world_matrix(&a).to_scale_rotation_translation().1.inverse() * s.world_matrix(&driven).to_scale_rotation_translation().1;
+            let want = DVec3::from_array(euler_deg_from_quat(q, "zxy"));
+            let key = if name.starts_with("oc_") { "Rotation".to_string() } else { format!("{}.Offset R", s.name_of(&a)) };
+            let got = pv3(&p, &key).unwrap();
+            assert!(got.distance(want) < 1e-6, "{name}: {got:?} != {want:?}");
+        }
+    }
+
+    #[test]
+    fn non_xyz_rotation_models_are_rotation_active() {
+        let mut s = Scene::new();
+        run(&mut s, "polyCube -n a; setAttr a.rotateOrder 2; rotate 10 20 30;");
+        let (_, nodes) = parse(&export_fbx(&s, false)).unwrap();
+        let objs = nodes.iter().find(|n| n.name == "Objects").unwrap();
+        let p = objs.kids.iter().find(|o| o.name == "Model" && obj_name(o) == "a").unwrap().props70();
+        assert_eq!(pf(&p, "RotationOrder"), Some(4.0));
+        assert_eq!(pf(&p, "RotationActive"), Some(1.0));
+        assert!(pv3(&p, "Lcl Rotation").unwrap().distance(DVec3::new(10.0, 20.0, 30.0)) < 1e-9);
     }
 
     #[test]
