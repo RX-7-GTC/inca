@@ -810,6 +810,7 @@ pub fn window(app: &mut IncaApp, ctx: &egui::Context) {
     let (ts, te) = (app.s.time.start as i64, app.s.time.end as i64);
     let mut go = false;
     let mut stop = false;
+    let mut browse: Option<(bool, String)> = None;
     let _ = crate::windows::place_window(app, ctx, egui::Id::new("Playblast Options"), open, |app, fix| {
         let mut window = egui::Window::new("Playblast Options").open(&mut open).resizable(false).constrain(false);
         if let Some(p) = fix {
@@ -860,14 +861,7 @@ pub fn window(app: &mut IncaApp, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut o.path).hint_text(if video { "<project>/movies/playblast.webm" } else { "<project>/movies/playblast.####.png" }).desired_width(220.0));
                 if ui.button("Browse…").clicked() {
-                    let dialog = if video {
-                        rfd::FileDialog::new().add_filter("WebM Video", &["webm"]).set_file_name("playblast.webm")
-                    } else {
-                        rfd::FileDialog::new().add_filter("PNG Image", &["png"]).set_file_name("playblast.png")
-                    };
-                    if let Some(p) = dialog.save_file() {
-                        o.path = p.display().to_string();
-                    }
+                    browse = Some((video, o.path.clone()));
                 }
             });
             ui.end_row();
@@ -883,6 +877,27 @@ pub fn window(app: &mut IncaApp, ctx: &egui::Context) {
         });
     })
     });
+    if let Some((video, path)) = browse {
+        let (label, exts, name): (&'static str, &'static [&'static str], &'static str) = if video {
+            ("WebM Video", &["webm"], "playblast.webm")
+        } else {
+            ("PNG Image", &["png"], "playblast.png")
+        };
+        let start = Path::new(&path)
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| crate::project::default_dir(app, "movies"));
+        app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+            title: "Save Playblast",
+            confirm: "Save",
+            mode: crate::file_dialog::FileMode::Save,
+            filters: vec![crate::file_dialog::FileFilter { label, exts }],
+            start_dir: start,
+            file_name: name.into(),
+            on_pick: Box::new(|app, p| app.playblast.opts.path = p.display().to_string()),
+        });
+    }
     if go {
         start(app);
     }

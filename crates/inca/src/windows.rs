@@ -136,6 +136,7 @@ pub struct WinState {
     pub rv: crate::render_view::RvState,
     pub hs: crate::hypershade::HsState,
     pub cb: crate::content_browser::CbState,
+    pub file_dialog: crate::file_dialog::FileDialog,
 }
 
 impl WinState {
@@ -539,26 +540,16 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
             None => {}
         }
     }
-    if let Some(action) = app.panels.pending_scene.clone() {
+    if let Some(path) = app.panels.confirm_revert.clone() {
         let mut decided = None;
-        let detail = match &action {
-            crate::panels::PendingScene::New => "Creating a new scene will replace it.".to_string(),
-            crate::panels::PendingScene::Open(p) => format!(
-                "Opening \"{}\" will replace it.",
-                p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
-            ),
-        };
-        egui::Modal::new(egui::Id::new("scene_confirm")).show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.label(RichText::new("Save changes to the current scene?").strong());
-            ui.label(detail);
+        egui::Modal::new(egui::Id::new("revert_confirm")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.label(RichText::new("Revert to Saved").strong());
+            ui.label(format!("Discard changes and reload {}?", path));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
+                if ui.button("Revert").clicked() {
                     decided = Some(1);
-                }
-                if ui.button("Don't Save").clicked() {
-                    decided = Some(2);
                 }
                 if ui.button("Cancel").clicked() {
                     decided = Some(0);
@@ -567,17 +558,10 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
         });
         match decided {
             Some(1) => {
-                app.panels.pending_scene = None;
-                app.action("saveScene");
-                if !app.s.modified {
-                    perform_pending_scene(app, &action);
-                }
+                app.panels.confirm_revert = None;
+                app.open_path(std::path::Path::new(&path));
             }
-            Some(2) => {
-                app.panels.pending_scene = None;
-                perform_pending_scene(app, &action);
-            }
-            Some(_) => app.panels.pending_scene = None,
+            Some(_) => app.panels.confirm_revert = None,
             None => {}
         }
     }
@@ -637,6 +621,64 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
         }
     }
     floating(app, ctx);
+    crate::file_dialog::window(app, ctx);
+    if app.panels.pending_scene_save && !app.windows_state.file_dialog.is_open() {
+        app.panels.pending_scene_save = false;
+        if !app.s.modified {
+            if let Some(action) = app.panels.pending_scene.take() {
+                perform_pending_scene(app, &action);
+            }
+        }
+    }
+    if !app.panels.pending_scene_save {
+        if let Some(action) = app.panels.pending_scene.clone() {
+        let mut decided = None;
+        let detail = match &action {
+            crate::panels::PendingScene::New => "Creating a new scene will replace it.".to_string(),
+            crate::panels::PendingScene::Open(p) => format!(
+                "Opening \"{}\" will replace it.",
+                p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+            ),
+        };
+        egui::Modal::new(egui::Id::new("scene_confirm")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(RichText::new("Save changes to the current scene?").strong());
+            ui.label(detail);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    decided = Some(1);
+                }
+                if ui.button("Don't Save").clicked() {
+                    decided = Some(2);
+                }
+                if ui.button("Cancel").clicked() {
+                    decided = Some(0);
+                }
+            });
+        });
+        match decided {
+            Some(1) => {
+                if app.s.file.is_some() {
+                    app.action("saveScene");
+                    if !app.s.modified {
+                        app.panels.pending_scene = None;
+                        perform_pending_scene(app, &action);
+                    }
+                } else {
+                    app.panels.pending_scene_save = true;
+                    app.action("saveSceneAs");
+                }
+            }
+            Some(2) => {
+                app.panels.pending_scene = None;
+                perform_pending_scene(app, &action);
+            }
+            Some(_) => app.panels.pending_scene = None,
+            None => {}
+        }
+    }
+    }
 }
 
 /// Main panels undocked from the frame, shown as floating windows. Closing the window or
@@ -747,17 +789,35 @@ fn script_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
             }
         }
         if ui.button("Load...").clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Scripts", &["mel", "rhai", "txt"]).pick_file() {
-                if let Ok(t) = std::fs::read_to_string(&p) {
-                    app.script_lang_rhai = p.extension().is_some_and(|e| e == "rhai");
-                    app.script_text = t;
-                }
-            }
+            app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+                title: "Open Script",
+                confirm: "Open",
+                mode: crate::file_dialog::FileMode::Open,
+                filters: vec![crate::file_dialog::FileFilter { label: "Scripts", exts: &["mel", "rhai", "txt"] }],
+                start_dir: crate::project::default_dir(app, ""),
+                file_name: String::new(),
+                on_pick: Box::new(|app, p| {
+                    if let Ok(t) = std::fs::read_to_string(&p) {
+                        app.script_lang_rhai = p.extension().is_some_and(|e| e == "rhai");
+                        app.script_text = t;
+                    }
+                }),
+            });
         }
         if ui.button("Save...").clicked() {
-            if let Some(p) = rfd::FileDialog::new().set_file_name(if app.script_lang_rhai { "script.rhai" } else { "script.mel" }).save_file() {
-                let _ = std::fs::write(p, &app.script_text);
-            }
+            let text = app.script_text.clone();
+            let (name, exts) = if app.script_lang_rhai { ("script.rhai", &["rhai"][..]) } else { ("script.mel", &["mel"][..]) };
+            app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+                title: "Save Script",
+                confirm: "Save",
+                mode: crate::file_dialog::FileMode::Save,
+                filters: vec![crate::file_dialog::FileFilter { label: "Scripts", exts }],
+                start_dir: crate::project::default_dir(app, ""),
+                file_name: name.into(),
+                on_pick: Box::new(move |_app, p| {
+                    let _ = std::fs::write(&p, &text);
+                }),
+            });
         }
     });
     let h = ui.available_height();

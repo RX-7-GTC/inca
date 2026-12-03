@@ -7,6 +7,7 @@ mod app;
 mod component_editor;
 mod content_browser;
 mod edit_cmds;
+mod file_dialog;
 mod hypershade;
 mod hotkey_editor;
 mod hotkey_help;

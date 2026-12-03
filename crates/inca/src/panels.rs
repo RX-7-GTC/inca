@@ -516,6 +516,8 @@ pub struct PanelState {
     pub quit: bool,
     pub quit_confirm: bool,
     pub pending_scene: Option<PendingScene>,
+    pub pending_scene_save: bool,
+    pub confirm_revert: Option<String>,
     /// a channel drag is in progress (one undo step per drag)
     pub editing: bool,
     /// the channel row that owns the active edit gesture
@@ -5730,14 +5732,19 @@ fn anim_layer_export(app: &mut IncaApp, id: &str, branch: bool) {
     let Some(layer) = app.s.anim_layers.iter().find(|l| l.id == id) else { return };
     let stem: String = layer.name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' }).collect();
     let default = format!("{stem}.{}", inca_core::layer_io::LAYER_FILE_EXT);
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("Inca Animation Layer", &[inca_core::layer_io::LAYER_FILE_EXT, "json"])
-        .set_file_name(default)
-        .save_file()
-    else {
-        return;
-    };
-    let mut path = path;
+    let id = id.to_string();
+    app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+        title: "Export Animation Layer",
+        confirm: "Export",
+        mode: crate::file_dialog::FileMode::Save,
+        filters: vec![crate::file_dialog::FileFilter { label: "Inca Animation Layer", exts: &[inca_core::layer_io::LAYER_FILE_EXT, "json"] }],
+        start_dir: crate::project::default_dir(app, ""),
+        file_name: default,
+        on_pick: Box::new(move |app, path| anim_layer_export_to(app, &id, branch, path)),
+    });
+}
+
+fn anim_layer_export_to(app: &mut IncaApp, id: &str, branch: bool, mut path: std::path::PathBuf) {
     if path.extension().is_none() {
         path.set_extension(inca_core::layer_io::LAYER_FILE_EXT);
     }
@@ -5754,12 +5761,18 @@ fn anim_layer_export(app: &mut IncaApp, id: &str, branch: bool) {
 }
 
 fn anim_layer_import(app: &mut IncaApp) {
-    let Some(path) = rfd::FileDialog::new()
-        .add_filter("Inca Animation Layer", &[inca_core::layer_io::LAYER_FILE_EXT, "json"])
-        .pick_file()
-    else {
-        return;
-    };
+    app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+        title: "Import Animation Layer",
+        confirm: "Import",
+        mode: crate::file_dialog::FileMode::Open,
+        filters: vec![crate::file_dialog::FileFilter { label: "Inca Animation Layer", exts: &[inca_core::layer_io::LAYER_FILE_EXT, "json"] }],
+        start_dir: crate::project::default_dir(app, ""),
+        file_name: String::new(),
+        on_pick: Box::new(anim_layer_import_from),
+    });
+}
+
+fn anim_layer_import_from(app: &mut IncaApp, path: std::path::PathBuf) {
     match inca_core::layer_io::import_file(&mut app.s, &path) {
         Ok(report) => {
             app.panels.anim_layer_sel = report.root.iter().cloned().collect();
@@ -7432,29 +7445,39 @@ pub fn attr_map_editor(app: &mut IncaApp, ui: &mut egui::Ui, r: &NodeRef, keys: 
                     let edited = ui.allocate_ui_with_layout(egui::vec2(152.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let edited = ui.text_edit_singleline(&mut s).changed();
                         if file_field && ui.small_button("...").on_hover_text("Browse").clicked() {
-                            let filters: &[&str] = if k == "textureFile" {
+                            let filters: &'static [&'static str] = if k == "textureFile" {
                                 &["hdr", "exr", "png", "jpg", "jpeg"]
                             } else {
                                 &["png", "jpg", "jpeg", "bmp", "tga", "tif", "tiff", "exr", "hdr", "webp", "gif"]
                             };
-                            let mut dlg = rfd::FileDialog::new().add_filter("HDR / Images", filters);
+                            let mut start = crate::project::default_dir(app, "sourceimages");
                             if let Some(proj) = app.s.project.as_deref() {
                                 // the JS file field starts in <project>/sourceimages
                                 let src = std::path::Path::new(proj).join("sourceimages");
-                                dlg = dlg.set_directory(if src.is_dir() { src } else { std::path::PathBuf::from(proj) });
+                                start = if src.is_dir() { src } else { std::path::PathBuf::from(proj) };
                             }
-                            if let Some(p) = dlg.pick_file() {
-                                let mut v = p.to_string_lossy().replace('\\', "/");
-                                if let Some(proj) = app.s.project.as_deref() {
-                                    let pr = proj.replace('\\', "/");
-                                    if let Some(rest) = v.strip_prefix(&(pr + "/")) {
-                                        v = rest.to_string();
+                            let node = r.clone();
+                            let attr = k.clone();
+                            let project = app.s.project.clone();
+                            app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+                                title: "Choose Image",
+                                confirm: "Open",
+                                mode: crate::file_dialog::FileMode::Open,
+                                filters: vec![crate::file_dialog::FileFilter { label: "HDR / Images", exts: filters }],
+                                start_dir: start,
+                                file_name: String::new(),
+                                on_pick: Box::new(move |app, p| {
+                                    let mut v = p.to_string_lossy().replace('\\', "/");
+                                    if let Some(proj) = &project {
+                                        let pr = proj.replace('\\', "/");
+                                        if let Some(rest) = v.strip_prefix(&(pr + "/")) {
+                                            v = rest.to_string();
+                                        }
                                     }
-                                }
-                                app.s.checkpoint(&format!("set {k}"));
-                                app.s.set_attr(r, k, json!(v.clone()));
-                                s = v;
-                            }
+                                    app.s.checkpoint(&format!("set {attr}"));
+                                    app.s.set_attr(&node, &attr, json!(v));
+                                }),
+                            });
                         }
                         edited
                     }).inner;
@@ -8512,9 +8535,22 @@ fn ae_body(app: &mut IncaApp, ui: &mut egui::Ui, tabs: &[(String, NodeRef)], tab
             let ty = app.s.texture(tid).map(|t| t.ty).unwrap_or_default();
             texture_fields_editor(app, ui, tid, &ty);
             if ty == "file" && ui.button("Browse image...").clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "hdr"]).pick_file() {
-                    app.s.set_attr(&NodeRef::Texture(tid.clone()), "fileTextureName", json!(p.to_string_lossy()));
+                let mut start = crate::project::default_dir(app, "sourceimages");
+                if !start.is_dir() {
+                    start = crate::project::default_dir(app, "");
                 }
+                let tid = tid.clone();
+                app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+                    title: "Choose Image",
+                    confirm: "Open",
+                    mode: crate::file_dialog::FileMode::Open,
+                    filters: vec![crate::file_dialog::FileFilter { label: "Images", exts: &["png", "jpg", "jpeg", "hdr"] }],
+                    start_dir: start,
+                    file_name: String::new(),
+                    on_pick: Box::new(move |app, p| {
+                        app.s.set_attr(&NodeRef::Texture(tid.clone()), "fileTextureName", json!(p.to_string_lossy()));
+                    }),
+                });
             }
         }
         NodeRef::Dependency(id) => dep_attrs_editor(app, ui, id),

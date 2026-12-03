@@ -1762,7 +1762,18 @@ fn known_keymap(map: Keymap, custom: &[String]) -> (Keymap, usize) {
 }
 
 fn import_keymap_file(app: &mut IncaApp) {
-    let Some(path) = rfd::FileDialog::new().add_filter("Inca hotkeys", &["json"]).pick_file() else { return };
+    app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+        title: "Import Hotkeys",
+        confirm: "Import",
+        mode: crate::file_dialog::FileMode::Open,
+        filters: vec![crate::file_dialog::FileFilter { label: "Inca hotkeys", exts: &["json"] }],
+        start_dir: crate::project::default_dir(app, ""),
+        file_name: String::new(),
+        on_pick: Box::new(import_keymap_from),
+    });
+}
+
+fn import_keymap_from(app: &mut IncaApp, path: std::path::PathBuf) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) => {
@@ -1815,7 +1826,6 @@ fn export_keymap_file(app: &mut IncaApp) {
     if file.is_empty() {
         file = "inca-hotkeys".into();
     }
-    let Some(path) = rfd::FileDialog::new().add_filter("Inca hotkeys", &["json"]).set_file_name(format!("{file}.json")).save_file() else { return };
     let json = match serde_json::to_string_pretty(&set) {
         Ok(json) => json,
         Err(e) => {
@@ -1823,10 +1833,19 @@ fn export_keymap_file(app: &mut IncaApp) {
             return;
         }
     };
-    match std::fs::write(&path, json) {
-        Ok(()) => app.hk.status = format!("Exported \"{}\".", set.name),
-        Err(e) => app.hk.status = format!("Export failed: {e}"),
-    }
+    let name = set.name.clone();
+    app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+        title: "Export Hotkeys",
+        confirm: "Export",
+        mode: crate::file_dialog::FileMode::Save,
+        filters: vec![crate::file_dialog::FileFilter { label: "Inca hotkeys", exts: &["json"] }],
+        start_dir: crate::project::default_dir(app, ""),
+        file_name: format!("{file}.json"),
+        on_pick: Box::new(move |app, path| match std::fs::write(&path, &json) {
+            Ok(()) => app.hk.status = format!("Exported \"{name}\"."),
+            Err(e) => app.hk.status = format!("Export failed: {e}"),
+        }),
+    });
 }
 
 fn paint_lock(painter: &egui::Painter, at: Pos2, color: Color32) {

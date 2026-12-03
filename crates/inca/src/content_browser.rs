@@ -508,7 +508,7 @@ impl CbState {
 
     /// Cached items of a directory. A missing listing is requested from the background worker
     /// and this returns what is cached (empty on the first visit) without touching the disk.
-    fn list_dir(&mut self, dir: &Path) -> Arc<Vec<Item>> {
+    pub(crate) fn list_dir(&mut self, dir: &Path) -> Arc<Vec<Item>> {
         self.ensure_listing(dir);
         self.listing.get(dir).map(|(_, items)| items.clone()).unwrap_or_default()
     }
@@ -525,7 +525,7 @@ impl CbState {
     }
 
     /// Take finished background directory scans.
-    fn poll_dirs(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll_dirs(&mut self, ctx: &egui::Context) {
         let mut done = vec![];
         let mut dead = false;
         if let Some(w) = &self.dir_worker {
@@ -557,6 +557,11 @@ impl CbState {
         if !self.dir_pending.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// Whether the background scan for this directory is still running.
+    pub(crate) fn dir_pending(&self, dir: &Path) -> bool {
+        self.dir_pending.contains(dir)
     }
 
     fn subdirs(&mut self, dir: &Path) -> Vec<PathBuf> {
@@ -727,7 +732,7 @@ pub fn file_kind(p: &Path) -> FileKind {
     }
 }
 
-fn icon_for(item: &Item) -> &'static str {
+pub(crate) fn icon_for(item: &Item) -> &'static str {
     match &item.target {
         Target::Folder(_) => "cbFolder",
         Target::Example(i) => match examples()[*i].kind {
@@ -1203,7 +1208,7 @@ fn initial_loc(app: &IncaApp, tab: CbTab) -> Loc {
     }
 }
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
@@ -1471,7 +1476,7 @@ fn tree_panel(app: &mut IncaApp, ui: &mut egui::Ui) {
 
 /// The drive roots, from the system's drive mask: no disk access, so a sleeping or
 /// disconnected network drive cannot stall the UI.
-fn drives() -> Vec<PathBuf> {
+pub(crate) fn drives() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         #[link(name = "kernel32")]
@@ -1902,7 +1907,7 @@ fn context_menu(app: &mut IncaApp, ui: &mut egui::Ui, item: &Item) {
     }
 }
 
-fn type_label(item: &Item) -> String {
+pub(crate) fn type_label(item: &Item) -> String {
     match &item.target {
         Target::Folder(_) => "Folder".into(),
         Target::Example(i) => match examples()[*i].kind {
@@ -1928,7 +1933,7 @@ pub fn fmt_size(b: u64) -> String {
     }
 }
 
-fn fmt_time(t: Option<SystemTime>) -> String {
+pub(crate) fn fmt_time(t: Option<SystemTime>) -> String {
     let Some(secs) = t.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64) else { return String::new() };
     // civil date from days since the epoch (UTC)
     let days = secs.div_euclid(86_400);

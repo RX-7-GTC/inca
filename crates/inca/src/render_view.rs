@@ -333,13 +333,20 @@ fn save_image(app: &mut IncaApp) {
     let fmt = output_format(app);
     let dir = crate::project::default_dir(app, "images");
     let _ = std::fs::create_dir_all(&dir);
-    let filter = if fmt == "jpg" { ("JPEG Image", "jpg") } else { ("PNG Image", "png") };
-    if let Some(p) = rfd::FileDialog::new().add_filter(filter.0, &[filter.1]).set_directory(&dir).set_file_name(format!("{name}.{fmt}")).save_file() {
-        match save_pixels(&px, size, &p, fmt, jpg_quality(app)) {
+    let (label, exts): (&'static str, &'static [&'static str]) = if fmt == "jpg" { ("JPEG Image", &["jpg"]) } else { ("PNG Image", &["png"]) };
+    let quality = jpg_quality(app);
+    app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+        title: "Save Image",
+        confirm: "Save",
+        mode: crate::file_dialog::FileMode::Save,
+        filters: vec![crate::file_dialog::FileFilter { label, exts }],
+        start_dir: dir.clone(),
+        file_name: format!("{name}.{fmt}"),
+        on_pick: Box::new(move |app, p| match save_pixels(&px, size, &p, &fmt, quality) {
             Ok(_) => app.last_result = format!("// Result: {}", p.display()),
             Err(e) => app.s.msg(inca_core::scene::MsgKind::Error, format!("// Error: Could not save image: {e}")),
-        }
-    }
+        }),
+    });
 }
 
 // ---------------------------------------------------------------- Render Sequence

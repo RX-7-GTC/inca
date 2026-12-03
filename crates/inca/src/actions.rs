@@ -733,39 +733,22 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
                 new_scene(app);
             }
         }
-        "openScene" => {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Scenes", &["inca", "ma", "mb", "fbx"]).add_filter("Inca scene", &["inca"]).add_filter("Maya ASCII", &["ma"]).add_filter("FBX", &["fbx"]).set_directory(crate::project::default_dir(app, "scenes")).pick_file() {
-                open_scene_with_confirm(app, p);
-            }
-        }
+        "openScene" => crate::file_dialog::request_open_scene(app),
         "saveScene" if app.prefs.incremental_save && app.s.file.is_some() => crate::project::increment_and_save(app),
-        "saveScene" | "saveSceneAs" => {
-            let path = if id == "saveScene" { app.s.file.clone() } else { None };
-            let path = path.or_else(|| rfd::FileDialog::new().add_filter("Inca scene", &["inca"]).set_directory(crate::project::default_dir(app, "scenes")).set_file_name("untitled.inca").save_file());
-            if let Some(p) = path {
-                crate::project::save_to(app, &p);
+        "saveScene" => {
+            if let Some(p) = app.s.file.clone() {
+                crate::project::save_to(app, std::path::Path::new(&p));
+            } else {
+                crate::file_dialog::request_save_scene(app);
             }
         }
+        "saveSceneAs" => crate::file_dialog::request_save_scene(app),
         "incrementAndSave" => crate::project::increment_and_save(app),
         "revertScene" => crate::project::revert(app),
         "projectWindow" => crate::project::open_project_window(app),
-        "setProject" => {
-            let start = app.s.project.clone().map(std::path::PathBuf::from).unwrap_or_else(|| crate::project::default_dir(app, ""));
-            if let Some(d) = rfd::FileDialog::new().set_title("Set Project").set_directory(start).pick_folder() {
-                crate::project::set_project(app, &d.display().to_string(), false);
-            }
-        }
-        "importFile" => {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Scenes, models and layers", inca_core::io::IMPORT_EXTS).pick_file() {
-                let _ = app.run_mel("import", &format!("file -i \"{}\";", p.display().to_string().replace('\\', "/")));
-            }
-        }
-        "exportAll" | "exportSelection" => {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Export", inca_core::io::EXPORT_EXTS).set_file_name("export.obj").save_file() {
-                let flag = if id == "exportAll" { "-ea" } else { "-es" };
-                let _ = app.exec_mel(&format!("file {flag} \"{}\";", p.display().to_string().replace('\\', "/")), true);
-            }
-        }
+        "setProject" => crate::file_dialog::request_set_project(app),
+        "importFile" => crate::file_dialog::request_import(app),
+        "exportAll" | "exportSelection" => crate::file_dialog::request_export(app, id == "exportSelection"),
         "quit" => {
             if app.prefs.confirm_quit && app.s.modified {
                 app.panels.quit_confirm = true;

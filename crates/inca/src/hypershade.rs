@@ -1934,6 +1934,14 @@ fn menu_row(app: &mut IncaApp, ui: &mut egui::Ui, enabled: bool, label: &str) ->
     }
 }
 
+fn import_texture_file(app: &mut IncaApp, p: std::path::PathBuf) {
+    app.s.checkpoint("import texture");
+    let tid = app.s.create_texture("file", None);
+    app.s.set_attr(&NodeRef::Texture(tid.clone()), "fileTextureName", json!(p.to_string_lossy()));
+    place_new_node(app, &tid, None);
+    app.windows_state.hs_selected = Some(tid);
+}
+
 pub fn window(app: &mut IncaApp, ui: &mut egui::Ui) {
     app.windows_state.hs.window_rect = Some(ui.max_rect());
     // ---- menu bar
@@ -1946,13 +1954,19 @@ pub fn window(app: &mut IncaApp, ui: &mut egui::Ui) {
         |app, ui, title| match title {
             "File" => {
                 if menu_row(app, ui, true, "Import Texture File...") {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "hdr"]).pick_file() {
-                        app.s.checkpoint("import texture");
-                        let tid = app.s.create_texture("file", None);
-                        app.s.set_attr(&NodeRef::Texture(tid.clone()), "fileTextureName", json!(p.to_string_lossy()));
-                        place_new_node(app, &tid, None);
-                        app.windows_state.hs_selected = Some(tid);
+                    let mut start = crate::project::default_dir(app, "sourceimages");
+                    if !start.is_dir() {
+                        start = crate::project::default_dir(app, "");
                     }
+                    app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+                        title: "Import Texture File",
+                        confirm: "Import",
+                        mode: crate::file_dialog::FileMode::Open,
+                        filters: vec![crate::file_dialog::FileFilter { label: "Images", exts: &["png", "jpg", "jpeg", "hdr"] }],
+                        start_dir: start,
+                        file_name: String::new(),
+                        on_pick: Box::new(import_texture_file),
+                    });
                 }
                 ui.separator();
                 if menu_row(app, ui, true, "Close") {
@@ -2884,9 +2898,22 @@ fn properties(app: &mut IncaApp, ui: &mut egui::Ui) {
     } else if let Some(t) = app.s.texture(&id) {
         crate::panels::texture_fields_editor(app, ui, &id, &t.ty);
         if t.ty == "file" && ui.button("Browse image...").clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "hdr"]).pick_file() {
-                app.s.set_attr(&NodeRef::Texture(id.clone()), "fileTextureName", json!(p.to_string_lossy()));
+            let mut start = crate::project::default_dir(app, "sourceimages");
+            if !start.is_dir() {
+                start = crate::project::default_dir(app, "");
             }
+            let tid = id.clone();
+            app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+                title: "Choose Image",
+                confirm: "Open",
+                mode: crate::file_dialog::FileMode::Open,
+                filters: vec![crate::file_dialog::FileFilter { label: "Images", exts: &["png", "jpg", "jpeg", "hdr"] }],
+                start_dir: start,
+                file_name: String::new(),
+                on_pick: Box::new(move |app, p| {
+                    app.s.set_attr(&NodeRef::Texture(tid.clone()), "fileTextureName", json!(p.to_string_lossy()));
+                }),
+            });
         }
         if ui.button("Delete").clicked() {
             app.s.checkpoint("delete texture");
