@@ -58,10 +58,10 @@ pub fn increment_and_save(app: &mut IncaApp) {
 
 pub fn revert(app: &mut IncaApp) {
     let Some(f) = app.s.file.clone() else { return };
-    let ok = app.test.is_some()
-        || rfd::MessageDialog::new().set_title("Revert").set_description(format!("Discard changes and reload {}?", f.display())).set_buttons(rfd::MessageButtons::OkCancel).show() == rfd::MessageDialogResult::Ok;
-    if ok {
+    if app.test.is_some() {
         app.open_path(&f);
+    } else {
+        app.panels.confirm_revert = Some(f.display().to_string());
     }
 }
 
@@ -117,11 +117,20 @@ pub fn open_project_window(app: &mut IncaApp) {
 }
 
 pub fn project_window(app: &mut IncaApp, ctx: &egui::Context) {
-    let Some(w) = app.project_win.as_mut() else { return };
+    if app.project_win.is_none() {
+        return;
+    }
     let mut open = true;
     let mut accept = false;
     let mut cancel = false;
-    egui::Window::new("Project Window").open(&mut open).default_size([560.0, 520.0]).show(ctx, |ui| {
+    let mut browse = false;
+    let _ = crate::windows::place_window(app, ctx, egui::Id::new("Project Window"), open, |app, fix| {
+        let mut window = egui::Window::new("Project Window").open(&mut open).default_size([560.0, 520.0]).constrain(false);
+        if let Some(p) = fix {
+            window = window.fixed_pos(p);
+        }
+        window.show(ctx, |ui| {
+        let Some(w) = app.project_win.as_mut() else { return; };
         egui::Grid::new("pw").num_columns(2).show(ui, |ui| {
             ui.label("Current Project:");
             ui.add(egui::TextEdit::singleline(&mut w.name).desired_width(320.0));
@@ -130,9 +139,7 @@ pub fn project_window(app: &mut IncaApp, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut w.location).desired_width(290.0));
                 if ui.button("Browse").clicked() {
-                    if let Some(d) = rfd::FileDialog::new().set_directory(&w.location).pick_folder() {
-                        w.location = d.display().to_string();
-                    }
+                    browse = true;
                 }
             });
             ui.end_row();
@@ -153,14 +160,38 @@ pub fn project_window(app: &mut IncaApp, ctx: &egui::Context) {
             accept = ui.button("Accept").clicked();
             cancel = ui.button("Cancel").clicked();
         });
+        })
     });
+    if browse {
+        let start = app
+            .project_win
+            .as_ref()
+            .map(|w| PathBuf::from(&w.location))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| crate::project::default_dir(app, ""));
+        app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+            title: "Set Project Location",
+            confirm: "Select",
+            mode: crate::file_dialog::FileMode::Folder,
+            filters: vec![],
+            start_dir: start,
+            file_name: String::new(),
+            on_pick: Box::new(|app, p| {
+                if let Some(w) = app.project_win.as_mut() {
+                    w.location = p.display().to_string();
+                }
+            }),
+        });
+    }
     if accept {
-        let name = if w.name.trim().is_empty() { "new_project".to_string() } else { w.name.trim().to_string() };
-        let dirs: Vec<&str> = PROJECT_DIRS.iter().zip(&w.dirs).filter(|(_, on)| **on).map(|(d, _)| *d).collect();
-        let root = PathBuf::from(&w.location);
-        match create_project(&root, &name, &dirs) {
-            Ok(p) => set_project(app, &p.display().to_string(), false),
-            Err(e) => app.last_result = format!("// Error: could not create the project: {e}"),
+        if let Some(w) = app.project_win.as_ref() {
+            let name = if w.name.trim().is_empty() { "new_project".to_string() } else { w.name.trim().to_string() };
+            let dirs: Vec<&str> = PROJECT_DIRS.iter().zip(&w.dirs).filter(|(_, on)| **on).map(|(d, _)| *d).collect();
+            let root = PathBuf::from(&w.location);
+            match create_project(&root, &name, &dirs) {
+                Ok(p) => set_project(app, &p.display().to_string(), false),
+                Err(e) => app.last_result = format!("// Error: could not create the project: {e}"),
+            }
         }
     }
     if accept || cancel || !open {
