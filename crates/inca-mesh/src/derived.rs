@@ -236,8 +236,7 @@ fn corner_normal(m: &Mesh, unit: &[DVec3], sharp: Option<&[Sharp]>, cos_soft: f6
     // [previous neighbour, next neighbour]: (edge to it, its vertex)
     for (mut e, mut via) in [(m.edge(p), m.tail(p)), (m.edge(h), m.tail(m.next(h)))] {
         let mut cur = f0;
-        loop {
-            let Some(g) = other_face(m, e, cur) else { break };
+        while let Some(g) = other_face(m, e, cur) {
             if seen.contains(g.0) {
                 break;
             }
