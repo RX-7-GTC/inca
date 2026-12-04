@@ -4,12 +4,13 @@
 //! MotionBuilder, Blender, Unity and Unreal all read. Covered: the transform hierarchy (with
 //! pre-rotations as joint orients), meshes with UVs, normals and per-face materials, Lambert /
 //! Phong materials with file textures, skeletons (LimbNodes), skin clusters with their weights and
-//! bind pose, cameras, lights, and translate / rotate / scale / visibility animation.
+//! bind pose, cameras, lights, translate / rotate / scale / visibility animation, and point /
+//! orient / scale / parent / aim constraints.
 
 use crate::math::{euler_deg_from_quat, quat_from_euler_deg};
 use crate::mesh::PolyMesh;
 use crate::params::Params;
-use crate::scene::{CamShape, Id, NodeRef, Scene, Shape};
+use crate::scene::{CamShape, Constraint, Id, NodeRef, Scene, Shape};
 use glam::{DMat4, DVec2, DVec3};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -940,19 +941,174 @@ pub fn import_fbx(s: &mut Scene, bytes: &[u8], dir: Option<&Path>, file_stem: &s
     }
 
     // a file that isn't Y-up goes under a group that turns it upright
-    if to_yup.abs_diff_eq(DMat4::IDENTITY, 1e-9) || made.is_empty() {
-        s.apply_anim();
-        s.touch();
-        return Ok(made);
-    }
-    let g = s.create_group(&format!("{file_stem}_yUp"), None);
-    for m in &made {
-        s.reparent(m, Some(&g), None);
-    }
-    s.set_local_matrix(&g, to_yup);
+    let out = if to_yup.abs_diff_eq(DMat4::IDENTITY, 1e-9) || made.is_empty() {
+        made
+    } else {
+        let g = s.create_group(&format!("{file_stem}_yUp"), None);
+        for m in &made {
+            s.reparent(m, Some(&g), None);
+        }
+        s.set_local_matrix(&g, to_yup);
+        vec![g]
+    };
+    // after the Z-up fix and before the keys: the offsets are measured on the pose the file was
+    // saved in, which writers save with the constraints applied
+    import_constraints(s, objects, &obj, &conns, &dag);
+    // (evaluates the constraints too)
     s.apply_anim();
     s.touch();
-    Ok(vec![g])
+    Ok(out)
+}
+
+/// FBX constraint types Inca rebuilds, by their `Type`.
+const CONSTRAINT_TYPES: [(&str, &str); 5] = [("point", "Position From Positions"), ("orient", "Rotation From Rotations"), ("scale", "Scale From Scales"), ("parent", "Parent-Child"), ("aim", "Aim")];
+
+/// The constraints in an FBX file, rebuilt as Inca constraints between the imported models.
+///
+/// Each source's `<name>.Weight` is read, but Inca constraints weigh their targets equally, so
+/// unequal weights, partial axes, an inactive constraint or an aim world-up object are imported
+/// approximately and reported, as are animated weights. The offsets are measured on the saved pose,
+/// not read from the file. Single Chain IK and other types are skipped. The caller evaluates the
+/// new constraints.
+fn import_constraints(s: &mut Scene, objects: &FNode, obj: &HashMap<i64, &FNode>, conns: &[(String, i64, i64, String)], dag: &HashMap<i64, Id>) {
+    let (mut skipped, mut approx, mut made) = (vec![], vec![], vec![]);
+    for o in objects.kids.iter().filter(|o| o.name == "Constraint") {
+        let Some(cid) = o.id() else { continue };
+        let fname = obj_name(o);
+        let ty = o.str_of("Type").unwrap_or_else(|| subtype(o));
+        let Some(kind) = CONSTRAINT_TYPES.iter().find(|(_, t)| *t == ty).map(|(k, _)| *k) else {
+            skipped.push(format!("{fname} ({ty})"));
+            continue;
+        };
+        // model -> constraint links (only Models are in `dag`); the property says the role
+        let links: Vec<(i64, &str)> = conns.iter().filter(|c| c.0 == "OP" && c.2 == cid).map(|c| (c.1, c.3.as_str())).collect();
+        let class = |m: i64| obj.get(&m).map(|x| x.name.as_str()).unwrap_or("");
+        let driven = links.iter().find(|l| matches!(l.1, "Constrained Object" | "Constrained object (Child)")).and_then(|l| dag.get(&l.0)).cloned();
+        let sources: Vec<i64> = links.iter().filter(|l| matches!(l.1, "Source" | "Source (Parent)" | "Aim At Object")).map(|l| l.0).collect();
+        let (Some(driven), true) = (driven, !sources.is_empty() && sources.iter().all(|m| dag.contains_key(m))) else {
+            skipped.push(format!("{fname} ({ty}: its objects aren't in the file)"));
+            continue;
+        };
+        let p = o.props70();
+        // missing properties take the class defaults (Maya writes only the ones that differ)
+        let flag = |k: &str, d: bool| pf(&p, k).map(|v| v != 0.0).unwrap_or(d);
+        let mut ws: Vec<(Id, f64)> = sources.iter().map(|m| (dag[m].clone(), pf(&p, &format!("{}.Weight", obj.get(m).map(|x| obj_name(x)).unwrap_or_default())).unwrap_or(100.0) / 100.0)).collect();
+        let mut notes: Vec<&str> = vec![];
+        if links.iter().any(|l| class(l.0) == "AnimationCurveNode") {
+            notes.push("animated weights or offsets");
+        }
+        if kind == "parent" && ws.iter().all(|w| w.1 <= 0.0) {
+            ws.clear();
+        } else if kind == "parent" {
+            // Inca follows the first source only: put the strongest first
+            ws.sort_by(|a, b| b.1.total_cmp(&a.1));
+            if ws.len() > 1 && ws[1].1 > 0.0 {
+                notes.push("blends several parents");
+            }
+        } else {
+            ws.retain(|w| w.1 > 0.0);
+            if ws.iter().any(|w| (w.1 - ws[0].1).abs() > 1e-6) {
+                notes.push("unequal weights");
+            }
+        }
+        if ws.is_empty() {
+            skipped.push(format!("{fname} ({ty}: every source has zero weight)"));
+            continue;
+        }
+        if !flag("Active", true) {
+            notes.push("inactive");
+        }
+        if (pf(&p, "Weight").unwrap_or(100.0) - 100.0).abs() > 1e-6 {
+            notes.push("partial weight");
+        }
+        let axes: &[&str] = if kind == "parent" { &["AffectTranslation", "AffectRotation"] } else { &["Affect"] };
+        if axes.iter().any(|a| ["X", "Y", "Z"].iter().any(|x| !flag(&format!("{a}{x}"), true))) {
+            notes.push("partial axes");
+        }
+        let (mut aim, mut up) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        if kind == "aim" {
+            // the vectors are in the driven Model's frame, which for cameras and lights isn't Inca's
+            let to_inca = fbx_frame(s, &driven).inverse();
+            let axis = |k: &str, d: DVec3| to_inca.transform_vector3(pv3(&p, k).filter(|v| v.length() > 1e-9).unwrap_or(d)).to_array();
+            aim = axis("AimVector", DVec3::X);
+            up = axis("UpVector", DVec3::Y);
+            // Inca rolls the up axis toward world +Y: scene up (0), or a vector that is +Y
+            let wut = pf(&p, "WorldUpType").unwrap_or(0.0) as i64;
+            let wuv = pv3(&p, "WorldUpVector").unwrap_or(DVec3::Y).normalize_or(DVec3::Y);
+            if matches!(wut, 1 | 2) || (wut == 3 && wuv.distance(DVec3::Y) > 1e-6) {
+                notes.push("world-up object or vector");
+            } else if wut == 4 {
+                notes.push("no world up");
+            }
+            if pv3(&p, "RotationOffset").is_some_and(|r| r.length() > 1e-9) {
+                notes.push("rotation offset");
+            }
+        }
+        if !notes.is_empty() {
+            approx.push(format!("{fname} ({})", notes.join(", ")));
+        }
+        let targets: Vec<Id> = ws.into_iter().map(|w| w.0).collect();
+        let offset = constraint_offset(s, kind, &targets, &driven);
+        let name = s.unique_name(if fname.is_empty() { "fbxConstraint1" } else { &fname });
+        let id = s.new_id("c");
+        made.push(Constraint { id, name, kind: kind.into(), driven, targets, offset, aim, up });
+    }
+    // Inca evaluates constraints once, in list order: put each one after those that move the
+    // objects it reads or drives (files list them in any order)
+    let moves = |a: &Constraint, x: &str| a.driven == x || s.is_ancestor(&a.driven, x);
+    let after = |b: &Constraint, a: &Constraint| a.id != b.id && (moves(a, &b.driven) || b.targets.iter().any(|t| moves(a, t)));
+    let mut ordered: Vec<Constraint> = vec![];
+    while !made.is_empty() {
+        // the first one nothing else moves (or, in a cycle, the first one)
+        let i = (0..made.len()).find(|&i| !made.iter().any(|a| after(&made[i], a))).unwrap_or(0);
+        ordered.push(made.remove(i));
+    }
+    s.constraints.extend(ordered);
+    if !approx.is_empty() {
+        s.warn(format!("FBX: constraints imported approximately (Inca weighs targets equally on all axes): {}", approx.join("; ")));
+    }
+    if !skipped.is_empty() {
+        s.warn(format!("FBX: constraints not imported: {}", skipped.join("; ")));
+    }
+}
+
+/// The world matrix of a Model in FBX's convention: cameras and lights are turned (`shape_fix`).
+fn fbx_frame(s: &Scene, id: &str) -> DMat4 {
+    match s.node(id).map(|n| &n.shape) {
+        Some(Shape::Camera(_)) => shape_fix("camera"),
+        Some(Shape::Light(_)) => shape_fix("light"),
+        _ => DMat4::IDENTITY,
+    }
+}
+
+/// The maintained offset that keeps `driven` where it is under a constraint of `kind`, measured
+/// the way `Scene::eval_constraints` applies it (averaged over every target).
+fn constraint_offset(s: &Scene, kind: &str, targets: &[Id], driven: &str) -> Option<[f64; 16]> {
+    let tw: Vec<DMat4> = targets.iter().map(|t| s.world_matrix(t)).collect();
+    offset_between(kind, s.world_matrix(driven), &tw, s.world_pivot(driven), targets.iter().map(|t| s.world_pivot(t)).collect()).map(|m| m.to_cols_array())
+}
+
+/// `constraint_offset` from the world matrices and pivots of the driven object and its targets.
+fn offset_between(kind: &str, dw: DMat4, tw: &[DMat4], dpivot: DVec3, tpivots: Vec<DVec3>) -> Option<DMat4> {
+    let (ds, dq, _) = dw.to_scale_rotation_translation();
+    let n = tw.len().max(1) as f64;
+    Some(match kind {
+        "point" => DMat4::from_translation(dpivot - tpivots.iter().sum::<DVec3>() / n),
+        "orient" => {
+            let mut q = tw[0].to_scale_rotation_translation().1;
+            for (i, m) in tw.iter().enumerate().skip(1) {
+                q = q.slerp(m.to_scale_rotation_translation().1, 1.0 / (i as f64 + 1.0));
+            }
+            DMat4::from_quat(q.inverse() * dq)
+        }
+        "scale" => DMat4::from_scale(ds / (tw.iter().map(|m| m.to_scale_rotation_translation().0).sum::<DVec3>() / n).max(DVec3::splat(1e-9))),
+        "parent" => {
+            let (_, tq, _) = tw[0].to_scale_rotation_translation();
+            let t = tw[0].inverse().transform_point3(dw.w_axis.truncate());
+            DMat4::from_rotation_translation(tq.inverse() * dq, t)
+        }
+        _ => return None,
+    })
 }
 
 // ---------------------------------------------------------------- writing
@@ -1238,9 +1394,13 @@ pub fn export_fbx(s: &Scene, sel_only: bool) -> Vec<u8> {
             pd3("Lcl Scaling", "Lcl Scaling", "A", sc),
             pp("Visibility", "Visibility", "", "A", vec![Prop::F64(if nd.visible { 1.0 } else { 0.0 })]),
         ];
-        if jo != DVec3::ZERO {
+        if jo != DVec3::ZERO || ro != 0 {
+            // FBX only honours RotationOrder when RotationActive is set; without it Maya
+            // converts the local rotation to XYZ before importing.
             p70.push(pp("RotationActive", "bool", "", "", vec![Prop::I32(1)]));
-            p70.push(pd3("PreRotation", "Vector3D", "Vector", jo));
+            if jo != DVec3::ZERO {
+                p70.push(pd3("PreRotation", "Vector3D", "Vector", jo));
+            }
         }
         if p != DVec3::ZERO {
             p70.push(pd3("RotationPivot", "Vector3D", "Vector", p));
@@ -1378,6 +1538,74 @@ pub fn export_fbx(s: &Scene, sel_only: bool) -> Vec<u8> {
         let mut pose = FNode::new("Pose").p(Prop::I64(new_id())).p(oname("BindPose", "Pose")).p(st("BindPose")).kid(n1("Type", st("BindPose"))).kid(n1("Version", Prop::I32(100))).kid(n1("NbPoseNodes", Prop::I32(n as i32)));
         pose.kids.extend(pose_nodes);
         add(&mut objects, &mut counts, "Pose", pose);
+    }
+    // ---- constraints, when the driven object and every target are written (not pole vectors:
+    // FBX only has them inside Single Chain IK, which Inca's IK handles aren't exported as)
+    for c in &s.constraints {
+        let Some(&dm) = model_id.get(&c.driven) else { continue };
+        let Some(tms) = c.targets.iter().map(|t| model_id.get(t).copied()).collect::<Option<Vec<i64>>>().filter(|t| !t.is_empty()) else { continue };
+        let Some(&(_, ty)) = CONSTRAINT_TYPES.iter().find(|(k, _)| *k == c.kind) else { continue };
+        // measured on the pose being written, in the Models' frames (cameras and lights are turned)
+        let fw = |id: &str| s.world_matrix(id) * fbx_frame(s, id).inverse();
+        let (dw, tw): (DMat4, Vec<DMat4>) = (fw(&c.driven), c.targets.iter().map(|t| fw(t)).collect());
+        let off = offset_between(&c.kind, dw, &tw, s.world_pivot(&c.driven), c.targets.iter().map(|t| s.world_pivot(t)).collect()).unwrap_or(DMat4::IDENTITY);
+        let (os, oq, ot) = off.to_scale_rotation_translation();
+        // The offset is applied to the driven object, so its Euler order must match the driven
+        // object's rotate order. Maya reads these values in that order.
+        let order = s.node(&c.driven).map(|n| n.xf.ro.as_str()).unwrap_or("xyz");
+        let deg = |q: glam::DQuat| DVec3::from_array(euler_deg_from_quat(q, order));
+        let b = |name: &str, v: bool| pp(name, "bool", "", "", vec![Prop::I32(v as i32)]);
+        let obj_p = |name: &str| pp(name, "object", "", "", vec![]);
+        let (driven_p, source_p) = match c.kind.as_str() {
+            "parent" => ("Constrained object (Child)", "Source (Parent)"),
+            "aim" => ("Constrained Object", "Aim At Object"),
+            _ => ("Constrained Object", "Source"),
+        };
+        let mut p = vec![b("Active", true), b("Lock", false), pp("Weight", "Weight", "", "A", vec![Prop::F64(100.0)]), obj_p(driven_p), obj_p(source_p)];
+        match c.kind.as_str() {
+            "parent" => {
+                for a in ["Translation", "Rotation"] {
+                    p.extend(["X", "Y", "Z"].map(|x| b(&format!("Affect{a}{x}"), true)));
+                }
+                p.extend(["X", "Y", "Z"].map(|x| b(&format!("AffectScaling{x}"), false)));
+            }
+            _ => p.extend(["X", "Y", "Z"].map(|x| b(&format!("Affect{x}"), true))),
+        }
+        match c.kind.as_str() {
+            "point" => p.push(pd3("Translation", "Vector", "A", ot)),
+            "orient" => p.push(pd3("Rotation", "Vector", "A", deg(oq))),
+            "scale" => p.push(pd3("Scaling", "Vector", "A", os)),
+            "aim" => {
+                p.push(obj_p("World Up Object"));
+                // scene up: Inca rolls the up axis toward world +Y
+                p.push(pp("WorldUpType", "enum", "", "", vec![Prop::I32(0)]));
+                p.push(pd3("RotationOffset", "Vector", "A", DVec3::ZERO));
+                p.push(pd3("WorldUpVector", "Vector", "A", DVec3::Y));
+                let to_fbx = fbx_frame(s, &c.driven);
+                p.push(pd3("UpVector", "Vector", "A", to_fbx.transform_vector3(DVec3::from_array(c.up))));
+                p.push(pd3("AimVector", "Vector", "A", to_fbx.transform_vector3(DVec3::from_array(c.aim))));
+            }
+            _ => {}
+        }
+        for (i, tid) in c.targets.iter().enumerate() {
+            let tn = &s.node(tid).unwrap().name;
+            // Inca's parent constraint follows its first target only
+            let w = if c.kind == "parent" && i > 0 { 0.0 } else { 100.0 };
+            p.push(pp(&format!("{tn}.Weight"), "Number", "", "A", vec![Prop::F64(w)]));
+            if c.kind == "parent" {
+                // the driven object in the source's space; the rotation without the source's
+                // (possibly non-uniform) scale, as Maya writes it
+                let rot = |m: DMat4| m.to_scale_rotation_translation().1;
+                p.push(pd3(&format!("{tn}.Offset T"), "Translation", "A", tw[i].inverse().transform_point3(dw.w_axis.truncate())));
+                p.push(pd3(&format!("{tn}.Offset R"), "Translation", "A", deg(rot(tw[i]).inverse() * rot(dw))));
+            }
+        }
+        let cid = new_id();
+        add(&mut objects, &mut counts, "Constraint", FNode::new("Constraint").p(Prop::I64(cid)).p(oname(&c.name, "Constraint")).p(st(ty)).kid(n1("Type", st(ty))).kid(n1("MultiLayer", Prop::I32(0))).kid(props70(p)));
+        conns.push(conn("OP", dm, cid, Some(driven_p)));
+        for tm in tms {
+            conns.push(conn("OP", tm, cid, Some(source_p)));
+        }
     }
     // ---- animation
     let fps = s.time.fps.max(1.0);
@@ -1569,6 +1797,388 @@ mod tests {
         assert!(moved.v.iter().zip(&pb.v).any(|(p, q)| p.distance(*q) > 0.1));
     }
 
+    fn settle(s: &mut Scene) {
+        let m = s.eval_constraints();
+        s.refresh_many(&m);
+    }
+
+    /// Two targets and one driven object per constraint kind.
+    const CONSTRAINED: &str = "spaceLocator -n a; move 5 1 0; rotate 10 0 0; scale 1 2 1; spaceLocator -n b; move -2 3 1; rotate 0 30 0;
+        polyCube -n pc; move 1 1 1; select -r a b pc; pointConstraint -mo;
+        polyCube -n oc; rotate 5 15 25; select -r a b oc; orientConstraint -mo;
+        polyCube -n sc; scale 1 3 1; select -r a b sc; scaleConstraint -mo;
+        polyCube -n prc; move 0 4 0; rotate 0 0 20; select -r a b prc; parentConstraint -mo;
+        polyCube -n ac; move 0 0 6; select -r a b ac; aimConstraint -aim 0 0 1;";
+
+    #[test]
+    fn constraints_round_trip() {
+        let mut s = Scene::new();
+        run(&mut s, CONSTRAINED);
+        settle(&mut s);
+        let bytes = export_fbx(&s, false);
+        let mut t = Scene::new();
+        import_fbx(&mut t, &bytes, None, "x").unwrap();
+        assert_eq!(t.constraints.len(), 5);
+        for c in &s.constraints {
+            let d = t.constraints.iter().find(|d| t.name_of(&d.driven) == s.name_of(&c.driven)).expect("constraint");
+            assert_eq!((d.kind.as_str(), d.name.as_str()), (c.kind.as_str(), c.name.as_str()));
+            assert_eq!(d.targets.iter().map(|x| t.name_of(x)).collect::<Vec<_>>(), c.targets.iter().map(|x| s.name_of(x)).collect::<Vec<_>>());
+            assert_eq!((d.aim, d.up), (c.aim, c.up));
+            let (o1, o2) = (c.offset.unwrap_or(DMat4::IDENTITY.to_cols_array()), d.offset.unwrap_or(DMat4::IDENTITY.to_cols_array()));
+            assert!(o1.iter().zip(o2).all(|(x, y)| (x - y).abs() < 1e-6), "{}: {o1:?} {o2:?}", c.kind);
+        }
+        // the imported constraints keep driving: move and scale the targets in both scenes
+        for sc in [&mut s, &mut t] {
+            run(sc, "move -r 1 -2 3 a; rotate -r 0 40 10 b; scale -r 1 1 2 b; scale -r 2 1 1 a;");
+            settle(sc);
+        }
+        for n in ["pc", "oc", "sc", "prc", "ac"] {
+            let (m1, m2) = (s.world_matrix(&s.find(n).unwrap()), t.world_matrix(&t.find(n).unwrap()));
+            assert!(m1.abs_diff_eq(m2, 1e-6), "{n}: {m1} {m2}");
+        }
+        assert!(t.msgs.iter().all(|m| !m.1.contains("constraints")), "{:?}", t.msgs);
+    }
+
+    #[test]
+    fn parent_constraint_keeps_the_driven_objects_scale() {
+        let mut s = Scene::new();
+        run(&mut s, "polyCube -n a; move 5 1 0; rotate 10 20 30; scale 1 2 1; polyCube -n c; move 0 4 0; rotate 5 15 25; select -r a c; parentConstraint -mo; scale 2 1 1 a;");
+        settle(&mut s);
+        let c = s.find("c").unwrap();
+        let got = s.world_matrix(&c);
+        let want = DMat4::from_cols_array(&[
+            0.875426098065593, 0.4082178936767348, -0.25881904510252074, 0.0,
+            -0.4005659738378925, 0.9123922516650138, 0.0841859828293693, 0.0,
+            0.2705107159225886, 0.029975496389152874, 0.9622501868990582, 0.0,
+            -1.0943423894496682, 0.609128449478104, 0.5136764393291693, 1.0,
+        ]);
+        assert!(got.abs_diff_eq(want, 1e-9), "{got}");
+        assert!(got.to_scale_rotation_translation().0.abs_diff_eq(DVec3::ONE, 1e-9));
+    }
+
+    #[test]
+    fn parent_constraint_snap_keeps_the_driven_objects_scale() {
+        let mut s = Scene::new();
+        run(&mut s, "spaceLocator -n a; move 5 1 0; rotate 10 20 30; polyCube -n c; move 10 0 0; scale 2 2 2; select -r a c; parentConstraint;");
+        settle(&mut s);
+        let a = s.find("a").unwrap();
+        let c = s.find("c").unwrap();
+        let (_, aq, at) = s.world_matrix(&a).to_scale_rotation_translation();
+        let (cs, cq, ct) = s.world_matrix(&c).to_scale_rotation_translation();
+        assert!(ct.distance(at) < 1e-9, "{ct:?} != {at:?}");
+        assert!(cq.dot(aq).abs() > 1.0 - 1e-9);
+        assert!(cs.abs_diff_eq(DVec3::splat(2.0), 1e-9), "{cs:?}");
+    }
+
+    #[test]
+    fn orient_and_parent_offsets_use_the_driven_rotate_order() {
+        for (name, cmd) in [
+            ("oc_orientConstraint1", "polyCube -n oc; setAttr oc.rotateOrder 2; move -5 0 0; rotate 5 15 25; select -r a oc; orientConstraint -mo;"),
+            ("prc_parentConstraint1", "polyCube -n prc; setAttr prc.rotateOrder 2; move 0 4 0; rotate 5 15 25; select -r a prc; parentConstraint -mo;"),
+        ] {
+            let mut s = Scene::new();
+            run(&mut s, &format!("spaceLocator -n a; rotate 10 20 30; {cmd}"));
+            let (_, nodes) = parse(&export_fbx(&s, false)).unwrap();
+            let objs = nodes.iter().find(|n| n.name == "Objects").unwrap();
+            let p = objs.kids.iter().find(|o| o.name == "Constraint" && obj_name(o) == name).unwrap().props70();
+            let a = s.find("a").unwrap();
+            let driven = s.find(if name.starts_with("oc_") { "oc" } else { "prc" }).unwrap();
+            let q = s.world_matrix(&a).to_scale_rotation_translation().1.inverse() * s.world_matrix(&driven).to_scale_rotation_translation().1;
+            let want = DVec3::from_array(euler_deg_from_quat(q, "zxy"));
+            let key = if name.starts_with("oc_") { "Rotation".to_string() } else { format!("{}.Offset R", s.name_of(&a)) };
+            let got = pv3(&p, &key).unwrap();
+            assert!(got.distance(want) < 1e-6, "{name}: {got:?} != {want:?}");
+        }
+    }
+
+    #[test]
+    fn non_xyz_rotation_models_are_rotation_active() {
+        let mut s = Scene::new();
+        run(&mut s, "polyCube -n a; setAttr a.rotateOrder 2; rotate 10 20 30;");
+        let (_, nodes) = parse(&export_fbx(&s, false)).unwrap();
+        let objs = nodes.iter().find(|n| n.name == "Objects").unwrap();
+        let p = objs.kids.iter().find(|o| o.name == "Model" && obj_name(o) == "a").unwrap().props70();
+        assert_eq!(pf(&p, "RotationOrder"), Some(4.0));
+        assert_eq!(pf(&p, "RotationActive"), Some(1.0));
+        assert!(pv3(&p, "Lcl Rotation").unwrap().distance(DVec3::new(10.0, 20.0, 30.0)) < 1e-9);
+    }
+
+    #[test]
+    fn constraints_need_every_object_in_the_export() {
+        let mut s = Scene::new();
+        run(&mut s, CONSTRAINED);
+        let count = |b: &[u8]| parse(b).unwrap().1.iter().find(|n| n.name == "Objects").unwrap().kids.iter().filter(|o| o.name == "Constraint").count();
+        run(&mut s, "select -r pc;");
+        assert_eq!(count(&export_fbx(&s, true)), 0, "the targets aren't exported");
+        run(&mut s, "select -r a pc;");
+        assert_eq!(count(&export_fbx(&s, true)), 0, "one target isn't exported");
+        run(&mut s, "select -r a b pc;");
+        assert_eq!(count(&export_fbx(&s, true)), 1);
+        // pole vectors have no FBX constraint of their own
+        run(&mut s, "select -cl; joint -p 0 0 0 -n k1; joint -p 0 2 1 -n k2; joint -p 0 4 0 -n k3; ikHandle -sj k1 -ee k3 -n ik1; spaceLocator -n pole; select -r pole ik1; poleVectorConstraint;");
+        assert!(s.constraints.iter().any(|c| c.kind == "poleVector"));
+        assert_eq!(count(&export_fbx(&s, false)), 5);
+    }
+
+    /// The offsets are measured on the pose the file was saved in (another frame than the one it
+    /// opens on) after the Z-up fix, so the constraints drive as they did in the saving scene.
+    #[test]
+    fn constraints_keep_the_saved_pose_upright_and_keyed() {
+        let mut s = Scene::new();
+        run(&mut s, CONSTRAINED);
+        run(&mut s, "currentTime 10; setKeyframe -at tx -v 9 a; setKeyframe -at ry -v 70 b; currentTime 1; setKeyframe -at tx -v 5 a; setKeyframe -at ry -v 30 b; currentTime 10;");
+        settle(&mut s);
+        let (_, mut nodes) = parse(&export_fbx(&s, false)).unwrap();
+        let gs = nodes.iter_mut().find(|n| n.name == "GlobalSettings").unwrap();
+        for p in gs.kids.iter_mut().find(|k| k.name == "Properties70").unwrap().kids.iter_mut() {
+            match p.props[0].as_str() {
+                Some("UpAxis") => p.props[4] = Prop::I32(2),
+                Some("FrontAxis") => p.props[4] = Prop::I32(1),
+                Some("FrontAxisSign") => p.props[4] = Prop::I32(-1),
+                _ => {}
+            }
+        }
+        let mut t = Scene::new();
+        import_fbx(&mut t, &write_binary(&nodes), None, "z").unwrap();
+        assert_eq!(t.constraints.len(), 5);
+        assert_eq!(t.time.current, 1.0, "the file opens on another frame than it was saved on");
+        let up = t.world_matrix(&t.find("z_yUp").unwrap());
+        for f in [1.0, 4.0, 10.0] {
+            for sc in [&mut s, &mut t] {
+                sc.set_time(f);
+                settle(sc);
+            }
+            // (not the aim: it rolls toward the scene's up, and this Y-up scene only claims to be Z-up)
+            for n in ["pc", "oc", "sc", "prc"] {
+                let (m1, m2) = (up * s.world_matrix(&s.find(n).unwrap()), t.world_matrix(&t.find(n).unwrap()));
+                assert!(m1.abs_diff_eq(m2, 1e-6), "{n} at {f}: {m1} {m2}");
+            }
+        }
+    }
+
+    /// A chain whose child is constrained before its parent in the file is evaluated parent first,
+    /// so one evaluation (one frame) puts both where they belong.
+    #[test]
+    fn imported_constraints_run_in_dependency_order() {
+        let mut s = Scene::new();
+        run(&mut s, "spaceLocator -n p; spaceLocator -n q; move 3 0 0; select -cl; joint -p 0 0 0 -n r1; joint -p 0 2 0 -n r2;
+            select -r q r2; pointConstraint;
+            select -r p r1; parentConstraint -mo;");
+        let mut t = Scene::new();
+        import_fbx(&mut t, &export_fbx(&s, false), None, "x").unwrap();
+        assert_eq!(t.constraints.iter().map(|c| t.name_of(&c.driven)).collect::<Vec<_>>(), ["r1", "r2"]);
+        run(&mut t, "move -r 0 5 0 p;");
+        t.eval_constraints();
+        let (r2, q) = (t.find("r2").unwrap(), t.find("q").unwrap());
+        assert!(t.world_pivot(&r2).distance(t.world_pivot(&q)) < 1e-9);
+    }
+
+    /// FBX cameras look down +X and lights down -Y: constraint offsets and aim vectors are written
+    /// in those frames and read back into Inca's.
+    #[test]
+    fn camera_constraints_use_the_fbx_frame() {
+        let mut s = Scene::new();
+        run(&mut s, "spaceLocator -n t; move 0 0 -5; camera -n cam; spaceLocator -n o; rotate 0 0 0; select -r t cam; aimConstraint -aim 0 0 -1;
+            pointLight -n lamp; select -r o lamp; orientConstraint -mo;");
+        settle(&mut s);
+        let b = export_fbx(&s, false);
+        let (_, nodes) = parse(&b).unwrap();
+        let objs = nodes.iter().find(|n| n.name == "Objects").unwrap();
+        let con = |n: &str| objs.kids.iter().find(|o| o.name == "Constraint" && obj_name(o).starts_with(n)).unwrap().props70();
+        // Inca's -Z for a camera is FBX's +X
+        assert!(pv3(&con("cam"), "AimVector").unwrap().distance(DVec3::X) < 1e-9);
+        // the light's Model is turned by shape_fix, so the orient offset from an unrotated source isn't zero
+        let r = pv3(&con("lamp"), "Rotation").unwrap();
+        let lamp_model = objs.kids.iter().find(|o| o.name == "Model" && obj_name(o).starts_with("lamp")).unwrap().props70();
+        assert!(r.distance(pv3(&lamp_model, "Lcl Rotation").unwrap()) < 1e-9, "{r}");
+        let mut t = Scene::new();
+        import_fbx(&mut t, &b, None, "x").unwrap();
+        let aim = t.constraints.iter().find(|c| c.kind == "aim").unwrap();
+        assert!(DVec3::from_array(aim.aim).distance(DVec3::NEG_Z) < 1e-9, "{:?}", aim.aim);
+        let cam = t.find("cam").unwrap();
+        assert!(s.world_matrix(&s.find("cam").unwrap()).abs_diff_eq(t.world_matrix(&cam), 1e-9));
+    }
+
+    /// Maya writes a parent offset rotation without the source's scale.
+    #[test]
+    fn parent_offset_rotation_ignores_source_scale() {
+        let mut s = Scene::new();
+        run(&mut s, "spaceLocator -n a; rotate 10 0 0; scale 1 2 1; polyCube -n c; move 0 4 0; rotate 0 0 20; select -r a c; parentConstraint -mo;");
+        let (_, nodes) = parse(&export_fbx(&s, false)).unwrap();
+        let objs = nodes.iter().find(|n| n.name == "Objects").unwrap();
+        let p = objs.kids.iter().find(|o| o.name == "Constraint").unwrap().props70();
+        let q = glam::DQuat::from_rotation_x(10f64.to_radians()).inverse() * glam::DQuat::from_rotation_z(20f64.to_radians());
+        let want = DVec3::from_array(euler_deg_from_quat(q, "xyz"));
+        assert!(pv3(&p, "a.Offset R").unwrap().distance(want) < 1e-6, "{:?} {want}", pv3(&p, "a.Offset R"));
+        let tw = s.world_matrix(&s.find("a").unwrap());
+        assert!(pv3(&p, "a.Offset T").unwrap().distance(tw.inverse().transform_point3(DVec3::new(0.0, 4.0, 0.0))) < 1e-9);
+    }
+
+    #[test]
+    fn reads_maya_constraints() {
+        // the shapes Maya writes: only non-default properties, several sources per link property
+        let src = r#"; FBX 7.5.0 project file
+FBXHeaderExtension:  {
+	FBXVersion: 7500
+}
+Objects:  {
+	Model: 1, "Model::drv", "Null" {
+	}
+	Model: 2, "Model::src", "Null" {
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,2,0
+		}
+	}
+	Model: 3, "Model::src2", "Null" {
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",4,0,0
+		}
+	}
+	Model: 4, "Model::kid", "Null" {
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",1,1,0
+		}
+	}
+	Model: 5, "Model::aimer", "Null" {
+	}
+	Model: 6, "Model::j1", "LimbNode" {
+	}
+	Model: 7, "Model::j2", "LimbNode" {
+	}
+	Model: 8, "Model::drv2", "Null" {
+	}
+	Model: 9, "Model::drv3", "Null" {
+	}
+	Model: 17, "Model::drv4", "Null" {
+	}
+	Model: 18, "Model::upObj", "Null" {
+	}
+	Constraint: 10, "Constraint::drv_pointConstraint1", "Position From Positions" {
+		Type: "Position From Positions"
+		MultiLayer: 0
+		Properties70:  {
+			P: "Constrained Object", "object", "", ""
+			P: "Translation", "Vector", "", "A",0,0,0
+			P: "src.Weight", "Number", "", "A",100
+			P: "src2.Weight", "Number", "", "A",100
+		}
+	}
+	Constraint: 14, "Constraint::drv2_pointConstraint1", "Position From Positions" {
+		Type: "Position From Positions"
+		MultiLayer: 0
+		Properties70:  {
+			P: "src.Weight", "Number", "", "A",100
+			P: "src2.Weight", "Number", "", "A",300
+			P: "kid.Weight", "Number", "", "A",0
+		}
+	}
+	Constraint: 15, "Constraint::drv3_parentConstraint1", "Parent-Child" {
+		Type: "Parent-Child"
+		MultiLayer: 0
+		Properties70:  {
+			P: "src.Weight", "Number", "", "A",0
+		}
+	}
+	Constraint: 16, "Constraint::drv4_aimConstraint1", "Aim" {
+		Type: "Aim"
+		MultiLayer: 0
+		Properties70:  {
+			P: "WorldUpType", "enum", "", "",4
+		}
+	}
+	AnimationCurveNode: 20, "AnimCurveNode::src2.Weight", "" {
+	}
+	Constraint: 11, "Constraint::kid_parentConstraint1", "Parent-Child" {
+		Type: "Parent-Child"
+		MultiLayer: 0
+		Properties70:  {
+			P: "Constrained object (Child)", "object", "", ""
+			P: "src.Weight", "Number", "", "A",100
+			P: "src2.Weight", "Number", "", "A",200
+			P: "src.Offset T", "Translation", "", "A",1,-1,0
+			P: "src2.Offset T", "Translation", "", "A",-3,1,0
+		}
+	}
+	Constraint: 12, "Constraint::aimer_aimConstraint1", "Aim" {
+		Type: "Aim"
+		MultiLayer: 0
+		Properties70:  {
+			P: "Constrained Object", "object", "", ""
+			P: "WorldUpType", "enum", "", "",0
+			P: "AimVector", "Vector", "", "A",0,1,0
+			P: "AffectY", "bool", "", "",0
+			P: "src.Weight", "Number", "", "A",100
+		}
+	}
+	Constraint: 13, "Constraint::IKHandle", "Single Chain IK" {
+		Type: "Single Chain IK"
+		MultiLayer: 0
+		Properties70:  {
+			P: "First Joint", "object", "", ""
+			P: "End Joint", "object", "", ""
+		}
+	}
+}
+Connections:  {
+	C: "OO",1,0
+	C: "OO",2,0
+	C: "OO",3,0
+	C: "OO",4,0
+	C: "OO",5,0
+	C: "OO",6,0
+	C: "OO",7,6
+	C: "OP",1,10, "Constrained Object"
+	C: "OP",2,10, "Source"
+	C: "OP",3,10, "Source"
+	C: "OP",4,11, "Constrained object (Child)"
+	C: "OP",2,11, "Source (Parent)"
+	C: "OP",3,11, "Source (Parent)"
+	C: "OP",5,12, "Constrained Object"
+	C: "OP",2,12, "Aim At Object"
+	C: "OP",18,12, "World Up Object"
+	C: "OO",8,0
+	C: "OO",9,0
+	C: "OO",17,0
+	C: "OO",18,0
+	C: "OP",8,14, "Constrained Object"
+	C: "OP",2,14, "Source"
+	C: "OP",3,14, "Source"
+	C: "OP",4,14, "Source"
+	C: "OP",20,14, "src2.Weight"
+	C: "OP",9,15, "Constrained object (Child)"
+	C: "OP",2,15, "Source (Parent)"
+	C: "OP",17,16, "Constrained Object"
+	C: "OP",3,16, "Aim At Object"
+	C: "OP",6,13, "First Joint"
+	C: "OP",7,13, "End Joint"
+}
+"#;
+        let mut s = Scene::new();
+        import_fbx(&mut s, src.as_bytes(), None, "x").unwrap();
+        let names = |c: &Constraint| (c.kind.clone(), s.name_of(&c.driven), c.targets.iter().map(|t| s.name_of(t)).collect::<Vec<_>>());
+        let got: Vec<_> = s.constraints.iter().map(names).collect();
+        let v = |k: &str, d: &str, t: &[&str]| (k.to_string(), d.to_string(), t.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        // the heavier parent goes first; zero-weight sources and all-zero parents are dropped; the
+        // world-up object isn't a target
+        assert_eq!(got, vec![v("point", "drv", &["src", "src2"]), v("point", "drv2", &["src", "src2"]), v("aim", "drv4", &["src2"]), v("parent", "kid", &["src2", "src"]), v("aim", "aimer", &["src"])]);
+        assert_eq!(s.constraints[0].name, "drv_pointConstraint1");
+        assert_eq!(s.constraints[4].aim, [0.0, 1.0, 0.0]);
+        // nothing jumps: the offsets keep the imported pose
+        for (n, p) in [("drv", DVec3::ZERO), ("kid", DVec3::new(1.0, 1.0, 0.0))] {
+            assert!(s.world_pivot(&s.find(n).unwrap()).distance(p) < 1e-9, "{n}");
+        }
+        // and follow the sources
+        run(&mut s, "move -r 0 0 2 src2;");
+        settle(&mut s);
+        assert!(s.world_pivot(&s.find("drv").unwrap()).distance(DVec3::new(0.0, 0.0, 1.0)) < 1e-9);
+        assert!(s.world_pivot(&s.find("kid").unwrap()).distance(DVec3::new(1.0, 1.0, 2.0)) < 1e-9);
+        let warn = s.msgs.iter().map(|m| m.1.clone()).collect::<Vec<_>>().join("\n");
+        assert!(warn.contains("kid_parentConstraint1 (blends several parents)") && warn.contains("aimer_aimConstraint1 (partial axes)"), "{warn}");
+        assert!(warn.contains("IKHandle (Single Chain IK)") && !warn.contains("drv_pointConstraint1"), "{warn}");
+        assert!(warn.contains("drv2_pointConstraint1 (animated weights or offsets, unequal weights)") && warn.contains("drv4_aimConstraint1 (no world up)"), "{warn}");
+        assert!(warn.contains("drv3_parentConstraint1 (Parent-Child: every source has zero weight)"), "{warn}");
+    }
+
     #[test]
     fn reads_ascii_fbx() {
         let src = r#"; FBX 7.4.0 project file
@@ -1684,7 +2294,7 @@ Connections:  {
     #[test]
     fn binary_layout_is_strict() {
         let mut s = Scene::new();
-        run(&mut s, "polyCylinder -h 4 -sy 4 -n arm; select -cl; joint -p 0 -2 0 -n j1; joint -p 0 2 0 -n j2; select -r j1 arm; skinCluster -tsb -mi 2; setKeyframe -t 1 -at rz j1; rotate 0 0 40 j1; setKeyframe -t 20 -at rz j1; camera -n cam1; pointLight;");
+        run(&mut s, "polyCylinder -h 4 -sy 4 -n arm; select -cl; joint -p 0 -2 0 -n j1; joint -p 0 2 0 -n j2; select -r j1 arm; skinCluster -tsb -mi 2; setKeyframe -t 1 -at rz j1; rotate 0 0 40 j1; setKeyframe -t 20 -at rz j1; camera -n cam1; pointLight; spaceLocator -n tgt; polyCube -n box; select -r tgt box; parentConstraint -mo; select -r tgt box; aimConstraint;");
         let b = export_fbx(&s, false);
         // top-level nodes and their closing null record, then the footer
         let foot = (0..b.len() - 16).rev().find(|&i| b[i..].starts_with(b"\xfa\xbc\xab\x09\xd0")).unwrap();
@@ -1697,5 +2307,9 @@ Connections:  {
         assert_eq!(count("Model", "LimbNode"), 2);
         assert_eq!(count("NodeAttribute", "Camera") + count("NodeAttribute", "Light"), 2);
         assert!(count("AnimationCurve", "") >= 1);
+        assert_eq!(count("Constraint", "Parent-Child") + count("Constraint", "Aim"), 2);
+        let defs = nodes.iter().find(|n| n.name == "Definitions").unwrap();
+        let ct = defs.kids.iter().find(|k| k.name == "ObjectType" && k.props.first().and_then(Prop::as_str) == Some("Constraint")).unwrap();
+        assert_eq!(ct.child("Count").and_then(|c| c.props[0].as_i64()), Some(2));
     }
 }
