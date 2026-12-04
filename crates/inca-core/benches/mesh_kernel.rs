@@ -15,10 +15,15 @@
 //! Face index = i * N + j, edge (i,j)-(i,j+1) runs around the minor circle.
 //!
 //! Also benched: select/all_invert (select all/invert in component mode), topo/build (one
-//! `PolyMesh::topo()` adjacency build), topo/repeat (10 back-to-back `topo()` calls on the
-//! unchanged mesh), undo/xform_checkpoint_undo (checkpoint, change the node's translate, undo;
-//! asserted to restore the translate), deform/bend (`deformers::apply("bend")` on all torus
-//! points) and tris/per_face (`triangulate_face` for every face, serially).
+//! `PolyMesh::topo()`; warm after the first call, so this is the cache-key hash),
+//! topo/build_cold (`invalidate_topo_cache` + `topo()`: the full adjacency build), topo/repeat
+//! (10 back-to-back `topo()` calls on the unchanged mesh: the topology cache's gain),
+//! undo/xform_checkpoint_undo (checkpoint, change the node's translate, undo; asserted to restore
+//! the translate), deform/bend (`deformers::apply("bend")` on all torus points), tris/all
+//! (`PolyMesh::triangulate_all`) and tris/per_face (`triangulate_face` for every face, serially).
+//!
+//! The select/* cases run on the scene's mesh, whose topology cache is warm after the sanity
+//! call, so they measure the selection logic plus one cache-key hash per call.
 //!
 //! Seeds (so every op does real work):
 //!   select/loop, select/ring  one edge mid-mesh; the loop is a minor circle (N edges), the ring
@@ -225,6 +230,14 @@ fn bench_size(c: &mut Criterion, label: &str, n: usize, patch_side: usize, sampl
         assert!(!f.pm.topo().edges.is_empty());
         b.iter(|| black_box(&f.pm).topo())
     });
+    g.bench_function(format!("build_cold/{label}"), |b| {
+        let f = fx.borrow();
+        b.iter(|| {
+            let pm = black_box(&f.pm);
+            pm.invalidate_topo_cache();
+            pm.topo()
+        })
+    });
     g.bench_function(format!("repeat/{label}"), |b| {
         let f = fx.borrow();
         assert!(!f.pm.topo().edges.is_empty());
@@ -259,6 +272,11 @@ fn bench_size(c: &mut Criterion, label: &str, n: usize, patch_side: usize, sampl
     let mut g = c.benchmark_group("tris");
     tune(&mut g);
     let per_face = |pm: &PolyMesh| (0..pm.f.len()).map(|fi| pm.triangulate_face(fi)).collect::<Vec<_>>();
+    g.bench_function(format!("all/{label}"), |b| {
+        let f = fx.borrow();
+        assert_eq!(f.pm.triangulate_all(), per_face(&f.pm));
+        b.iter(|| black_box(&f.pm).triangulate_all())
+    });
     g.bench_function(format!("per_face/{label}"), |b| {
         let f = fx.borrow();
         b.iter(|| per_face(black_box(&f.pm)))
