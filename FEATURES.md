@@ -100,7 +100,7 @@ Legend: ✅ built · 🟡 partial / simplified · ⏭ planned
 - ✅ Joint tool, insert/mirror/orient joints; IK handles (rotate-plane & single-chain solvers, pole vector, twist, IK blend)
 - ✅ Smooth bind (linear blend skinning), unbind, paint skin weights
 - ✅ Deformers: Bend, Twist, Flare, Sine, Squash, Wave, Lattice (with lattice point tool), Cluster, Soft Modification, Blend Shape
-- ✅ Constraints: Parent, Point, Orient, Scale, Aim, Pole Vector (with maintain offset & weights)
+- ✅ Constraints: Parent, Point, Orient, Scale, Aim, Pole Vector (with maintain offset; several targets are averaged with equal weight, a parent constraint follows only its first target; per-target weights `-w` and the aim up vector `-u` are not applied yet)
 - ✅ HumanIK (Skeleton ▸ HumanIK, Character Controls window) [#31](https://github.com/v3ai/inca/issues/31): standard humanoid skeleton in a T-pose (height, spine joints, fingers); character definitions mapped automatically from HumanIK, Mixamo, Unreal, Blender, 3ds Max Biped and BVH joint names (and the hierarchy), editable slot by slot; control rig with FK hips / spine / neck / head / shoulders and IK hand and foot effectors with pole vectors; live retargeting from another character (world rotations relative to each T-pose, hips motion scaled by height) and Bake to Skeleton; MEL `hikCreateSkeleton`, `hikCreateCharacter`, `hikCreateControlRig`, `hikSetSource`, `hikSetSlot`, `hikBake`
 - ⏭ Flexors, HumanIK full-body solver (reach / pinning, finger effectors)
 

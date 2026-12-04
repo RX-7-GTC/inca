@@ -3283,6 +3283,34 @@ mod tests {
     }
 
     #[test]
+    fn maintain_offset_with_several_targets_keeps_the_driven_object_in_place() {
+        // the -mo offset must be measured against the blend of all targets that evaluation
+        // applies it to, not against the first target only
+        let close = |a: DMat4, b: DMat4| (a - b).to_cols_array().iter().all(|x| x.abs() < 1e-6);
+        let mut s = Scene::new();
+        mel(&mut s, "spaceLocator -n a; rotate 0 90 0; spaceLocator -n b; polyCube -n c; rotate 0 0 30;").unwrap();
+        let c = s.find("c").unwrap();
+        let before = s.world_matrix(&c);
+        mel(&mut s, "select -r a b c; orientConstraint -mo;").unwrap();
+        assert!(close(s.world_matrix(&c), before), "orient -mo moved c: {before} -> {}", s.world_matrix(&c));
+        // and it still follows: turning both targets by 40 degrees turns c by 40 degrees
+        mel(&mut s, "rotate -r 0 40 0 a; rotate -r 0 40 0 b; currentTime 2;").unwrap();
+        let want = DMat4::from_quat(DQuat::from_rotation_y(40f64.to_radians())) * before;
+        assert!(close(s.world_matrix(&c), want), "orient: {want} != {}", s.world_matrix(&c));
+
+        let mut s = Scene::new();
+        mel(&mut s, "spaceLocator -n a; scale 2 2 2; spaceLocator -n b; polyCube -n c; scale 1 3 1;").unwrap();
+        let c = s.find("c").unwrap();
+        let before = s.world_matrix(&c);
+        mel(&mut s, "select -r a b c; scaleConstraint -mo;").unwrap();
+        assert!(close(s.world_matrix(&c), before), "scale -mo moved c: {before} -> {}", s.world_matrix(&c));
+        // mean target scale 1.5 -> 2.5 scales c by 5/3
+        mel(&mut s, "scale 4 4 4 a; currentTime 2;").unwrap();
+        let got = s.world_matrix(&c).to_scale_rotation_translation().0;
+        assert!((got - DVec3::new(5.0 / 3.0, 5.0, 5.0 / 3.0)).length() < 1e-6, "scale: {got}");
+    }
+
+    #[test]
     fn keys_and_time() {
         let mut s = Scene::new();
         mel(&mut s, "polyCube; setKeyframe -at tx -t 1 -v 0; setKeyframe -at tx -t 10 -v 9; currentTime 10;").unwrap();
