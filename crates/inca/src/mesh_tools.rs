@@ -10,6 +10,7 @@ use inca_core::params::Params;
 use inca_core::scene::{NodeRef, Scene, SelMode};
 use serde_json::json;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Sculpt brushes, as the JS Tool Settings list them.
 pub const BRUSHES: &[&str] = &["sculpt", "smooth", "relax", "grab", "pinch", "flatten", "inflate"];
@@ -43,7 +44,8 @@ pub struct CutPt {
 
 pub struct SculptStroke {
     id: String,
-    orig: PolyMesh,
+    /// the mesh before the stroke (shared until the first dab copies the live one)
+    orig: Arc<PolyMesh>,
     touched: HashSet<u32>,
     brush: usize,
     sign: f64,
@@ -1083,7 +1085,7 @@ fn sculpt(app: &mut IncaApp, resp: &egui::Response, cv: &CamView, rect: Rect, pa
         if let Some((id, w, _)) = &hit {
             // the stroke edits the cage; Smooth Mesh Preview stays on and follows it, since every
             // stroke step bumps the node's rev and the smooth display re-subdivides (#44)
-            let orig = app.s.node(id).unwrap().mesh().unwrap().mesh.clone();
+            let orig = Arc::clone(&app.s.node(id).unwrap().mesh().unwrap().mesh);
             let brush = if mods.shift { 1 } else { app.mesh_opts.brush };
             let grab = (BRUSHES[brush] == "grab").then(|| (*w, vec![]));
             app.mesh_tool.sculpt = Some(SculptStroke { id: id.clone(), orig, touched: HashSet::new(), brush, sign: if mods.ctrl || mods.command { -1.0 } else { 1.0 }, grab });
@@ -1119,7 +1121,7 @@ fn stroke(app: &mut IncaApp, wm: &DMat4, inv: &DMat4, center: DVec3, normal: DVe
     let (size, k, mirror) = (app.mesh_opts.size, app.mesh_opts.strength, app.mesh_opts.mirror);
     let Some(st) = app.mesh_tool.sculpt.as_mut() else { return };
     let Some(m) = app.s.nodes.get_mut(&st.id).and_then(|n| n.mesh_mut()) else { return };
-    let pm = &mut m.mesh;
+    let pm = Arc::make_mut(&mut m.mesh);
     let c = inv.transform_point3(center);
     let scale = wm.transform_vector3(DVec3::X).length().max(1e-6);
     let rl = size / scale;
@@ -1211,12 +1213,12 @@ fn stroke(app: &mut IncaApp, wm: &DMat4, inv: &DMat4, center: DVec3, normal: DVe
 /// Commit the stroke as one polyTweak (one undo step), like a component move.
 fn finish_sculpt(app: &mut IncaApp) {
     let Some(st) = app.mesh_tool.sculpt.take() else { return };
-    let cur = app.s.node(&st.id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()).unwrap_or_default();
+    let cur = app.s.node(&st.id).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh)).unwrap_or_default();
     let mut verts: Vec<u32> = st.touched.iter().copied().collect();
     verts.sort();
     let deltas: Vec<[f64; 3]> = verts.iter().map(|&v| (cur.v[v as usize] - st.orig.v[v as usize]).to_array()).collect();
     if let Some(m) = app.s.nodes.get_mut(&st.id).and_then(|n| n.mesh_mut()) {
-        m.mesh = st.orig.clone();
+        m.mesh = Arc::clone(&st.orig);
     }
     if verts.is_empty() {
         return;
@@ -1330,7 +1332,7 @@ fn quad_add_face(app: &mut IncaApp, region: Vec<(QuadPick, DVec3)>, cv: &CamView
         }
     };
     let inv = app.s.world_matrix(&tid).inverse();
-    let mut pm = app.s.node(&tid).unwrap().mesh().unwrap().mesh.clone();
+    let mut pm = PolyMesh::clone(&app.s.node(&tid).unwrap().mesh().unwrap().mesh);
     let mut used_dots = vec![];
     let mut face: Vec<u32> = vec![];
     for (k, w) in &region {
@@ -1369,7 +1371,7 @@ fn quad_draw(app: &mut IncaApp, resp: &egui::Response, cv: &CamView, rect: Rect,
     }
     // drawing: dots blue, target vertices yellow, target wire green
     if let Some(t) = &app.mesh_tool.quad_target {
-        if let Some(pm) = app.s.node(t).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) {
+        if let Some(pm) = app.s.node(t).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh)) {
             let w = world_verts(app, t);
             for f in &pm.f {
                 let pts: Vec<DVec3> = f.iter().map(|&i| w[i as usize]).collect();
@@ -1405,7 +1407,7 @@ fn quad_draw(app: &mut IncaApp, resp: &egui::Response, cv: &CamView, rect: Rect,
                     if let Some(t) = app.mesh_tool.quad_target.clone() {
                         let inv = app.s.world_matrix(&t).inverse();
                         if let Some(m) = app.s.nodes.get_mut(&t).and_then(|n| n.mesh_mut()) {
-                            m.mesh.v[i as usize] = inv.transform_point3(w);
+                            Arc::make_mut(&mut m.mesh).v[i as usize] = inv.transform_point3(w);
                         }
                         if let Some(n) = app.s.nodes.get_mut(&t) {
                             n.rev += 1;
@@ -1417,7 +1419,7 @@ fn quad_draw(app: &mut IncaApp, resp: &egui::Response, cv: &CamView, rect: Rect,
         }
         if resp.drag_stopped() || !resp.is_pointer_button_down_on() {
             if let (QuadPick::Vert(_), Some(t)) = (k, app.mesh_tool.quad_target.clone()) {
-                let pm = app.s.node(&t).unwrap().mesh().unwrap().mesh.clone();
+                let pm = Arc::clone(&app.s.node(&t).unwrap().mesh().unwrap().mesh);
                 app.s.bake_mesh(&t, pm);
             }
             app.mesh_tool.quad_drag = None;
@@ -1589,7 +1591,7 @@ mod tests {
     fn point_on_edge(app: &mut IncaApp, cube: &str, cv: &CamView, rect: Rect, frac: f32) -> (Pos2, u32, u32) {
         let pm = app.s.node(cube).unwrap().mesh().unwrap().mesh.clone();
         let w = world_verts(app, cube);
-        for (a, b) in pm.topo().edges {
+        for &(a, b) in &pm.topo().edges {
             let (Some(sa), Some(sb)) = (cv.project(w[a as usize], rect), cv.project(w[b as usize], rect)) else { continue };
             if !rect.contains(sa) || !rect.contains(sb) || sa.distance(sb) < 80.0 {
                 continue;
@@ -1643,7 +1645,7 @@ mod tests {
         let pm = app.s.node(cube).unwrap().mesh().unwrap().mesh.clone();
         let w = world_verts(app, cube);
         let mut found: Vec<(Pos2, u32, u32)> = vec![];
-        for (a, b) in pm.topo().edges {
+        for &(a, b) in &pm.topo().edges {
             let (Some(sa), Some(sb)) = (cv.project(w[a as usize], rect), cv.project(w[b as usize], rect)) else { continue };
             if !rect.contains(sa) || !rect.contains(sb) || sa.distance(sb) < 80.0 {
                 continue;
@@ -1805,7 +1807,7 @@ mod tests {
         let pm = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
         let w = world_verts(&app, &cube);
         let mut far: Option<((u32, u32), f64, Pos2)> = None;
-        for (a, b) in pm.topo().edges {
+        for &(a, b) in &pm.topo().edges {
             let (Some(sa), Some(sb)) = (cv.project(w[a as usize], rect), cv.project(w[b as usize], rect)) else { continue };
             if !rect.contains(sa) || !rect.contains(sb) {
                 continue;

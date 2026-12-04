@@ -169,7 +169,7 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
         "polyBevel" => {
             let es = match edges() {
                 Some(e) => e,
-                None => pm.topo().edges,
+                None => pm.topo().edges.clone(),
             };
             mesh::op_bevel(pm, &es, num_or(p, "fraction", 0.5))
         }

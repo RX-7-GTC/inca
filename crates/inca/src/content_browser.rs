@@ -982,7 +982,7 @@ fn run_quiet(app: &mut IncaApp, label: &str, src: &str) -> Result<(), String> {
     let before = app.s.rev;
     let r = app.exec_mel(src, false).map(|_| ());
     if app.s.rev == before {
-        app.s.undo_stack.pop();
+        app.s.undo_stack.pop_back();
     }
     if let Err(e) = &r {
         app.last_result = format!("// Error: {e} //");

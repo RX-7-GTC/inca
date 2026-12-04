@@ -8,6 +8,7 @@ use inca_core::mesh::PolyMesh;
 use inca_core::params::Params;
 use inca_core::uv::{self, CornerIndex};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum UvTool {
@@ -21,7 +22,7 @@ enum Drag {
     Pan { start: Pos2, c0: DVec2 },
     Zoom { start: Pos2, s0: f64, anchor: DVec2 },
     Marquee { start: Pos2, mode: SelMode },
-    Xform { tool: UvTool, start: Pos2, pivot: DVec2, items: Vec<(String, PolyMesh, Vec<usize>)>, axis: Option<bool> },
+    Xform { tool: UvTool, start: Pos2, pivot: DVec2, items: Vec<(String, Arc<PolyMesh>, Vec<usize>)>, axis: Option<bool> },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -66,8 +67,9 @@ fn targets(app: &IncaApp) -> Vec<String> {
     list.into_iter().filter(|i| app.s.node(i).is_some_and(|n| n.mesh().is_some())).collect()
 }
 
-fn mesh(app: &IncaApp, id: &str) -> Option<PolyMesh> {
-    app.s.node(id).and_then(|n| n.mesh()).map(|m| m.mesh.clone())
+/// The node's mesh, shared (not copied).
+fn mesh(app: &IncaApp, id: &str) -> Option<Arc<PolyMesh>> {
+    app.s.node(id).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh))
 }
 
 /// Record a mesh's UVs in history, merging into a trailing polyUVSet (one step per edit).
@@ -752,12 +754,12 @@ fn interact(app: &mut IncaApp, ui: &egui::Ui, rect: Rect, resp: &egui::Response,
                 }
             };
             for (id, orig, ids) in &items {
-                let mut pm = orig.clone();
+                let mut pm = PolyMesh::clone(orig);
                 let ci = CornerIndex::new(&pm);
                 uv::xform_corners(&mut pm, &ci, ids, &f);
                 if let Some(n) = app.s.nodes.get_mut(id) {
                     if let Some(m) = n.mesh_mut() {
-                        m.mesh.uv = pm.uv;
+                        Arc::make_mut(&mut m.mesh).uv = pm.uv;
                     }
                     n.rev += 1;
                 }
@@ -791,7 +793,7 @@ fn interact(app: &mut IncaApp, ui: &egui::Ui, rect: Rect, resp: &egui::Response,
                 for (id, orig, _) in &items {
                     let cur = mesh(app, id).unwrap_or_default();
                     if let Some(m) = app.s.nodes.get_mut(id).and_then(|n| n.mesh_mut()) {
-                        m.mesh.uv = orig.uv.clone();
+                        Arc::make_mut(&mut m.mesh).uv = orig.uv.clone();
                     }
                     commit(app, id, &cur);
                 }

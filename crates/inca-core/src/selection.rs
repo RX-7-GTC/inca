@@ -3,13 +3,14 @@
 use crate::mesh::{edge_loop, edge_ring, epair, PolyMesh, Topo};
 use crate::scene::{CompMode, CompSel, Scene};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Explicit Maya Convert Selection: convert the active mode's selection to `to` on every
 /// hilited mesh. The other modes' stored selections are left untouched.
 pub fn convert(s: &mut Scene, to: CompMode) {
     let from = s.comp_mode;
     for id in s.hilite() {
-        let Some(pm) = s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { continue };
+        let Some(pm) = s.node(&id).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh)) else { continue };
         let c = s.comp_sel(&id);
         let mut out = c.clone();
         match to {
@@ -95,7 +96,7 @@ pub fn convert(s: &mut Scene, to: CompMode) {
 pub fn grow(s: &mut Scene, shrink: bool) {
     let Some(mode) = s.comp_mode else { return };
     for id in s.hilite() {
-        let Some(pm) = s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { continue };
+        let Some(pm) = s.node(&id).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh)) else { continue };
         let topo = pm.topo();
         let c = s.comp_sel(&id);
         let mut out = c.clone();
@@ -230,7 +231,7 @@ fn selected_loop(pm: &PolyMesh, topo: &Topo, sel: &CompSel, face: usize) -> Opti
 /// selected one; non-adjacent faces select the partial loop between them). Returns false when
 /// there is no selected face on the same loop.
 pub fn add_face_loop(s: &mut Scene, id: &str, face: usize) -> bool {
-    let Some(pm) = s.node(id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { return false };
+    let Some(pm) = s.node(id).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh)) else { return false };
     let topo = pm.topo();
     let sel = s.comp_sel(id);
     let Some(lp) = selected_loop(&pm, &topo, &sel, face) else { return false };
@@ -263,7 +264,7 @@ pub fn remove_face_loop(s: &mut Scene, id: &str, face: usize) -> bool {
 /// Extend selected edges to full loops (`ring` = edge rings).
 pub fn loops(s: &mut Scene, ring: bool) {
     for id in s.hilite() {
-        let Some(pm) = s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { continue };
+        let Some(pm) = s.node(&id).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh)) else { continue };
         let topo = pm.topo();
         let c = s.comp_sel(&id);
         let mut out = c.clone();
@@ -283,7 +284,7 @@ pub fn loops(s: &mut Scene, ring: bool) {
 /// Select border edges of the hilited meshes.
 pub fn border(s: &mut Scene) {
     for id in s.hilite() {
-        let Some(pm) = s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { continue };
+        let Some(pm) = s.node(&id).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh)) else { continue };
         let topo = pm.topo();
         let e: BTreeSet<(u32, u32)> = topo.edges.iter().enumerate().filter(|(i, _)| topo.edge_faces[*i].len() == 1).map(|(_, e)| *e).collect();
         let mut out = s.comp_sel(&id);
@@ -308,12 +309,12 @@ pub fn all_components(s: &mut Scene, invert: bool) {
             }
             continue;
         }
-        let Some(pm) = s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { continue };
+        let Some(pm) = s.node(&id).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh)) else { continue };
         let mut out = c.clone();
         match mode {
             CompMode::Vertex => out.v = (0..pm.v.len() as u32).filter(|v| !invert || !c.v.contains(v)).collect(),
             CompMode::Face => out.f = (0..pm.f.len()).filter(|f| !invert || !c.f.contains(f)).collect(),
-            CompMode::Edge => out.e = pm.topo().edges.into_iter().filter(|e| !invert || !c.e.contains(e)).collect(),
+            CompMode::Edge => out.e = pm.topo().edges.iter().copied().filter(|e| !invert || !c.e.contains(e)).collect(),
         }
         s.comp.insert(id, out);
     }
