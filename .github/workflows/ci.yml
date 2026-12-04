@@ -18,7 +18,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # spike_wgpu needs a wgpu adapter; the ubuntu runner has no GPU, so use software Vulkan (lavapipe) there. Windows and macOS have their own adapter.
+      - name: Software Vulkan (lavapipe)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
+          echo "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json" >> "$GITHUB_ENV"
+          echo "LIBGL_ALWAYS_SOFTWARE=1" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --workspace
+        env:
+          # No debuginfo: every ui_* test binary links wgpu/egui, and the debug build overflowed the ~14 GB ubuntu runner disk.
+          CARGO_PROFILE_DEV_DEBUG: "0"
       - name: Build (release)
         run: cargo build --release -p inca

@@ -2107,9 +2107,10 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
             for id in targets(s, &a) {
                 if let Some(m) = s.nodes.get_mut(&id).and_then(|n| n.mesh_mut()) {
                     m.nurbs = false;
-                    m.mesh.display_edges = None;
-                    m.mesh.soft_angle = 60.0;
-                    let pm = m.mesh.clone();
+                    let pm = std::sync::Arc::make_mut(&mut m.mesh);
+                    pm.display_edges = None;
+                    pm.soft_angle = 60.0;
+                    let pm = std::sync::Arc::clone(&m.mesh);
                     s.bake_mesh(&id, pm);
                     out.push(s.name_of(&id));
                 }
@@ -2758,7 +2759,7 @@ fn select(s: &mut Scene, a: &Args) -> Result<Val, String> {
         // Edge indices need the topology, but building it once per component turned a
         // marquee over a 400k-vertex mesh into hundreds of thousands of rebuilds (the
         // subdivision hang). Cache it per object, and skip it entirely for vertices/faces.
-        let mut topo_cache: std::collections::HashMap<Id, Option<crate::mesh::Topo>> = std::collections::HashMap::new();
+        let mut topo_cache: std::collections::HashMap<Id, Option<std::sync::Arc<crate::mesh::Topo>>> = std::collections::HashMap::new();
         for (id, m, idx) in comps {
             // JS `Sel.selectComponents` hilites every object whose components are selected
             s.add_hilite(&id);
@@ -3150,7 +3151,7 @@ mod tests {
         // blend shape weight on the base
         mel(&mut s, "polyCube -n tgt; move -r 0 0 0 tgt; polyCube -n base;").unwrap();
         let t = s.find("tgt").unwrap();
-        let mut pm = s.node(&t).unwrap().mesh().unwrap().mesh.clone();
+        let mut pm = (*s.node(&t).unwrap().mesh().unwrap().mesh).clone();
         pm.v[0].y += 2.0;
         s.bake_mesh(&t, pm);
         mel(&mut s, "select -r tgt base; blendShape; setAttr base.tgt 0.5;").unwrap();

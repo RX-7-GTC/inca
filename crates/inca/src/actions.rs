@@ -715,6 +715,7 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
                     app.restore_view_cameras(cameras);
                     app.echo("redo;");
                     app.last_result = format!("// Redo: {l}");
+                    app.smooth_cache.clear();
                     app.sync_camera_names();
                 }
                 None => app.last_result = "// Warning: There are no more commands to redo.".into(),
@@ -1529,4 +1530,164 @@ pub fn hotkey(key: Key, m: Modifiers, app: &IncaApp) -> Option<&'static str> {
         (Key::Escape, ..) if app.playing => "stopPlayback",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inca_core::scene::Scene;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    /// An IncaApp with no prefs, no storage and no file: the harness gives `cc.storage = None`.
+    fn app() -> egui_kittest::Harness<'static, IncaApp> {
+        egui_kittest::Harness::builder().build_eframe(|cc| IncaApp::new(cc))
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Sc {
+        Empty,
+        Object,
+        Vertex,
+        Edge,
+        Face,
+    }
+    const SCENES: [Sc; 5] = [Sc::Empty, Sc::Object, Sc::Vertex, Sc::Edge, Sc::Face];
+
+    /// A fresh scene: empty, or a cube in object / vertex / edge / face selection.
+    fn setup(app: &mut IncaApp, sc: Sc) {
+        app.s = Scene::new();
+        if let Sc::Empty = sc {
+            return;
+        }
+        let (mode, sel) = match sc {
+            Sc::Vertex => (Some(CompMode::Vertex), "pCube1.vtx[0:3]"),
+            Sc::Edge => (Some(CompMode::Edge), "pCube1.e[0:3]"),
+            Sc::Face => (Some(CompMode::Face), "pCube1.f[0:1]"),
+            _ => (None, ""),
+        };
+        app.exec_mel("polyCube;", false).unwrap();
+        assert_eq!(app.s.sel.len(), 1, "{sc:?}: the cube is selected");
+        if mode.is_some() {
+            app.set_comp_mode(mode);
+            app.exec_mel(&format!("select -r {sel};"), false).unwrap();
+            assert_eq!(app.s.comp_mode, mode, "{sc:?}");
+            assert!(app.s.comp.values().any(|c| !c.is_empty()), "{sc:?}: components are selected");
+        }
+        app.s.undo_stack.clear();
+    }
+
+    /// Every id that `mel_for` knows: ACTIONS plus the primitive and light types.
+    fn all_ids() -> Vec<&'static str> {
+        ACTIONS.iter().map(|a| a.0).chain(GEN_INFO.iter().map(|g| g.ty)).chain(LIGHT_TYPES.iter().map(|l| l.0)).collect()
+    }
+
+    /// MEL actions that cannot run headless. Empty: every scripted action runs on every test scene.
+    const S3_SKIP: &[(&str, &str)] = &[];
+
+    #[test]
+    fn s03_every_scripted_action_parses_and_runs() {
+        let mut h = app();
+        let app = h.state_mut();
+        let (mut scripted, mut failures) = (0, vec![]);
+        for id in all_ids() {
+            let mut any = false;
+            if S3_SKIP.iter().any(|s| s.0 == id) {
+                continue;
+            }
+            for sc in SCENES {
+                setup(app, sc);
+                let Some(mel) = mel_for(app, id) else { continue };
+                any = true;
+                match catch_unwind(AssertUnwindSafe(|| app.run_mel(id, &mel))) {
+                    Err(_) => failures.push(format!("{id} on {sc:?}: PANIC running `{mel}`")),
+                    Ok(Err(e)) if e.starts_with("Syntax error") => failures.push(format!("{id}: `{mel}` does not parse: {e}")),
+                    Ok(Err(e)) if e.len() > 200 || e.contains("panicked") => failures.push(format!("{id} on {sc:?}: long or odd error: {e}")),
+                    Ok(_) => {}
+                }
+            }
+            scripted += usize::from(any);
+        }
+        eprintln!("S3: {scripted} scripted of {} ids ({} in ACTIONS; the rest are UI built-ins), {} skipped", all_ids().len(), ACTIONS.len(), S3_SKIP.len());
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(S3_SKIP.len() * 10 < ACTIONS.len(), "skip list is over 10% of ACTIONS");
+        assert!(scripted > 100, "only {scripted} scripted actions found");
+        for (id, why) in S3_SKIP {
+            assert!(ACTIONS.iter().any(|a| a.0 == *id) && !why.is_empty(), "stale skip entry {id}");
+        }
+    }
+
+    fn menu_ids(list: &[crate::menus::M], out: &mut Vec<String>) {
+        use crate::menus::M;
+        for m in list {
+            match m {
+                M::A(id) => out.push(id.to_string()),
+                M::Sub(_, v) => menu_ids(v, out),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn s04_menu_shelf_and_hotkey_ids_exist() {
+        let mut h = app();
+        let app = h.state_mut();
+        let mut used: Vec<(String, String)> = vec![];
+        let mut menus = vec![];
+        for name in ["File", "Edit", "Create", "Select", "Modify", "Display", "Windows", "Help"] {
+            menu_ids(&crate::menus::common(name), &mut menus);
+        }
+        for ms in MenuSet::ALL {
+            for (_, list) in crate::menus::set_menus(ms) {
+                menu_ids(&list, &mut menus);
+            }
+        }
+        used.extend(menus.into_iter().map(|id| ("menu".to_string(), id)));
+        for sh in crate::toolbar::default_shelves(&[]) {
+            used.extend(sh.items.iter().filter_map(|i| i.action.clone()).map(|id| (format!("shelf {}", sh.name), id)));
+        }
+        // hotkeys: every key with every modifier combination, with and without a running playback
+        for playing in [false, true] {
+            app.playing = playing;
+            for key in Key::ALL {
+                for bits in 0..8u8 {
+                    let m = Modifiers { ctrl: bits & 1 != 0, shift: bits & 2 != 0, alt: bits & 4 != 0, command: bits & 1 != 0, ..Modifiers::NONE };
+                    if let Some(id) = hotkey(*key, m, app) {
+                        used.push((format!("hotkey {key:?}"), id.to_string()));
+                    }
+                }
+            }
+        }
+        // the tool-mode hotkeys (Enter / Backspace / Escape) are only reachable inside a tool
+        for id in ["finishTool", "toolUndoPoint", "cancelTool"] {
+            used.push(("tool hotkeys".to_string(), id.to_string()));
+        }
+        assert!(used.len() > 300, "collected only {} ids", used.len());
+        let missing: std::collections::BTreeSet<String> = used.iter().filter(|(_, id)| !available(id)).map(|(w, id)| format!("{id} ({w})")).collect();
+        assert!(missing.is_empty(), "ids not in ACTIONS, GEN_INFO or LIGHT_TYPES:\n{}", missing.into_iter().collect::<Vec<_>>().join("\n"));
+    }
+
+    #[test]
+    fn s07_undo_redo_chain_restores_the_scene() {
+        let mut h = app();
+        let app = h.state_mut();
+        setup(app, Sc::Empty);
+        let ops = ["polyCube;", "move -r 2 0 0;", "polySphere;", "scale 2 2 2;", "polyBevel -f 0.2 -ch 1;"];
+        let mut hashes = vec![app.s.scene_hash()];
+        for (i, op) in ops.iter().enumerate() {
+            app.run_mel(op, op).unwrap_or_else(|e| panic!("{op}: {e}"));
+            hashes.push(app.s.scene_hash());
+            assert_ne!(hashes[i], hashes[i + 1], "`{op}` changed nothing");
+        }
+        assert_eq!(app.s.undo_stack.len(), ops.len());
+        for i in (0..ops.len()).rev() {
+            app.action("undo");
+            assert_eq!(app.s.scene_hash(), hashes[i], "after undoing `{}`", ops[i]);
+        }
+        assert_eq!(app.s.undo_stack.len(), 0);
+        for (i, op) in ops.iter().enumerate() {
+            app.action("redo");
+            assert_eq!(app.s.scene_hash(), hashes[i + 1], "after redoing `{op}`");
+        }
+        assert_eq!(app.s.redo_stack.len(), 0);
+    }
 }

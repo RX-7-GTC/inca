@@ -5,8 +5,14 @@
 //! the JavaScript app's `PolyMesh.toJSON()` so `.inca` scenes are interchangeable.
 
 use crate::math::{Aabb, DMat4, DVec2, DVec3, Ray};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Below this many faces the per-face loops stay serial (rayon overhead dominates).
+const PAR_MIN_FACES: usize = 4096;
 
 /// Numeric edge key as used by the JS app (a * 2^21 + b with a < b).
 pub const KM: u64 = 2_097_152;
@@ -48,6 +54,45 @@ pub struct PolyMesh {
     /// optional subset of edges drawn as wireframe (NURBS isoparms)
     #[serde(default)]
     pub display_edges: Option<Vec<[u32; 2]>>,
+    /// memo of `topo()`; not serialized and ignored by `==`. Public only so `PolyMesh { .., ..Default::default() }`
+    /// literals keep working outside this module.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub cache: TopoCache,
+}
+
+/// Memo of the last `PolyMesh::topo()`, keyed by a hash of the connectivity (`v.len()` and `f`),
+/// so position-only edits keep it. Always equal (it is derived data); a clone gets its own slot,
+/// seeded with the same `Arc`, so mutating the clone never touches the original's slot.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct TopoCache(Mutex<Option<(u64, Arc<Topo>)>>);
+
+impl TopoCache {
+    fn get(&self) -> Option<(u64, Arc<Topo>)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+    fn set(&self, v: Option<(u64, Arc<Topo>)>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = v;
+    }
+}
+
+impl Clone for TopoCache {
+    fn clone(&self) -> Self {
+        TopoCache(Mutex::new(self.get()))
+    }
+}
+
+impl PartialEq for TopoCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for TopoCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.get().is_some() { "TopoCache(filled)" } else { "TopoCache(empty)" })
+    }
 }
 
 /// One triangle of a BVH: its corners and the face it belongs to.
@@ -199,7 +244,7 @@ fn slab(r: &Ray, mn: DVec3, mx: DVec3, max_t: f64) -> Option<(f64, f64)> {
 }
 
 /// Edge/face adjacency, computed on demand.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Topo {
     pub edges: Vec<(u32, u32)>,
     pub edge_map: HashMap<(u32, u32), usize>,
@@ -211,6 +256,42 @@ pub struct Topo {
 impl Topo {
     pub fn edge(&self, a: u32, b: u32) -> Option<usize> {
         self.edge_map.get(&epair(a, b)).copied()
+    }
+}
+
+/// Faces already visited while walking around one corner's vertex (`corner_normals`): a short
+/// list scanned linearly (vertex valence is small), spilling into a set for high-valence fans.
+#[derive(Default)]
+struct Seen {
+    list: Vec<usize>,
+    set: HashSet<usize>,
+}
+
+impl Seen {
+    const SPILL: usize = 32;
+    fn reset(&mut self, first: usize) {
+        self.list.clear();
+        if !self.set.is_empty() {
+            self.set.clear();
+        }
+        self.list.push(first);
+    }
+    fn contains(&self, g: usize) -> bool {
+        if self.set.is_empty() {
+            self.list.contains(&g)
+        } else {
+            self.set.contains(&g)
+        }
+    }
+    fn insert(&mut self, g: usize) {
+        if self.set.is_empty() {
+            self.list.push(g);
+            if self.list.len() > Self::SPILL {
+                self.set.extend(self.list.drain(..));
+            }
+        } else {
+            self.set.insert(g);
+        }
     }
 }
 
@@ -262,7 +343,39 @@ impl PolyMesh {
         self.fm.as_ref().and_then(|m| m.get(fi)).and_then(|m| m.as_ref())
     }
 
-    pub fn topo(&self) -> Topo {
+    /// Edge/face adjacency, memoized: rebuilt only when `v.len()` or the faces changed since the
+    /// last call (positions, UVs, materials and edge flags don't affect it).
+    pub fn topo(&self) -> Arc<Topo> {
+        let key = self.topo_key();
+        if let Some((k, t)) = self.cache.get() {
+            if k == key {
+                return t;
+            }
+        }
+        // build outside the lock; a concurrent caller may build too, last store wins
+        let t = Arc::new(self.build_topo());
+        self.cache.set(Some((key, Arc::clone(&t))));
+        t
+    }
+
+    /// Drop the memoized `topo()` (benches and tests).
+    #[doc(hidden)]
+    pub fn invalidate_topo_cache(&self) {
+        self.cache.set(None);
+    }
+
+    fn topo_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.v.len().hash(&mut h);
+        self.f.len().hash(&mut h);
+        for f in &self.f {
+            f.as_slice().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Edge/face adjacency, always rebuilt (see `topo()` for the memoized one).
+    pub fn build_topo(&self) -> Topo {
         let mut t = Topo { vert_faces: vec![vec![]; self.v.len()], vert_edges: vec![vec![]; self.v.len()], ..Default::default() };
         for (fi, face) in self.f.iter().enumerate() {
             let n = face.len();
@@ -364,13 +477,58 @@ impl PolyMesh {
             .collect()
     }
 
+    /// Triangles of every face (`triangulate_face` for each, in face order).
+    pub fn triangulate_all(&self) -> Vec<Vec<[usize; 3]>> {
+        if self.f.len() >= PAR_MIN_FACES {
+            (0..self.f.len()).into_par_iter().map(|fi| self.triangulate_face(fi)).collect()
+        } else {
+            (0..self.f.len()).map(|fi| self.triangulate_face(fi)).collect()
+        }
+    }
+
+    /// Per edge of `topo`: 0 = no override, 1 = forced soft, 2 = forced hard (from `edge_hard`).
+    /// Empty when there are no overrides.
+    fn edge_hard_table(&self, topo: &Topo) -> Vec<u8> {
+        let Some(m) = self.edge_hard.as_ref().filter(|m| !m.is_empty()) else { return vec![] };
+        let mut t = vec![0u8; topo.edges.len()];
+        let code = |h: bool| if h { 2 } else { 1 };
+        if self.v.len() as u64 <= KM {
+            // ekey is injective here, so parse each canonical key back to its vertex pair
+            for (k, &h) in m {
+                let canonical = !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) && (k.len() == 1 || !k.starts_with('0'));
+                let Some(k) = k.parse::<u64>().ok().filter(|_| canonical) else { continue };
+                let (a, b) = (k / KM, k % KM);
+                if a > b || a > u32::MAX as u64 {
+                    continue;
+                }
+                if let Some(e) = topo.edge(a as u32, b as u32) {
+                    t[e] = code(h);
+                }
+            }
+        } else {
+            // ekey aliases vertex indices >= KM: look every edge up by its key, as before
+            for (e, &(a, b)) in topo.edges.iter().enumerate() {
+                if let Some(&h) = m.get(&ekey(a, b).to_string()) {
+                    t[e] = code(h);
+                }
+            }
+        }
+        t
+    }
+
     /// Per-corner normals with smoothing groups from `soft_angle` and `edge_hard`.
     pub fn corner_normals(&self) -> Vec<Vec<DVec3>> {
-        let fnorm: Vec<DVec3> = (0..self.f.len()).map(|i| self.face_normal(i).normalize_or_zero()).collect();
+        let par = self.f.len() >= PAR_MIN_FACES;
+        let fnorm: Vec<DVec3> = if par {
+            (0..self.f.len()).into_par_iter().map(|i| self.face_normal(i).normalize_or_zero()).collect()
+        } else {
+            (0..self.f.len()).map(|i| self.face_normal(i).normalize_or_zero()).collect()
+        };
         let topo = self.topo();
+        let hard = self.edge_hard_table(&topo);
         let cos_soft = self.cos_soft_angle();
-        let mut out = Vec::with_capacity(self.f.len());
-        for (fi, face) in self.f.iter().enumerate() {
+        let face_normals = |seen: &mut Seen, fi: usize| -> Vec<DVec3> {
+            let face = &self.f[fi];
             let n = face.len();
             let mut cn = Vec::with_capacity(n);
             for ci in 0..n {
@@ -379,19 +537,21 @@ impl PolyMesh {
                 let next = face[(ci + 1) % n];
                 // walk around the vertex across soft edges, both directions
                 let mut acc = fnorm[fi];
-                let mut seen = HashSet::new();
-                seen.insert(fi);
+                seen.reset(fi);
                 for start_nb in [prev, next] {
                     let mut cur_f = fi;
                     let mut via = start_nb;
-                    loop {
-                        let Some(e) = topo.edge(v, via) else { break };
+                    while let Some(e) = topo.edge(v, via) {
                         let other = topo.edge_faces[e].iter().copied().find(|&g| g != cur_f);
                         let Some(g) = other else { break };
-                        if seen.contains(&g) {
+                        if seen.contains(g) {
                             break;
                         }
-                        if !self.edge_is_soft(v, via, fnorm[cur_f], fnorm[g], cos_soft) {
+                        let soft = match hard.get(e).copied().unwrap_or(0) {
+                            0 => fnorm[cur_f].dot(fnorm[g]) >= cos_soft - 1e-9,
+                            h => h == 1,
+                        };
+                        if !soft {
                             break;
                         }
                         seen.insert(g);
@@ -408,9 +568,14 @@ impl PolyMesh {
                 }
                 cn.push(acc.normalize_or_zero());
             }
-            out.push(cn);
+            cn
+        };
+        if par {
+            (0..self.f.len()).into_par_iter().map_init(Seen::default, |seen, fi| face_normals(seen, fi)).collect()
+        } else {
+            let mut seen = Seen::default();
+            (0..self.f.len()).map(|fi| face_normals(&mut seen, fi)).collect()
         }
-        out
     }
 
     /// Ray hit against the mesh (object space). Returns (t, face index).
@@ -2396,5 +2561,287 @@ mod border_loop_tests {
         assert_eq!(path.len(), 11);
         // a closed loop takes the shorter arc, not the long way around
         assert_eq!(edge_loop_path(&topo, l[0], l[2]).unwrap().len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod topo_cache_tests {
+    use super::*;
+    use crate::primitives;
+
+    const _: fn() = || {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<PolyMesh>();
+        send_sync::<TopoCache>();
+    };
+
+    fn gen(ty: &str, json: &str) -> PolyMesh {
+        primitives::generate(ty, &serde_json::from_str(json).unwrap()).unwrap()
+    }
+    fn cube() -> PolyMesh {
+        gen("polyCube", "{}")
+    }
+
+    /// The pre-Phase-1 `corner_normals` (per-corner HashSet, string lookups into `edge_hard`), verbatim.
+    #[allow(clippy::while_let_loop)]
+    fn corner_normals_reference(pm: &PolyMesh) -> Vec<Vec<DVec3>> {
+        let fnorm: Vec<DVec3> = (0..pm.f.len()).map(|i| pm.face_normal(i).normalize_or_zero()).collect();
+        let topo = pm.build_topo();
+        let cos_soft = (pm.soft_angle.clamp(0.0, 180.0) * crate::math::D2R).cos();
+        let hard_edge = |a: u32, b: u32| -> Option<bool> { pm.edge_hard.as_ref().and_then(|m| m.get(&ekey(a, b).to_string()).copied()) };
+        let mut out = Vec::with_capacity(pm.f.len());
+        for (fi, face) in pm.f.iter().enumerate() {
+            let n = face.len();
+            let mut cn = Vec::with_capacity(n);
+            for ci in 0..n {
+                let v = face[ci];
+                let prev = face[(ci + n - 1) % n];
+                let next = face[(ci + 1) % n];
+                let mut acc = fnorm[fi];
+                let mut seen = HashSet::new();
+                seen.insert(fi);
+                for start_nb in [prev, next] {
+                    let mut cur_f = fi;
+                    let mut via = start_nb;
+                    loop {
+                        let Some(e) = topo.edge(v, via) else { break };
+                        let other = topo.edge_faces[e].iter().copied().find(|&g| g != cur_f);
+                        let Some(g) = other else { break };
+                        if seen.contains(&g) {
+                            break;
+                        }
+                        let soft = match hard_edge(v, via) {
+                            Some(h) => !h,
+                            None => fnorm[cur_f].dot(fnorm[g]) >= cos_soft - 1e-9,
+                        };
+                        if !soft {
+                            break;
+                        }
+                        seen.insert(g);
+                        acc += fnorm[g];
+                        let gf = &pm.f[g];
+                        let m = gf.len();
+                        let Some(pos) = gf.iter().position(|&x| x == v) else { break };
+                        let a = gf[(pos + m - 1) % m];
+                        let b = gf[(pos + 1) % m];
+                        via = if a == via { b } else { a };
+                        cur_f = g;
+                    }
+                }
+                cn.push(acc.normalize_or_zero());
+            }
+            out.push(cn);
+        }
+        out
+    }
+
+    fn bits(n: &[Vec<DVec3>]) -> Vec<Vec<[u64; 3]>> {
+        n.iter().map(|f| f.iter().map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]).collect()).collect()
+    }
+
+    /// Meshes covering closed quads, n-gon caps, borders, high-valence fans, and the rayon path.
+    fn normal_meshes() -> Vec<(&'static str, PolyMesh)> {
+        let mut open_cyl = gen("polyCylinder", r#"{"subdivisionsAxis":12}"#);
+        let top = (0..open_cyl.f.len()).find(|&f| open_cyl.f[f].len() > 4 && open_cyl.face_normal(f).y > 0.5).unwrap();
+        open_cyl.f.remove(top);
+        let ngon = polygon_from_points(&[
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(2.0, 0.0, 0.0),
+            DVec3::new(2.0, 0.0, 2.0),
+            DVec3::new(1.0, 0.0, 0.7),
+            DVec3::new(0.0, 0.0, 2.0),
+            DVec3::new(-0.5, 0.0, 1.0),
+            DVec3::new(-0.2, 0.3, 0.4),
+        ]);
+        let mut twisted = primitives::torus(3.0, 1.0, 0.0, 70, 70);
+        for (i, p) in twisted.v.iter_mut().enumerate() {
+            p.y += ((i * 7919) % 13) as f64 * 0.01;
+        }
+        vec![
+            ("cube", cube()),
+            ("cube_subdiv", gen("polyCube", r#"{"subdivisionsWidth":3,"subdivisionsHeight":2,"subdivisionsDepth":4}"#)),
+            ("torus", primitives::torus(3.0, 1.0, 0.0, 8, 6)),
+            ("torus_big", primitives::torus(3.0, 1.0, 0.0, 70, 70)),
+            ("torus_bumpy_big", twisted),
+            ("cylinder_ngon_caps", gen("polyCylinder", r#"{"subdivisionsAxis":12}"#)),
+            ("ngon", ngon),
+            ("disc", gen("polyDisc", r#"{"sides":9,"subdivisions":2}"#)),
+            ("plane_border", gen("polyPlane", r#"{"subdivisionsWidth":5,"subdivisionsHeight":3}"#)),
+            ("plane_border_big", gen("polyPlane", r#"{"subdivisionsWidth":70,"subdivisionsHeight":70}"#)),
+            ("open_cylinder", open_cyl),
+            ("cone_fan", gen("polyCone", r#"{"subdivisionsAxis":80}"#)),
+            ("sphere", primitives::sphere(1.0, 48, 24)),
+        ]
+    }
+
+    /// edge_hard variants: none, all hard, all soft, mixed, plus keys the lookup must ignore.
+    fn hard_variants(pm: &PolyMesh) -> Vec<Option<BTreeMap<String, bool>>> {
+        let topo = pm.build_topo();
+        let key = |&(a, b): &(u32, u32)| ekey(a, b).to_string();
+        let mut mixed: BTreeMap<String, bool> = topo.edges.iter().enumerate().filter(|(i, _)| i % 3 != 2).map(|(i, e)| (key(e), i % 3 == 0)).collect();
+        if let Some(&(a, b)) = topo.edges.iter().find(|&&(a, b)| a < b) {
+            // reversed pair, leading zero, junk and a missing edge: never matched by `ekey(..).to_string()`
+            mixed.insert((b as u64 * KM + a as u64).to_string(), true);
+            mixed.insert(format!("0{}", ekey(a, b)), true);
+            mixed.insert("not-a-key".into(), true);
+        }
+        mixed.insert(ekey(pm.v.len() as u32, pm.v.len() as u32 + 1).to_string(), true);
+        vec![
+            None,
+            Some(BTreeMap::new()),
+            Some(topo.edges.iter().map(|e| (key(e), true)).collect()),
+            Some(topo.edges.iter().map(|e| (key(e), false)).collect()),
+            Some(mixed),
+        ]
+    }
+
+    #[test]
+    fn corner_normals_match_reference_bit_for_bit() {
+        for (name, base) in normal_meshes() {
+            for eh in hard_variants(&base) {
+                for soft in [0.0, 60.0, 180.0] {
+                    let mut pm = base.clone();
+                    pm.soft_angle = soft;
+                    pm.edge_hard = eh.clone();
+                    let want = corner_normals_reference(&pm);
+                    let got = pm.corner_normals();
+                    assert_eq!(bits(&got), bits(&want), "{name} soft={soft} edge_hard={}", eh.as_ref().map_or(0, |m| m.len()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corner_normals_match_reference_past_km_vertices() {
+        // ekey aliases indices >= KM ((0, KM + 5) and (1, 5) share a key): the table must keep that
+        let k = KM as u32;
+        let mut v = vec![DVec3::ZERO; KM as usize + 8];
+        let mut put = |i: u32, p: DVec3| v[i as usize] = p;
+        put(0, DVec3::new(0.0, 0.0, 0.0));
+        put(k + 5, DVec3::new(1.0, 0.0, 0.0));
+        put(k + 6, DVec3::new(0.5, 1.0, 0.0));
+        put(k + 7, DVec3::new(0.5, -1.0, 0.3));
+        put(1, DVec3::new(3.0, 0.0, 0.0));
+        put(5, DVec3::new(4.0, 0.0, 0.0));
+        put(6, DVec3::new(3.5, 1.0, 0.0));
+        put(7, DVec3::new(3.5, -1.0, 0.3));
+        let f = vec![vec![0, k + 5, k + 6], vec![k + 5, 0, k + 7], vec![1, 5, 6], vec![5, 1, 7]];
+        let mut pm = PolyMesh::new(v, f);
+        for soft in [0.0, 180.0] {
+            for h in [true, false] {
+                pm.soft_angle = soft;
+                pm.edge_hard = Some([(ekey(1, 5).to_string(), h)].into_iter().collect());
+                assert_eq!(bits(&pm.corner_normals()), bits(&corner_normals_reference(&pm)), "soft={soft} hard={h}");
+            }
+        }
+    }
+
+    #[test]
+    fn triangulate_all_matches_per_face() {
+        for (name, pm) in normal_meshes() {
+            let want: Vec<_> = (0..pm.f.len()).map(|fi| pm.triangulate_face(fi)).collect();
+            assert_eq!(pm.triangulate_all(), want, "{name}");
+        }
+    }
+
+    fn topo_meshes() -> Vec<(&'static str, PolyMesh)> {
+        let p = |x: f64, y: f64, z: f64| DVec3::new(x, y, z);
+        // three faces on the edge 0-1
+        let nonmanifold = PolyMesh::new(vec![p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(0.5, 1.0, 0.0), p(0.5, -1.0, 0.0), p(0.5, 0.0, 1.0)], vec![vec![0, 1, 2], vec![1, 0, 3], vec![0, 1, 4]]);
+        let mut isolated = cube();
+        isolated.v.extend([p(9.0, 9.0, 9.0), p(-9.0, 0.0, 0.0)]);
+        let out_of_range = PolyMesh::new(vec![p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(0.0, 1.0, 0.0)], vec![vec![0, 1, 2], vec![2, 1, 7]]);
+        let mut v = normal_meshes();
+        v.extend([("nonmanifold", nonmanifold), ("isolated_verts", isolated), ("out_of_range", out_of_range), ("empty", PolyMesh::default())]);
+        v
+    }
+
+    #[test]
+    fn topo_equals_build_topo() {
+        for (name, pm) in topo_meshes() {
+            let t = pm.topo();
+            assert_eq!(*t, pm.build_topo(), "{name}");
+            assert!(Arc::ptr_eq(&t, &pm.topo()), "{name}: second call must hit");
+            assert_eq!(*pm.topo(), pm.build_topo(), "{name}");
+        }
+    }
+
+    /// Fill the cache, apply `edit`, and check the next `topo()` is a fresh, correct build.
+    fn assert_stale_after(name: &str, edit: impl FnOnce(&mut PolyMesh)) {
+        let mut pm = gen("polyCube", r#"{"subdivisionsWidth":2}"#);
+        let before = pm.topo();
+        edit(&mut pm);
+        let after = pm.topo();
+        assert!(!Arc::ptr_eq(&before, &after), "{name}: stale cache returned");
+        assert_eq!(*after, pm.build_topo(), "{name}");
+    }
+
+    #[test]
+    fn topo_cache_goes_stale_on_connectivity_edits() {
+        assert_stale_after("face index", |pm| pm.f[0][0] = pm.f[1][2]);
+        assert_stale_after("push face", |pm| {
+            let f = pm.f[0].iter().rev().copied().collect();
+            pm.f.push(f);
+        });
+        assert_stale_after("swap faces", |pm| pm.f.swap(0, 3));
+        assert_stale_after("push vertex", |pm| pm.v.push(DVec3::ONE));
+        assert_stale_after("remove face", |pm| {
+            pm.f.pop();
+        });
+        assert_stale_after("rotate a face", |pm| pm.f[2].rotate_left(1));
+    }
+
+    #[test]
+    fn topo_cache_survives_position_and_attribute_edits() {
+        let mut pm = cube();
+        let t = pm.topo();
+        for p in &mut pm.v {
+            *p *= 2.0;
+        }
+        pm.soft_angle = 10.0;
+        pm.edge_hard = Some([(ekey(0, 1).to_string(), true)].into_iter().collect());
+        assert!(Arc::ptr_eq(&t, &pm.topo()));
+        pm.invalidate_topo_cache();
+        let t2 = pm.topo();
+        assert!(!Arc::ptr_eq(&t, &t2));
+        assert_eq!(*t2, *t);
+    }
+
+    #[test]
+    fn clones_get_their_own_cache_slot() {
+        let mut a = cube();
+        let ta = a.topo();
+        // a mutated clone rebuilds into its own slot, the original keeps its own
+        let mut b = a.clone();
+        assert!(Arc::ptr_eq(&ta, &b.topo()), "a fresh clone reuses the original's topology");
+        b.f.swap(0, 1);
+        let tb = b.topo();
+        assert_eq!(*tb, b.build_topo());
+        assert!(Arc::ptr_eq(&ta, &a.topo()), "the clone's rebuild touched the original");
+        // mutating the original does not make an unmutated clone stale
+        let c = a.clone();
+        a.f.pop();
+        assert_eq!(*a.topo(), a.build_topo());
+        assert!(Arc::ptr_eq(&ta, &c.topo()));
+        assert_eq!(*c.topo(), c.build_topo());
+        // a clone of an invalidated mesh starts empty, without touching the source
+        a.invalidate_topo_cache();
+        let d = a.clone();
+        assert_eq!(*d.topo(), d.build_topo());
+    }
+
+    #[test]
+    fn cache_is_invisible_to_eq_and_serde() {
+        let pm = cube();
+        let cold = serde_json::to_string(&pm).unwrap();
+        let _ = pm.topo();
+        assert_eq!(pm, pm.clone());
+        assert_eq!(pm, cube(), "a filled cache must not affect ==");
+        let warm = serde_json::to_string(&pm).unwrap();
+        assert_eq!(cold, warm);
+        assert!(!warm.contains("cache"));
+        let back: PolyMesh = serde_json::from_str(&warm).unwrap();
+        assert_eq!(back, pm);
+        assert_eq!(*back.topo(), pm.build_topo());
     }
 }
