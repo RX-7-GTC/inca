@@ -4787,6 +4787,37 @@ impl Scene {
         })
     }
 
+    /// Test support: a stable hash of the saved scene (geometry, transforms, attrs, names; not `node.rev` or the id counter, which undo does not rewind).
+    /// `#[doc(hidden)] pub` instead of a cargo feature: no Cargo.toml changes, and it adds no state.
+    #[doc(hidden)]
+    pub fn scene_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        fn walk(v: &Value, h: &mut std::collections::hash_map::DefaultHasher) {
+            match v {
+                // sorted keys: the hash must not depend on map insertion order
+                Value::Object(m) => {
+                    let mut keys: Vec<&String> = m.keys().collect();
+                    keys.sort();
+                    for k in keys {
+                        k.hash(h);
+                        walk(&m[k], h);
+                    }
+                }
+                Value::Array(a) => {
+                    a.len().hash(h);
+                    a.iter().for_each(|x| walk(x, h));
+                }
+                _ => v.to_string().hash(h),
+            }
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut d = self.serialize();
+        // the id counter only rises (undo keeps it so ids are never reused)
+        d.as_object_mut().unwrap().remove("idCounter");
+        walk(&d, &mut h);
+        h.finish()
+    }
+
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.deps = Default::default();
