@@ -35,3 +35,7 @@ harness = false
 [[bench]]
 name = "kernel_vs_old"
 harness = false
+
+[[bench]]
+name = "selection_scene"
+harness = false
