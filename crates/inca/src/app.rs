@@ -1278,6 +1278,10 @@ impl IncaApp {
         }
         self.face_loop_click = None;
         self.s.checkpoint("selection mode");
+        if m.is_some() && self.s.comp_mode.is_none() {
+            // The transform tab is hidden in component mode; start on the shape tab.
+            self.panels.ae_tab = 0;
+        }
         if let Some(c) = m {
             self.last_comp_mode = c;
         }

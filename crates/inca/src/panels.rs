@@ -1015,6 +1015,12 @@ fn outliner_drag_text(names: &[String]) -> String {
     lines.join("\n")
 }
 
+/// Outliner rows show object selection only; component mode has no selected object row, as in
+/// Maya. The component hilite is still drawn in the viewport.
+fn outliner_selected(s: &inca_core::scene::Scene, id: &str) -> bool {
+    s.comp_mode.is_none() && s.sel.iter().any(|x| x == id)
+}
+
 fn outliner_row(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, depth: usize, filter: &str, rows: &mut Vec<String>) {
     if !matches_filter(app, id, filter) {
         return;
@@ -1038,8 +1044,8 @@ fn outliner_row(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, depth: usize, fi
     }
     let has_kids = !kids.is_empty() || shape_name.is_some();
     let open = has_kids && (app.panels.expanded.contains(id) || !filter.is_empty());
-    let selected = app.s.sel.iter().any(|s| s == id) || app.s.hilite().iter().any(|s| s == id);
-    let child_sel = !selected && app.s.sel.iter().any(|s| app.s.is_ancestor(id, s));
+    let selected = outliner_selected(&app.s, id);
+    let child_sel = app.s.comp_mode.is_none() && !selected && app.s.sel.iter().any(|s| app.s.is_ancestor(id, s));
     // hidden here or above
     let mut hidden = false;
     let mut p = Some(id.to_string());
@@ -1145,7 +1151,12 @@ fn outliner_row(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, depth: usize, fi
         }
     } else if resp.clicked() {
         app.panels.ol_active = true;
-        app.s.checkpoint_selection("select");
+        // Maya leaves component mode when an object row is clicked in the Outliner.
+        if app.s.comp_mode.is_some() {
+            app.set_comp_mode(None);
+        } else {
+            app.s.checkpoint_selection("select");
+        }
         let anchor = app.panels.ol_anchor.clone().filter(|a| app.panels.ol_rows.contains(a));
         if m.shift && !startup && anchor.is_some() {
             let a = app.panels.ol_rows.iter().position(|x| Some(x) == anchor.as_ref()).unwrap();
@@ -7628,7 +7639,12 @@ pub fn show_material_attributes(app: &mut IncaApp) {
 
 fn ae_tabs(app: &IncaApp, id: &str) -> Vec<(String, NodeRef)> {
     let Some(n) = app.s.node(id) else { return vec![] };
-    let mut tabs: Vec<(String, NodeRef)> = vec![(n.name.clone(), NodeRef::Dag(id.to_string()))];
+    // In component mode Maya shows the shape/history tabs, not the transform tab.
+    let mut tabs: Vec<(String, NodeRef)> = if app.s.comp_mode.is_none() {
+        vec![(n.name.clone(), NodeRef::Dag(id.to_string()))]
+    } else {
+        vec![]
+    };
     if let Some(sn) = &n.shape_name {
         tabs.push((sn.clone(), NodeRef::Dag(id.to_string())));
     } else if n.extra.as_object().is_some_and(|e| !e.is_empty()) {
@@ -7692,13 +7708,10 @@ fn shading_attribute_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
         return;
     }
     let mut tab = app.panels.ae_tab.min(tabs.len().saturating_sub(1));
-    ui.horizontal_wrapped(|ui| {
-        for (i, (t, _)) in tabs.iter().enumerate() {
-            if ui.selectable_label(tab == i, t).clicked() {
-                tab = i;
-            }
-        }
-    });
+    let labels: Vec<&str> = tabs.iter().map(|(t, _)| t.as_str()).collect();
+    if let Some(i) = crate::content_browser::tabs(ui, &labels, tab) {
+        tab = i;
+    }
     app.panels.ae_tab = tab;
     ui.horizontal(|ui| {
         ui.label(RichText::new("node:").color(theme::TEXT_DIM));
@@ -7925,13 +7938,10 @@ pub fn attribute_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
                 return;
             }
             let mut tab = app.panels.ae_dep_tab.min(tabs.len() - 1);
-            ui.horizontal_wrapped(|ui| {
-                for (i, (t, _)) in tabs.iter().enumerate() {
-                    if ui.selectable_label(tab == i, t).clicked() {
-                        tab = i;
-                    }
-                }
-            });
+            let labels: Vec<&str> = tabs.iter().map(|(t, _)| t.as_str()).collect();
+            if let Some(i) = crate::content_browser::tabs(ui, &labels, tab) {
+                tab = i;
+            }
             app.panels.ae_dep_tab = tab;
             let (title, tid) = &tabs[tab];
             ui.horizontal(|ui| {
@@ -7965,6 +7975,11 @@ pub fn attribute_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
             tab = node_tabs.len() + i;
         }
     }
+    let mut labels: Vec<&str> = node_tabs.iter().map(|(t, _)| t.as_str()).collect();
+    labels.extend(layer_tabs.iter().map(|(_, name)| name.as_str()));
+    if base_slot == 1 {
+        labels.push("BaseAnimation");
+    }
     ui.horizontal(|ui| {
         let scroll_w = (ui.available_width() - 64.0).max(80.0);
         let out = egui::ScrollArea::horizontal()
@@ -7972,27 +7987,10 @@ pub fn attribute_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
             .max_width(scroll_w)
             .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .horizontal_scroll_offset(app.panels.ae_tab_scroll)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (i, (t, _)) in node_tabs.iter().enumerate() {
-                        if ui.selectable_label(tab == i, t).clicked() {
-                            tab = i;
-                        }
-                    }
-                    for (i, (_, name)) in layer_tabs.iter().enumerate() {
-                        let idx = node_tabs.len() + i;
-                        if ui.selectable_label(tab == idx, name).clicked() {
-                            tab = idx;
-                        }
-                    }
-                    if base_slot == 1 {
-                        let idx = node_tabs.len() + layer_tabs.len();
-                        if ui.selectable_label(tab == idx, "BaseAnimation").clicked() {
-                            tab = idx;
-                        }
-                    }
-                });
-            });
+            .show(ui, |ui| crate::content_browser::tabs(ui, &labels, tab));
+        if let Some(i) = out.inner {
+            tab = i;
+        }
         let max_scroll = (out.content_size.x - out.inner_rect.width()).max(0.0);
         app.panels.ae_tab_scroll = out.state.offset.x.min(max_scroll);
         if ui.small_button("◀").on_hover_text("Scroll tabs left").clicked() {
@@ -8020,7 +8018,7 @@ pub fn attribute_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
     // node row: transform/shape label, Focus, Presets, lock; then Show/Hide
     ui.horizontal(|ui| {
         let kind = match &tab_ref {
-            NodeRef::Dag(_) if node_i == 0 => "transform:",
+            NodeRef::Dag(_) if node_i == 0 && app.s.comp_mode.is_none() => "transform:",
             NodeRef::Dag(_) => "shape:",
             NodeRef::History(..) => "history:",
             NodeRef::Material(_) => "material:",
@@ -8341,7 +8339,7 @@ fn ae_body(app: &mut IncaApp, ui: &mut egui::Ui, tabs: &[(String, NodeRef)], tab
     let (_, r) = tabs[tab].clone();
     let mut cb_rows: Vec<CbRow> = Vec::new();
     match &r {
-        NodeRef::Dag(id) if tab == 0 => {
+        NodeRef::Dag(id) if tab == 0 && app.s.comp_mode.is_none() => {
             let targets = vec![r.clone()];
             let published: Vec<(String, ChanKind)> = app.s.node(id).map(|n| {
                 n.published
@@ -9510,6 +9508,22 @@ mod tests {
     }
 
     #[test]
+    fn attribute_editor_hides_the_transform_tab_in_component_mode() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        let nid = app.s.create_mesh("polyCube", &Params::new(), None);
+        let object = app.s.name_of(&nid);
+        let shape = app.s.node(&nid).unwrap().shape_name.clone().unwrap();
+        assert_eq!(ae_tabs(&app, &nid).first().map(|t| t.0.as_str()), Some(object.as_str()));
+        app.s.set_comp_mode(Some(inca_core::scene::CompMode::Vertex));
+        let tabs = ae_tabs(&app, &nid);
+        assert_eq!(tabs.first().map(|t| t.0.as_str()), Some(shape.as_str()), "shape tab must come first: {tabs:?}");
+        assert!(!tabs.iter().any(|(n, _)| n == &object), "transform tab must be hidden in component mode: {tabs:?}");
+    }
+
+    #[test]
     fn display_layer_attribute_editor_tabs_include_the_layer_manager() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
@@ -10087,6 +10101,18 @@ mod tests {
         let text = outliner_drag_text(&many);
         assert!(text.contains("+10 more"), "{text}");
         assert!(text.lines().count() <= 8, "the preview must stay bounded: {text}");
+    }
+
+    #[test]
+    fn outliner_hides_object_selection_in_component_mode() {
+        let mut s = inca_core::scene::Scene::new();
+        let id = s.create_mesh("polyCube", &Params::new(), None);
+        s.select(std::slice::from_ref(&id), SelMode::Replace);
+        assert!(outliner_selected(&s, &id));
+        s.set_comp_mode(Some(inca_core::scene::CompMode::Vertex));
+        assert!(!outliner_selected(&s, &id), "the object row must lose its selection");
+        s.set_comp_mode(None);
+        assert!(outliner_selected(&s, &id));
     }
 
     #[test]

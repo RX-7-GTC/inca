@@ -1391,7 +1391,7 @@ fn toolbar(app: &mut IncaApp, ui: &mut egui::Ui) {
 
 /// The Shelf/Layer Editor tab strip: transparent inactive tabs, the active one filled with the
 /// panel background, and the strip itself in the darker panel colour.
-fn tabs(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
+pub(crate) fn tabs(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
     let mut clicked = None;
     egui::Frame::NONE.fill(theme::BG2).show(ui, |ui| {
         ui.set_width(ui.available_width());
