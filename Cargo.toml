@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/inca-core", "crates/inca"]
+members = ["crates/inca-mesh", "crates/inca-core", "crates/inca"]
 
 [workspace.package]
 version = "2.1.1"

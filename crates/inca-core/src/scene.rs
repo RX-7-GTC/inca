@@ -12,7 +12,8 @@ use crate::primitives;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 pub type Id = String;
 
@@ -265,7 +266,9 @@ pub struct MeshShape {
     pub nurbs: bool,
     /// Dependency-node ids of the construction-history chain, first input to last output.
     pub history: Vec<Id>,
-    pub mesh: PolyMesh,
+    /// Shared with history caches and undo snapshots: edit through `Arc::make_mut`
+    /// (copy-on-write) or replace with `Arc::new`.
+    pub mesh: Arc<PolyMesh>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -593,9 +596,56 @@ pub enum NodeRef {
 #[derive(Clone)]
 pub struct Snapshot {
     pub label: String,
-    pub data: Value,
-    /// Only the selection/mode/hilite fields need restoring; the scene itself is unchanged.
-    pub selection_only: bool,
+    pub state: SceneState,
+}
+
+impl Snapshot {
+    /// Selection gestures only store the selection state (no `core`); the scene is unchanged.
+    pub fn selection_only(&self) -> bool {
+        self.state.core.is_none()
+    }
+}
+
+/// The part of a [`Scene`] an undo step restores. Cloning it is cheap for geometry: meshes,
+/// history caches and dependency nodes are shared `Arc`s, copied only when one side edits them.
+/// `names` is not stored: undo rebuilds it ([`Scene::rebuild_names`]).
+#[derive(Clone)]
+pub struct SceneState {
+    /// What `.inca` saves; `None` for a selection-only step.
+    pub core: Option<Box<CoreState>>,
+    // the JS `Undo.snapshot` extras: component mode, hilite, component selections and the
+    // Edit Pivot tool state (not written to scene files)
+    pub sel: Vec<Id>,
+    pub comp_mode: Option<CompMode>,
+    pub hilite: Vec<Id>,
+    pub comp: HashMap<Id, CompSel>,
+    pub pivot_orientation: Option<(Vec<String>, [f64; 4])>,
+    pub comp_pivot: Option<CompPivot>,
+    pub comp_pivot_sel: Option<u64>,
+}
+
+/// Everything `Scene::serialize` writes (except the selection, kept in [`SceneState`]).
+#[derive(Clone)]
+pub struct CoreState {
+    pub nodes: IndexMap<Id, Node>,
+    pub deps: crate::graph::DepGraph,
+    pub roots: Vec<Id>,
+    pub default_mat: Id,
+    pub layers: Vec<Layer>,
+    pub anim: Anim,
+    pub anim_layers: Vec<AnimLayer>,
+    pub anim_layer_current: Option<Id>,
+    pub anim_base_lock: bool,
+    pub anim_base_ghost: bool,
+    pub anim_base_ghost_color: [f32; 3],
+    pub anim_solo_saved: Vec<(Id, bool, bool)>,
+    pub anim_static: IndexMap<String, f64>,
+    pub conns: Vec<Conn>,
+    pub constraints: Vec<Constraint>,
+    pub characters: Vec<crate::hik::Character>,
+    pub time: TimeState,
+    pub render: Params,
+    pub id_counter: u64,
 }
 
 pub struct Scene {
@@ -645,9 +695,12 @@ pub struct Scene {
     pub msgs: Vec<(MsgKind, String)>,
     /// Node renames from the last command batch, consumed by the UI to fix name references.
     pub name_changes: Vec<(String, String)>,
-    pub undo_stack: Vec<Snapshot>,
-    pub redo_stack: Vec<Snapshot>,
+    pub undo_stack: VecDeque<Snapshot>,
+    pub redo_stack: VecDeque<Snapshot>,
     pub undo_limit: usize,
+    /// Count of undo/redo restores (not saved, not part of a snapshot). Restored nodes get
+    /// `rev = undo_epoch << 32`, above any rev they had before (see [`Scene::undo`]).
+    pub undo_epoch: u64,
     /// Edit Pivot's custom world orientation: the selection it belongs to and the quaternion.
     /// Tool state included in undo snapshots, not written to scene files.
     pub pivot_orientation: Option<(Vec<String>, [f64; 4])>,
@@ -715,9 +768,10 @@ impl Scene {
             modified: false,
             msgs: vec![],
             name_changes: vec![],
-            undo_stack: vec![],
-            redo_stack: vec![],
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
             undo_limit: 100,
+            undo_epoch: 0,
             pivot_orientation: None,
             comp_pivot: None,
             comp_pivot_sel: None,
@@ -1214,12 +1268,14 @@ impl Scene {
                 match faces {
                     None => {
                         m.material = mat.into();
-                        m.mesh.fm = None;
+                        if m.mesh.fm.is_some() {
+                            Arc::make_mut(&mut m.mesh).fm = None;
+                        }
                         bake_fm(m);
                     }
                     Some(fs) => {
                         let nf = m.mesh.f.len();
-                        let fm = m.mesh.fm.get_or_insert_with(|| vec![None; nf]);
+                        let fm = Arc::make_mut(&mut m.mesh).fm.get_or_insert_with(|| vec![None; nf]);
                         fm.resize(nf, None);
                         for &f in fs {
                             if f < nf {
@@ -1256,8 +1312,8 @@ impl Scene {
                 if m.material == id {
                     m.material = def.clone();
                 }
-                if let Some(fm) = &mut m.mesh.fm {
-                    for x in fm.iter_mut() {
+                if m.mesh.fm.as_ref().is_some_and(|fm| fm.iter().any(|x| x.as_deref() == Some(id))) {
+                    for x in Arc::make_mut(&mut m.mesh).fm.iter_mut().flatten() {
                         if x.as_deref() == Some(id) {
                             *x = None;
                         }
@@ -1339,7 +1395,7 @@ impl Scene {
     pub fn create_mesh(&mut self, gen: &str, params: &Params, name: Option<&str>) -> Id {
         let info = primitives::gen_info(gen);
         let base = name.map(String::from).unwrap_or_else(|| format!("{}1", info.map(|g| g.base).unwrap_or("polySurface")));
-        let shape = Shape::Mesh(Box::new(MeshShape { material: self.default_mat.clone(), smooth_level: 0, nurbs: info.is_some_and(|g| g.nurbs), history: vec![], mesh: PolyMesh::default() }));
+        let shape = Shape::Mesh(Box::new(MeshShape { material: self.default_mat.clone(), smooth_level: 0, nurbs: info.is_some_and(|g| g.nurbs), history: vec![], mesh: Arc::default() }));
         let id = self.make_dag("mesh", &base, None, shape, false, None);
         let mut p = primitives::default_params(gen);
         for (k, v) in params {
@@ -1352,7 +1408,7 @@ impl Scene {
     /// A mesh without construction history (its data lives in a hidden meshData node).
     pub fn create_mesh_from(&mut self, pm: PolyMesh, name: &str, material: Option<&str>, parent: Option<&str>) -> Id {
         let mat = material.map(String::from).unwrap_or(self.default_mat.clone());
-        let shape = Shape::Mesh(Box::new(MeshShape { material: mat, smooth_level: 0, nurbs: false, history: vec![], mesh: PolyMesh::default() }));
+        let shape = Shape::Mesh(Box::new(MeshShape { material: mat, smooth_level: 0, nurbs: false, history: vec![], mesh: Arc::default() }));
         let id = self.make_dag("mesh", name, parent, shape, false, None);
         self.bake_mesh(&id, pm);
         id
@@ -2054,7 +2110,7 @@ impl Scene {
             .map(|n| n.id.clone())
             .collect();
         for u in users {
-            let pm = self.nodes[&u].mesh().unwrap().mesh.clone();
+            let pm = Arc::clone(&self.nodes[&u].mesh().unwrap().mesh);
             self.bake_mesh(&u, pm);
         }
         self.touch();
@@ -2105,7 +2161,7 @@ impl Scene {
     /// Cached output of one history node (not saved with the scene).
     pub fn history_out(&self, mesh_id: &str, idx: usize) -> Option<PolyMesh> {
         let hid = self.nodes.get(mesh_id)?.mesh()?.history.get(idx)?;
-        self.deps.node(hid)?.mesh_out.clone()
+        self.deps.node(hid)?.mesh_out.as_ref().map(|m| (**m).clone())
     }
 
     /// Recompute the mesh output before history entry `upto` without changing caches.
@@ -2185,18 +2241,20 @@ impl Scene {
         let Some(ms) = self.nodes.get(id).and_then(|n| n.mesh()) else { return OpOut::default() };
         let history = ms.history.clone();
         let mut start = from.min(history.len());
-        let mut pm = if start > 0 {
+        let mut pm: Arc<PolyMesh> = if start > 0 {
             match self.deps.node(&history[start - 1]).and_then(|n| n.mesh_out.clone()) {
                 Some(m) => m,
                 None => {
                     start = 0;
-                    PolyMesh::default()
+                    Arc::default()
                 }
             }
         } else {
-            PolyMesh::default()
+            Arc::default()
         };
+        // `last.mesh` is filled from `pm` once, after the loop
         let mut last = OpOut::default();
+        let ran = start < history.len();
         for hid in history.iter().skip(start) {
             let Some(node) = self.deps.node(hid) else { continue };
             let ty = node.kind.clone();
@@ -2204,17 +2262,20 @@ impl Scene {
             let result = ops::apply(&ty, &pm, &params, self);
             let Some(node) = self.deps.node_mut(hid) else { continue };
             match result {
-                Ok(out) => {
-                    pm = out.mesh.clone();
+                Ok(mut out) => {
+                    pm = Arc::new(std::mem::take(&mut out.mesh));
                     node.error = None;
                     last = out;
                 }
                 Err(e) => {
                     node.error = Some(e);
-                    last = OpOut { mesh: pm.clone(), ..Default::default() };
+                    last = OpOut::default();
                 }
             }
-            node.mesh_out = Some(pm.clone());
+            node.mesh_out = Some(Arc::clone(&pm));
+        }
+        if ran {
+            last.mesh = (*pm).clone();
         }
         let n = self.nodes.get_mut(id).unwrap();
         let ms = n.mesh_mut().unwrap();
@@ -2273,7 +2334,10 @@ impl Scene {
         }
     }
 
-    pub fn bake_mesh(&mut self, id: &str, pm: PolyMesh) {
+    /// Replace the mesh's history with a single meshData node holding `pm` (a `PolyMesh` or a
+    /// shared `Arc<PolyMesh>`, which is not copied).
+    pub fn bake_mesh(&mut self, id: &str, pm: impl Into<Arc<PolyMesh>>) {
+        let pm: Arc<PolyMesh> = pm.into();
         let ids = self.nodes.get(id).and_then(|n| n.mesh()).map(|m| m.history.clone()).unwrap_or_default();
         for hid in ids {
             if let Some(n) = self.deps.remove(&hid) {
@@ -2282,7 +2346,7 @@ impl Scene {
         }
         let hid = self.new_id("h");
         let mut node = crate::graph::DepNode::new(&hid, &format!("meshData#{hid}"), "meshData");
-        let data = serde_json::to_value(&pm).unwrap_or(Value::Null);
+        let data = serde_json::to_value(&*pm).unwrap_or(Value::Null);
         node.add_attr("data", crate::graph::AttrSpec::any(data));
         node.mesh_out = Some(pm.clone());
         self.deps.insert(node);
@@ -2298,7 +2362,7 @@ impl Scene {
     }
 
     pub fn delete_history(&mut self, id: &str) {
-        if let Some(pm) = self.nodes.get(id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) {
+        if let Some(pm) = self.nodes.get(id).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh)) {
             self.bake_mesh(id, pm);
         }
     }
@@ -2308,7 +2372,7 @@ impl Scene {
         if keep_history {
             return self.add_history(id, ty, params);
         }
-        let Some(pm) = self.nodes.get(id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { return OpOut::default() };
+        let Some(pm) = self.nodes.get(id).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh)) else { return OpOut::default() };
         match ops::apply(ty, &pm, &params, self) {
             Ok(out) => {
                 self.bake_mesh(id, out.mesh.clone());
@@ -2316,7 +2380,7 @@ impl Scene {
             }
             Err(e) => {
                 self.warn(e);
-                OpOut { mesh: pm, ..Default::default() }
+                OpOut { mesh: Arc::unwrap_or_clone(pm), ..Default::default() }
             }
         }
     }
@@ -2386,7 +2450,7 @@ impl Scene {
 
     pub fn separate(&mut self, id: &str) -> Vec<Id> {
         let Some(ms) = self.nodes.get(id).and_then(|n| n.mesh()) else { return vec![] };
-        let pm = ms.mesh.clone();
+        let pm = Arc::clone(&ms.mesh);
         let mat = ms.material.clone();
         let groups = pm.components_connected();
         if groups.len() < 2 {
@@ -2682,7 +2746,7 @@ impl Scene {
                                 n.rev += 1;
                             }
                             Shape::Mesh(m) if attr == "softAngle" => {
-                                m.mesh.soft_angle = f.unwrap_or(60.0).clamp(0.0, 180.0);
+                                Arc::make_mut(&mut m.mesh).soft_angle = f.unwrap_or(60.0).clamp(0.0, 180.0);
                                 n.rev += 1;
                             }
                             Shape::Light(l) => {
@@ -4479,117 +4543,159 @@ impl Scene {
     }
 
     // ------------------------------------------------------------ undo
-    /// Snapshot data for undo: the scene plus the JS `Undo.snapshot` extras (component mode,
-    /// the hilite list and the component selections), so undoing an edit keeps component mode.
-    fn selection_data(&self) -> Value {
-        let comp: serde_json::Map<String, Value> = self.comp.iter().map(|(id, c)| (id.clone(), json!({ "v": c.v, "e": c.e, "f": c.f }))).collect();
-        json!({
-            "sel": self.sel,
-            "compMode": self.comp_mode,
-            "hilite": self.hilite,
-            "compSel": Value::Object(comp),
-            "compPivot": serde_json::to_value(self.comp_pivot).unwrap_or(Value::Null),
-            "compPivotSel": self.comp_pivot_sel,
-        })
+    /// The undoable part of the scene plus the selection extras. Cheap: meshes, history caches
+    /// and dependency nodes are shared `Arc`s.
+    pub fn state(&self) -> SceneState {
+        let core = CoreState {
+            nodes: self.nodes.clone(),
+            deps: self.deps.clone(),
+            roots: self.roots.clone(),
+            default_mat: self.default_mat.clone(),
+            layers: self.layers.clone(),
+            anim: self.anim.clone(),
+            anim_layers: self.anim_layers.clone(),
+            anim_layer_current: self.anim_layer_current.clone(),
+            anim_base_lock: self.anim_base_lock,
+            anim_base_ghost: self.anim_base_ghost,
+            anim_base_ghost_color: self.anim_base_ghost_color,
+            anim_solo_saved: self.anim_solo_saved.clone(),
+            anim_static: self.anim_static.clone(),
+            conns: self.conns.clone(),
+            constraints: self.constraints.clone(),
+            characters: self.characters.clone(),
+            time: self.time.clone(),
+            render: self.render.clone(),
+            id_counter: self.id_counter,
+        };
+        SceneState { core: Some(Box::new(core)), ..self.selection_state() }
     }
-    fn snapshot_data(&self) -> Value {
-        let mut d = self.serialize();
-        let o = d.as_object_mut().unwrap();
-        o.insert("compMode".into(), serde_json::to_value(self.comp_mode).unwrap());
-        o.insert("hilite".into(), json!(self.hilite));
-        let comp: serde_json::Map<String, Value> = self.comp.iter().map(|(id, c)| (id.clone(), json!({ "v": c.v, "e": c.e, "f": c.f }))).collect();
-        o.insert("compSel".into(), Value::Object(comp));
-        o.insert("pivotOrientation".into(), serde_json::to_value(&self.pivot_orientation).unwrap_or(Value::Null));
-        o.insert("compPivot".into(), serde_json::to_value(self.comp_pivot).unwrap_or(Value::Null));
-        o.insert("compPivotSel".into(), serde_json::to_value(self.comp_pivot_sel).unwrap_or(Value::Null));
-        d
+
+    /// Only the selection/mode/hilite fields, so clicking in a heavy scene stores no geometry.
+    fn selection_state(&self) -> SceneState {
+        SceneState {
+            core: None,
+            sel: self.sel.clone(),
+            comp_mode: self.comp_mode,
+            hilite: self.hilite.clone(),
+            comp: self.comp.clone(),
+            pivot_orientation: self.pivot_orientation.clone(),
+            comp_pivot: self.comp_pivot,
+            comp_pivot_sel: self.comp_pivot_sel,
+        }
     }
-    fn push_undo(&mut self, label: &str, data: Value, selection_only: bool) {
-        self.undo_stack.push(Snapshot { label: label.into(), data, selection_only });
-        if self.undo_stack.len() > self.undo_limit {
-            self.undo_stack.remove(0);
+
+    /// Put `c` in place and return the core it replaced (no fix-ups; see `restore`).
+    fn swap_core(&mut self, mut c: CoreState) -> CoreState {
+                std::mem::swap(&mut self.nodes, &mut c.nodes);
+        std::mem::swap(&mut self.deps, &mut c.deps);
+        std::mem::swap(&mut self.roots, &mut c.roots);
+        std::mem::swap(&mut self.default_mat, &mut c.default_mat);
+        std::mem::swap(&mut self.layers, &mut c.layers);
+        std::mem::swap(&mut self.anim, &mut c.anim);
+        std::mem::swap(&mut self.anim_layers, &mut c.anim_layers);
+        std::mem::swap(&mut self.anim_layer_current, &mut c.anim_layer_current);
+        std::mem::swap(&mut self.anim_base_lock, &mut c.anim_base_lock);
+        std::mem::swap(&mut self.anim_base_ghost, &mut c.anim_base_ghost);
+        std::mem::swap(&mut self.anim_base_ghost_color, &mut c.anim_base_ghost_color);
+        std::mem::swap(&mut self.anim_solo_saved, &mut c.anim_solo_saved);
+        std::mem::swap(&mut self.anim_static, &mut c.anim_static);
+        std::mem::swap(&mut self.conns, &mut c.conns);
+        std::mem::swap(&mut self.constraints, &mut c.constraints);
+        std::mem::swap(&mut self.characters, &mut c.characters);
+        std::mem::swap(&mut self.time, &mut c.time);
+        std::mem::swap(&mut self.render, &mut c.render);
+        // ids are never reused: keep the larger counter (what `load` does)
+        let saved = c.id_counter;
+        c.id_counter = self.id_counter;
+        self.id_counter = self.id_counter.max(saved);
+        c
+    }
+
+    fn push_undo(&mut self, label: &str, state: SceneState) {
+        self.undo_stack.push_back(Snapshot { label: label.into(), state });
+        while self.undo_stack.len() > self.undo_limit {
+            self.undo_stack.pop_front();
         }
         self.redo_stack.clear();
     }
     pub fn checkpoint(&mut self, label: &str) {
-        let data = self.snapshot_data();
-        self.push_undo(label, data, false);
+        let state = self.state();
+        self.push_undo(label, state);
     }
     /// Selection gestures only store the selection state, so clicking in a heavy scene does not
-    /// serialize every mesh. The scene itself is unchanged by these steps.
+    /// copy every node. The scene itself is unchanged by these steps.
     pub fn checkpoint_selection(&mut self, label: &str) {
-        let data = self.selection_data();
-        self.push_undo(label, data, true);
+        let state = self.selection_state();
+        self.push_undo(label, state);
     }
+
+    /// Restore the last checkpoint. Like reopening the checkpoint's `.inca` data (component
+    /// selection restored from the step, file / project / stacks / messages kept, simulation
+    /// reset, playback stopped, `names` rebuilt), but all history caches survive, and every
+    /// restored node gets a fresh `rev` above any it had, so GPU and smooth-preview caches keyed
+    /// on it never serve stale geometry.
     pub fn undo(&mut self) -> Option<String> {
-        let s = self.undo_stack.pop()?;
-        let cur = if s.selection_only { self.selection_data() } else { self.snapshot_data() };
-        self.redo_stack.push(Snapshot { label: s.label.clone(), data: cur, selection_only: s.selection_only });
-        if s.selection_only {
-            self.restore_selection(&s.data);
-        } else {
-            self.restore(&s.data);
-        }
+        let s = self.undo_stack.pop_back()?;
+        let cur = self.restore(s.state);
+        self.redo_stack.push_back(Snapshot { label: s.label.clone(), state: cur });
         Some(s.label)
     }
+    /// Redo the last undone step (same restore rules as [`Scene::undo`]).
     pub fn redo(&mut self) -> Option<String> {
-        let s = self.redo_stack.pop()?;
-        let cur = if s.selection_only { self.selection_data() } else { self.snapshot_data() };
-        self.undo_stack.push(Snapshot { label: s.label.clone(), data: cur, selection_only: s.selection_only });
-        if s.selection_only {
-            self.restore_selection(&s.data);
-        } else {
-            self.restore(&s.data);
-        }
+        let s = self.redo_stack.pop_back()?;
+        let cur = self.restore(s.state);
+        self.undo_stack.push_back(Snapshot { label: s.label.clone(), state: cur });
         Some(s.label)
     }
-    fn restore_selection(&mut self, d: &Value) {
-        if let Some(sel) = d.get("sel").and_then(|v| v.as_array()) {
-            self.sel = sel.iter().filter_map(|v| v.as_str().map(String::from)).filter(|id| self.nodes.contains_key(id)).collect();
-        }
-        self.comp_mode = d.get("compMode").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
-        if let Some(h) = d.get("hilite").and_then(|v| v.as_array()) {
-            self.hilite = h.iter().filter_map(|v| v.as_str().map(String::from)).filter(|id| self.nodes.contains_key(id)).collect();
-        }
-        if let Some(cs) = d.get("compSel") {
-            self.comp = serde_json::from_value::<HashMap<Id, CompSel>>(cs.clone()).unwrap_or_default();
-            self.comp.retain(|id, _| self.nodes.contains_key(id));
-        }
-        self.comp_pivot = d.get("compPivot").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
-        self.comp_pivot_sel = d.get("compPivotSel").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
-        self.rev += 1;
-    }
-    fn restore(&mut self, d: &Value) {
-        let (file, project) = (self.file.clone(), self.project.clone());
-        let undo = std::mem::take(&mut self.undo_stack);
-        let redo = std::mem::take(&mut self.redo_stack);
+    /// Swap `st` in, apply the restore rules, and return the state it replaced.
+    fn restore(&mut self, st: SceneState) -> SceneState {
+        let mut cur = self.selection_state();
         let comp_mode = self.comp_mode;
-        let hilite = self.hilite.clone();
-        let next_rev = self.nodes.values().map(|n| n.rev).max().unwrap_or(0).wrapping_add(1);
-        let _ = self.load(d);
-    self.pivot_orientation = d.get("pivotOrientation").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
-        self.comp_pivot = d.get("compPivot").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
-        self.comp_pivot_sel = d.get("compPivotSel").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
-        // Keep the viewport and mesh caches invalidating across repeated undo/redo restores.
-        for n in self.nodes.values_mut() {
-            n.rev = next_rev;
-        }
-        // JS `Undo.restore`: component mode, the hilite and the component selections come back
-        self.comp_mode = d.get("compMode").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten().or(comp_mode);
-        if let Some(h) = d.get("hilite").and_then(|v| v.as_array()) {
-            self.hilite = h.iter().filter_map(|v| v.as_str().map(String::from)).filter(|id| self.nodes.contains_key(id)).collect();
+        if let Some(core) = st.core {
+            cur.core = Some(Box::new(self.swap_core(*core)));
+            // what `clear` + `load` reset
+            self.current_layer = None;
+            self.dynamics = Default::default();
+            self.time.playing = false;
+            self.pivot_orientation = st.pivot_orientation;
+            self.comp_mode = st.comp_mode.or(comp_mode);
+            self.rebuild_names();
+            // `rev` only ever grows by small steps between restores, so an epoch in the high
+            // bits is above every rev a node had in any earlier state
+            self.undo_epoch += 1;
+            let rev = self.undo_epoch << 32;
+            for n in self.nodes.values_mut() {
+                n.rev = rev;
+            }
         } else {
-            self.hilite = hilite.into_iter().filter(|id| self.nodes.contains_key(id)).collect();
+            self.comp_mode = st.comp_mode;
         }
-        if let Some(cs) = d.get("compSel") {
-            self.comp = serde_json::from_value::<HashMap<Id, CompSel>>(cs.clone()).unwrap_or_default();
-            self.comp.retain(|id, _| self.nodes.contains_key(id));
+        self.sel = st.sel.into_iter().filter(|id| self.nodes.contains_key(id)).collect();
+        self.hilite = st.hilite.into_iter().filter(|id| self.nodes.contains_key(id)).collect();
+        self.comp = st.comp;
+        self.comp.retain(|id, _| self.nodes.contains_key(id));
+        self.comp_pivot = st.comp_pivot;
+        self.comp_pivot_sel = st.comp_pivot_sel;
+        if cur.core.is_some() {
+            // `load` ends by settling the rig: do the same
+            self.import_js_rig();
+            let moved = self.eval_constraints();
+            self.refresh_many(&moved);
         }
-        self.undo_stack = undo;
-        self.redo_stack = redo;
-        self.file = file;
-        self.project = project;
-        self.modified = true;
+        self.touch();
+        cur
+    }
+
+    /// Rebuild the name registry from the live nodes (what `load` builds as it goes).
+    pub fn rebuild_names(&mut self) {
+        let mut names = HashSet::with_capacity(self.names.len());
+        names.extend(self.layers.iter().map(|l| l.name.clone()));
+        names.extend(self.deps.nodes.values().map(|n| n.name.clone()));
+        for n in self.nodes.values() {
+            names.insert(n.name.clone());
+            names.extend(n.shape_name.clone());
+        }
+        self.names = names;
     }
 
     // ------------------------------------------------------------ serialization
@@ -4610,7 +4716,7 @@ impl Scene {
                 o.insert("nurbs".into(), json!(m.nurbs));
                 o.insert("history".into(), serde_json::to_value(self.history_view(id)).unwrap());
                 o.insert("historyIds".into(), json!(m.history));
-                o.insert("mesh".into(), serde_json::to_value(&m.mesh).unwrap());
+                o.insert("mesh".into(), serde_json::to_value(&*m.mesh).unwrap());
             }
             Shape::Light(l) => {
                 let mut lm = Map::new();
@@ -4659,7 +4765,7 @@ impl Scene {
         let startup = d["cam"]["startup"].as_bool().unwrap_or(false);
         let shape = match kind.as_str() {
             "mesh" => {
-                let mesh: PolyMesh = serde_json::from_value(d["mesh"].clone()).unwrap_or_default();
+                let mesh: Arc<PolyMesh> = Arc::new(serde_json::from_value(d["mesh"].clone()).unwrap_or_default());
                 let stored: Vec<Id> = d["historyIds"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).filter(|id| self.deps.node(id).is_some()).collect()).unwrap_or_default();
                 let history = if stored.is_empty() {
                     let legacy: Vec<HistoryNode> = serde_json::from_value(d["history"].clone()).unwrap_or_default();
@@ -4787,6 +4893,37 @@ impl Scene {
         })
     }
 
+    /// Test support: a stable hash of the saved scene (geometry, transforms, attrs, names; not `node.rev` or the id counter, which undo does not rewind).
+    /// `#[doc(hidden)] pub` instead of a cargo feature: no Cargo.toml changes, and it adds no state.
+    #[doc(hidden)]
+    pub fn scene_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        fn walk(v: &Value, h: &mut std::collections::hash_map::DefaultHasher) {
+            match v {
+                // sorted keys: the hash must not depend on map insertion order
+                Value::Object(m) => {
+                    let mut keys: Vec<&String> = m.keys().collect();
+                    keys.sort();
+                    for k in keys {
+                        k.hash(h);
+                        walk(&m[k], h);
+                    }
+                }
+                Value::Array(a) => {
+                    a.len().hash(h);
+                    a.iter().for_each(|x| walk(x, h));
+                }
+                _ => v.to_string().hash(h),
+            }
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut d = self.serialize();
+        // the id counter only rises (undo keeps it so ids are never reused)
+        d.as_object_mut().unwrap().remove("idCounter");
+        walk(&d, &mut h);
+        h.finish()
+    }
+
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.deps = Default::default();
@@ -4853,6 +4990,8 @@ impl Scene {
             let id = self.deserialize_node(d, parent.as_deref(), false);
             by_id.insert(d["id"].as_str().unwrap_or("").to_string(), id);
         }
+        // the same set the claims above built, recomputed from what was loaded: undo uses this too
+        self.rebuild_names();
         if self.find("persp").is_none() {
             self.create_startup_cameras();
         }
@@ -5198,16 +5337,22 @@ impl OpCtx for Scene {
 }
 
 /// Per-face materials equal to the object material are stored as None.
+/// Copies a shared mesh only when there is something to change.
 fn bake_fm(m: &mut MeshShape) {
-    let mat = m.material.clone();
-    if let Some(fm) = &mut m.mesh.fm {
+    let mat = m.material.as_str();
+    let Some(fm) = &m.mesh.fm else { return };
+    if !fm.iter().any(|x| x.as_deref() == Some(mat)) && !fm.iter().all(|x| x.is_none()) {
+        return;
+    }
+    let pm = Arc::make_mut(&mut m.mesh);
+    if let Some(fm) = &mut pm.fm {
         for x in fm.iter_mut() {
-            if x.as_deref() == Some(mat.as_str()) {
+            if x.as_deref() == Some(mat) {
                 *x = None;
             }
         }
         if fm.iter().all(|x| x.is_none()) {
-            m.mesh.fm = None;
+            pm.fm = None;
         }
     }
 }
@@ -7074,5 +7219,340 @@ mod tests {
         s.add_new_to_current = true;
         let after = s.create_mesh("polyCube", &Params::new(), None);
         assert_eq!(s.node(&after).unwrap().layer, Some(lid));
+    }
+
+    /// A small scene that touches most of what `.inca` stores: history + extrude, per-face
+    /// materials, a baked mesh under a group, a light, a curve, a constraint, a display layer,
+    /// anim keys, a HumanIK character and a selection. `version` is pinned so the file is stable.
+    fn rich_scene() -> (Scene, Id) {
+        let mut s = Scene::new();
+        s.version = "test".into();
+        let a = s.create_mesh("polyCube", &Params::new(), None);
+        let mut p = Params::new();
+        p.insert("faces".into(), json!([1]));
+        p.insert("localTranslateZ".into(), json!(0.5));
+        s.apply_op(&a, "polyExtrudeFace", p, true);
+        s.set_attr_f(&a, "ty", 1.5);
+        let red = s.create_material("lambert", Some("red"));
+        s.assign_material(&a, &red, Some(&[0, 2]));
+        let b = s.create_mesh("polyCube", &Params::new(), None);
+        s.delete_history(&b);
+        let g = s.create_group("grp1", None);
+        s.reparent(&b, Some(&g), None);
+        s.set_attr_f(&g, "rz", 30.0);
+        let l = s.create_light("spotLight");
+        s.set_attr_f(&l, "tx", 4.0);
+        s.create_curve(Curve::new(vec![DVec3::ZERO, DVec3::new(1.0, 1.0, 0.0), DVec3::new(2.0, 0.0, 0.0), DVec3::new(3.0, 1.0, 0.0)], 3, "open", "cv"), "curve1");
+        let loc = s.create_locator("loc1");
+        s.set_attr_f(&loc, "tz", -2.0);
+        s.add_constraint("point", vec![loc.clone()], &l, false);
+        let lid = test_layer(&mut s, "layer1");
+        s.nodes.get_mut(&b).unwrap().layer = Some(lid);
+        // a settled scene: `load` adds the display-layer nodes, so a reload matches it
+        s.ensure_display_layer_nodes();
+        s.set_key(&a, "tx", Some(1.0), Some(0.0));
+        s.set_key(&a, "tx", Some(10.0), Some(2.0));
+        s.characters.push(crate::hik::Character {
+            name: "Character1".into(),
+            joints: [("Hips".to_string(), loc.clone())].into_iter().collect(),
+            stance: [("Hips".to_string(), [0.0, 0.0, 0.0, 1.0])].into_iter().collect(),
+            stance_hips: [0.0, 1.0, 0.0],
+            source: String::new(),
+            rig: None,
+        });
+        s.select(std::slice::from_ref(&a), SelMode::Replace);
+        (s, a)
+    }
+
+    /// `.inca` output is identical to what the code wrote before meshes became `Arc`s and
+    /// undo became structural (the file was generated by that code from `rich_scene`).
+    #[test]
+    fn file_format_unchanged() {
+        let want = include_str!("testdata/rich_scene.json");
+        let (s, _) = rich_scene();
+        // compared as JSON, with float noise ignored: libm differs between platforms
+        let want_json: Value = serde_json::from_str(want).unwrap();
+        assert_eq!(first_diff(&s.serialize(), &want_json, ""), None);
+        let mut t = Scene::new();
+        t.version = "test".into();
+        t.load(&serde_json::from_str(want).unwrap()).unwrap();
+        // `load` normalizes (display-layer nodes, layer order), then settles
+        let first = t.serialize();
+        let mut u = Scene::new();
+        u.version = "test".into();
+        u.load(&first).unwrap();
+        assert_eq!(u.serialize(), first);
+    }
+
+    /// Reference for undo: what the old JSON route produced, i.e. `load` of the checkpoint's
+    /// data into the live scene (whose id counter and version `load` keeps).
+    fn reload(json: &Value, id_counter: u64) -> Scene {
+        let mut b = Scene::new();
+        b.version = "test".into();
+        b.id_counter = id_counter;
+        b.load(json).unwrap();
+        b
+    }
+
+    /// The one deliberate difference in content: `load` gives shapeless non-group nodes
+    /// (joints, deformer handles) a "<name>Shape" shape name (and claims it); undo keeps them
+    /// shapeless, as they were.
+    fn keep_shapeless(b: &mut Scene, s: &Scene) {
+        for (id, n) in &s.nodes {
+            if n.shape_name.is_none() {
+                if let Some(sn) = b.nodes.get_mut(id).and_then(|bn| bn.shape_name.take()) {
+                    b.names.remove(&sn);
+                }
+            }
+        }
+    }
+
+    /// Path and values of the first difference between two JSON values (readable failures).
+    fn first_diff(a: &Value, b: &Value, path: &str) -> Option<String> {
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                let keys: Vec<&String> = x.keys().chain(y.keys().filter(|k| !x.contains_key(*k))).collect();
+                keys.into_iter().find_map(|k| first_diff(x.get(k).unwrap_or(&Value::Null), y.get(k).unwrap_or(&Value::Null), &format!("{path}.{k}")))
+            }
+            (Value::Array(x), Value::Array(y)) if x.len() == y.len() => x.iter().zip(y).enumerate().find_map(|(i, (p, q))| first_diff(p, q, &format!("{path}[{i}]"))),
+            // `load` re-settles the rig, which moves transforms by float noise
+            (Value::Number(x), Value::Number(y)) if x.as_f64().zip(y.as_f64()).is_some_and(|(x, y)| (x - y).abs() < 1e-9) => None,
+            _ => (a != b).then(|| format!("{path}: {a} vs {b}")),
+        }
+    }
+
+    /// `serialize` with the dependency connections sorted: `load` re-adds them in its own order,
+    /// which is not meaningful (undo keeps the live order).
+    fn norm(s: &Scene) -> Value {
+        let mut v = s.serialize();
+        if let Some(c) = v.pointer_mut("/deps/connections").and_then(|c| c.as_array_mut()) {
+            c.sort_by_key(|x| x.to_string());
+        }
+        v
+    }
+
+    /// checkpoint, `edit`, undo, redo: each restore must match a reload of that state's file.
+    fn check_undo_matches_reload(what: &str, edit: impl FnOnce(&mut Scene, &Id)) {
+        let (mut s, a) = rich_scene();
+        let before = s.serialize();
+        s.checkpoint(what);
+        edit(&mut s, &a);
+        let after = s.serialize();
+        assert_ne!(before, after, "{what}: the edit changed nothing");
+        let counter = s.id_counter;
+        assert_eq!(s.undo().as_deref(), Some(what));
+        let mut b = reload(&before, counter);
+        keep_shapeless(&mut b, &s);
+        assert_eq!(first_diff(&norm(&s), &norm(&b), ""), None, "{what}: undo");
+        assert_eq!(s.names, b.names, "{what}: names after undo");
+        assert_eq!(s.id_counter, counter, "{what}: id counter");
+        assert_eq!(s.redo().as_deref(), Some(what));
+        let mut b = reload(&after, counter);
+        keep_shapeless(&mut b, &s);
+        assert_eq!(first_diff(&norm(&s), &norm(&b), ""), None, "{what}: redo");
+        assert_eq!(s.names, b.names, "{what}: names after redo");
+    }
+
+    #[test]
+    fn undo_matches_reload() {
+        check_undo_matches_reload("extrude", |s, a| {
+            let mut p = Params::new();
+            p.insert("faces".into(), json!([3, 4]));
+            p.insert("localTranslateZ".into(), json!(0.25));
+            s.apply_op(a, "polyExtrudeFace", p, true);
+        });
+        check_undo_matches_reload("history param", |s, _| {
+            let r = s.resolve("polyCube1").unwrap();
+            assert!(s.set_attr(&r, "width", json!(2.5)));
+        });
+        check_undo_matches_reload("extrude no history", |s, a| {
+            let mut p = Params::new();
+            p.insert("faces".into(), json!([0]));
+            p.insert("localTranslateZ".into(), json!(1.0));
+            s.apply_op(a, "polyExtrudeFace", p, false);
+        });
+        check_undo_matches_reload("delete", |s, _| {
+            let g = s.find("grp1").unwrap();
+            s.delete_node(&g);
+            let l = s.find("spotLight1").unwrap();
+            s.delete_node(&l);
+        });
+        check_undo_matches_reload("reparent", |s, a| {
+            let g = s.find("grp1").unwrap();
+            assert!(s.reparent(a, Some(&g), Some(0)));
+        });
+        check_undo_matches_reload("face materials", |s, a| {
+            let blue = s.create_material("blinn", Some("blue"));
+            s.assign_material(a, &blue, Some(&[1, 3, 5]));
+            let red = s.resolve("red").map(|r| s.ref_id(&r)).unwrap();
+            s.delete_material(&red);
+        });
+        check_undo_matches_reload("layer", |s, a| {
+            let id = test_layer(s, "layer1");
+            let l = s.layers.last_mut().unwrap();
+            (l.visible, l.mode, l.color) = (false, "template".into(), Some(json!(3)));
+            s.ensure_display_layer_nodes();
+            s.nodes.get_mut(a).unwrap().layer = Some(id);
+        });
+        check_undo_matches_reload("anim key", |s, a| {
+            s.set_key(a, "ry", Some(5.0), Some(90.0));
+            s.time.current = 5.0;
+            s.time.playing = true;
+        });
+        check_undo_matches_reload("constraint", |s, a| {
+            let loc = s.find("loc1").unwrap();
+            s.add_constraint("orient", vec![loc], a, true);
+        });
+        check_undo_matches_reload("hik", |s, _| {
+            let ch = s.hik_create_skeleton("Hero", 150.0, 2, false).unwrap();
+            s.hik_create_control_rig(&ch).unwrap();
+        });
+        check_undo_matches_reload("curve", |s, _| {
+            let c = s.find("curve1").unwrap();
+            if let Shape::Curve(cv) = &mut s.nodes.get_mut(&c).unwrap().shape {
+                cv.cvs[1].y = 4.0;
+            }
+            s.create_curve(Curve::new(vec![DVec3::ZERO, DVec3::X, DVec3::Y], 1, "open", "ep"), "curve1");
+        });
+        check_undo_matches_reload("light", |s, _| {
+            let l = s.create_light("pointLight");
+            s.set_attr_f(&l, "intensity", 3.0);
+            let sp = s.find("spotLight1").unwrap();
+            s.set_attr_f(&sp, "coneAngle", 25.0);
+        });
+        check_undo_matches_reload("bake + combine", |s, a| {
+            s.delete_history(a);
+            let b = s.find("pCube2").unwrap();
+            s.combine(&[a.clone(), b]);
+        });
+        check_undo_matches_reload("select", |s, _| {
+            let l = s.find("loc1").unwrap();
+            s.select(&[l], SelMode::Add);
+        });
+    }
+
+    #[test]
+    fn undo_restore_rules() {
+        let (mut s, a) = rich_scene();
+        s.file = Some("C:/x/scene.inca".into());
+        s.project = Some("C:/x".into());
+        s.set_comp_mode(Some(CompMode::Face));
+        s.comp.insert(a.clone(), CompSel { f: [1].into_iter().collect(), ..Default::default() });
+        s.checkpoint("one");
+        s.set_attr_f(&a, "tx", 7.0);
+        s.time.playing = true;
+        s.dynamics.frame = Some(3.0);
+        s.modified = false;
+        s.msg(MsgKind::Info, "kept");
+        let counter = s.id_counter;
+        s.undo();
+        // component mode and selections come back with the step (the JS `Undo.restore`)
+        assert_eq!(s.comp.get(&a).map(|c| c.f.clone()), Some([1].into_iter().collect()));
+        assert_eq!(s.comp_mode, Some(CompMode::Face));
+        assert_eq!(s.file.as_deref(), Some(std::path::Path::new("C:/x/scene.inca")));
+        assert_eq!(s.project.as_deref(), Some("C:/x"));
+        assert!(s.modified);
+        assert!(!s.time.playing);
+        assert_eq!(s.dynamics.frame, None);
+        assert_eq!(s.msgs.last().map(|m| m.1.as_str()), Some("kept"));
+        assert_eq!(s.id_counter, counter);
+        assert_eq!(s.get_attr_f(&a, "tx"), 0.0);
+    }
+
+    #[test]
+    fn undo_stacks() {
+        let (mut s, a) = rich_scene();
+        for i in 1..=3 {
+            s.checkpoint(&format!("c{i}"));
+            s.set_attr_f(&a, "tx", i as f64);
+        }
+        assert_eq!((s.undo_stack.len(), s.redo_stack.len()), (3, 0));
+        assert_eq!(s.undo().as_deref(), Some("c3"));
+        assert_eq!(s.undo().as_deref(), Some("c2"));
+        assert_eq!((s.undo_stack.len(), s.redo_stack.len()), (1, 2));
+        assert_eq!(s.get_attr_f(&a, "tx"), 1.0);
+        assert_eq!(s.redo().as_deref(), Some("c2"));
+        assert_eq!((s.undo_stack.len(), s.redo_stack.len()), (2, 1));
+        assert_eq!(s.get_attr_f(&a, "tx"), 2.0);
+        // a new step drops what was undone
+        s.checkpoint("c4");
+        assert_eq!((s.undo_stack.len(), s.redo_stack.len()), (3, 0));
+        assert_eq!(s.redo(), None);
+        // the limit evicts the oldest
+        s.undo_limit = 3;
+        s.checkpoint("c5");
+        s.checkpoint("c6");
+        let labels: Vec<&str> = s.undo_stack.iter().map(|x| x.label.as_str()).collect();
+        assert_eq!(labels, ["c4", "c5", "c6"]);
+    }
+
+    #[test]
+    fn undo_revs_always_grow() {
+        let (mut s, a) = rich_scene();
+        let rev = |s: &Scene| s.nodes[&a].rev;
+        s.checkpoint("move");
+        let mut seen = vec![rev(&s)];
+        for i in 0..5 {
+            let r = s.resolve("polyCube1").unwrap();
+            s.set_attr(&r, "width", json!(1.0 + i as f64));
+            seen.push(rev(&s));
+        }
+        for step in ["undo", "redo", "undo", "redo", "undo"] {
+            if step == "undo" { s.undo() } else { s.redo() }.unwrap();
+            let r = rev(&s);
+            assert!(seen.iter().all(|&x| r > x), "{step}: rev {r} not above {seen:?}");
+            seen.push(r);
+            // every restored node gets one
+            assert!(s.nodes.values().all(|n| n.rev >= r));
+        }
+        // a node deleted after edits that never reached a snapshot still comes back above them
+        let (mut s, a) = rich_scene();
+        s.checkpoint("edit");
+        for _ in 0..50 {
+            s.nodes.get_mut(&a).unwrap().rev += 1;
+        }
+        let high = rev(&s);
+        s.delete_node(&a);
+        s.undo();
+        assert!(rev(&s) > high);
+    }
+
+    #[test]
+    fn undo_is_copy_on_write() {
+        let (mut s, a) = rich_scene();
+        let v0 = s.nodes[&a].mesh().unwrap().mesh.v[0];
+        s.checkpoint("tweak");
+        {
+            let m = s.nodes.get_mut(&a).unwrap().mesh_mut().unwrap();
+            Arc::make_mut(&mut m.mesh).v[0].x += 10.0;
+        }
+        let snap = s.undo_stack.back().unwrap().state.core.as_ref().unwrap();
+        assert_eq!(snap.nodes[&a].mesh().unwrap().mesh.v[0], v0, "the snapshot kept its copy");
+        assert!(!Arc::ptr_eq(&snap.nodes[&a].mesh().unwrap().mesh, &s.nodes[&a].mesh().unwrap().mesh));
+        s.undo();
+        assert_eq!(s.nodes[&a].mesh().unwrap().mesh.v[0], v0);
+        s.redo();
+        assert_eq!(s.nodes[&a].mesh().unwrap().mesh.v[0].x, v0.x + 10.0);
+    }
+
+    #[test]
+    fn checkpoint_shares_meshes() {
+        let (mut s, a) = rich_scene();
+        s.checkpoint("share");
+        let snap = s.undo_stack.back().unwrap().state.core.as_ref().unwrap();
+        for (id, n) in &s.nodes {
+            let Some(m) = n.mesh() else { continue };
+            let sm = snap.nodes[id].mesh().unwrap();
+            assert!(Arc::ptr_eq(&m.mesh, &sm.mesh), "{id}: mesh copied");
+            for hid in &m.history {
+                // the dependency node (params and the cached output with it) is shared as a whole
+                assert!(Arc::ptr_eq(&s.deps.nodes[hid], &snap.deps.nodes[hid]), "{id}: history node {hid} copied");
+            }
+        }
+        // undo hands the same mesh back (no copy either way)
+        let live = Arc::clone(&s.nodes[&a].mesh().unwrap().mesh);
+        s.set_attr_f(&a, "tx", 3.0);
+        s.undo();
+        assert!(Arc::ptr_eq(&s.nodes[&a].mesh().unwrap().mesh, &live));
     }
 }
