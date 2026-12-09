@@ -10,6 +10,7 @@ use inca_core::materials::{Material, Texture, MAT_TYPES, TEX_TYPES};
 use inca_core::scene::{NodeRef, SelMode, Shape, LIGHT_TYPES};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 const NODE_W: f32 = 150.0;
 const HEAD_H: f32 = 20.0;
@@ -1616,7 +1617,7 @@ fn retarget_material(app: &mut IncaApp, from: &str, to: &str) {
                 m.material = to.to_string();
                 changed = true;
             }
-            if let Some(fm) = &mut m.mesh.fm {
+            if let Some(fm) = m.mesh.fm.is_some().then(|| Arc::make_mut(&mut m.mesh)).and_then(|pm| pm.fm.as_mut()) {
                 // A per-face override equal to the base material is stored as None.
                 let new_slot = if m.material == to { None } else { Some(to.to_string()) };
                 for slot in fm.iter_mut() {
@@ -1626,7 +1627,7 @@ fn retarget_material(app: &mut IncaApp, from: &str, to: &str) {
                     }
                 }
                 if fm.iter().all(|x| x.is_none()) {
-                    m.mesh.fm = None;
+                    Arc::make_mut(&mut m.mesh).fm = None;
                 }
             }
             if changed {
