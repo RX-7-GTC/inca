@@ -1,6 +1,6 @@
 # inca-mesh kernel design
 
-Status: the crate (`crates/inca-mesh`) and the conversion (`crates/inca-core/src/kernel.rs`) exist, with equivalence tests against the PolyMesh ops. `inca-core` uses them through `Scene::kernel_mesh` (selection, `.e[N]` lookups, and corner normals and triangulation in `render.rs`). Extrusion and the app crate do not use them; see the switch status in `docs/inca-mesh-port-plan.md`.
+Status: the crate (`crates/inca-mesh`) and the conversion (`crates/inca-core/src/kernel.rs`) exist, with equivalence tests against the PolyMesh ops. `inca-core` uses them through `Scene::kernel_mesh` (selection, `.e[N]` lookups, and corner normals and triangulation in `render.rs`). Extrusion, the read-only helpers (`boundary_loops`, `components_connected`, `signed_volume`, `bbox`, `raycast`) and the app crate do not use them; see the switch status in `docs/inca-mesh-port-plan.md`.
 
 ## Scope and layering
 
