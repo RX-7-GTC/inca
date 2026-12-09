@@ -454,29 +454,30 @@ fn hash_f(h: &mut DefaultHasher, x: f32) {
 }
 
 /// The mesh shown in the viewport (smooth mesh preview applied).
-pub fn display_mesh(s: &Scene, id: &str, cache: &mut std::collections::HashMap<String, (u64, PolyMesh)>, divisions: u32) -> Option<PolyMesh> {
+pub fn display_mesh(s: &Scene, id: &str, cache: &mut std::collections::HashMap<String, (u64, Arc<PolyMesh>)>, divisions: u32) -> Option<Arc<PolyMesh>> {
     let n = s.node(id)?;
     let m = n.mesh()?;
     if m.smooth_level == 0 {
-        return Some(m.mesh.clone());
+        return Some(Arc::clone(&m.mesh));
     }
     // the display level is just a flag in the JS; the subdivision count comes from the
     // `smoothDivisions` preference
     let key = (n.rev << 5) | ((m.smooth_level.min(3) as u64) << 2) | divisions.clamp(1, 4) as u64;
     if let Some((k, pm)) = cache.get(id) {
         if *k == key {
-            return Some(pm.clone());
+            return Some(Arc::clone(pm));
         }
     }
-    let pm = inca_core::mesh::subdivide(&m.mesh, divisions.clamp(1, 4), true);
-    cache.insert(id.to_string(), (key, pm.clone()));
+    let pm = Arc::new(inca_core::mesh::subdivide(&m.mesh, divisions.clamp(1, 4), true));
+    cache.insert(id.to_string(), (key, Arc::clone(&pm)));
     Some(pm)
 }
 
 pub fn build_mesh_buffers(pm: &PolyMesh, color_of: &dyn Fn(Option<&String>) -> [f32; 3], tex_of: &dyn Fn(Option<&String>) -> Option<MatTex>, emit_of: &dyn Fn(Option<&String>) -> [f32; 3]) -> (Vec<MeshVertex>, Vec<LineVertex>) {
     let normals = pm.corner_normals();
+    let face_tris = pm.triangulate_all();
     let mut tris = Vec::with_capacity(pm.tri_count() * 3);
-    for fi in 0..pm.f.len() {
+    for (fi, ft) in face_tris.iter().enumerate() {
         let f = &pm.f[fi];
         let col = color_of(pm.face_mat(fi));
         let tex = tex_of(pm.face_mat(fi));
@@ -493,8 +494,8 @@ pub fn build_mesh_buffers(pm: &PolyMesh, color_of: &dyn Fn(Option<&String>) -> [
             }
             None => ([-1.0, 1.0], [-1.0; 4], [-1.0, -1.0, 1.0, 1.0]),
         };
-        for t in pm.triangulate_face(fi) {
-            for &c in &t {
+        for t in ft {
+            for &c in t {
                 let uv = pm.face_uv(fi).and_then(|u| u.get(c)).copied().unwrap_or(DVec2::ZERO);
                 let raw = [uv.x as f32, uv.y as f32];
                 // three.js gives every texture its own repeat/offset/rotation matrix; bake each
@@ -1449,7 +1450,7 @@ pub fn build_draws(
     vp: &Viewport,
     cv: &CamView,
     g: &mut Gpu,
-    smooth_cache: &mut std::collections::HashMap<String, (u64, PolyMesh)>,
+    smooth_cache: &mut std::collections::HashMap<String, (u64, Arc<PolyMesh>)>,
     live: &std::collections::HashSet<String>,
     mesh_cache: &mut MeshCache,
     soft: Option<(f64, bool)>,
@@ -2130,7 +2131,7 @@ impl MeshCache {
                 return Some(t.clone());
             }
         }
-        let t = Arc::new(s.node(id)?.mesh()?.mesh.topo());
+        let t = s.node(id)?.mesh()?.mesh.topo();
         self.topo.insert(id.to_string(), (rev, t.clone()));
         Some(t)
     }

@@ -10,6 +10,7 @@ use inca_core::mesh::epair;
 use inca_core::scene::{CompMode, CompPivot, NodeRef, SelMode, Shape};
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use transform_gizmo_egui::math::Transform;
 use transform_gizmo_egui::prelude::*;
 
@@ -162,7 +163,7 @@ impl VpState {
 /// Geometry snapshot at drag start: components move differently for meshes (polyTweak
 /// history) and curves (CVs are the shape).
 pub enum DragGeom {
-    Mesh(inca_core::mesh::PolyMesh),
+    Mesh(Arc<inca_core::mesh::PolyMesh>),
     Curve(inca_core::curves::Curve),
 }
 
@@ -1049,7 +1050,7 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
         }
         if resp.drag_stopped() || !pointer.primary_down() {
             if seen.is_empty() {
-                app.s.undo_stack.pop();
+                app.s.undo_stack.pop_back();
             }
             app.vp_state.tab_drag = None;
         }
@@ -1476,7 +1477,7 @@ fn face_loop_double_click(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2, 
         let faces: Vec<String> = app.s.comp_sel(&id).f.iter().map(|f| format!("{}.f[{f}]", app.s.name_of(&id))).collect();
         app.echo(format!("select -r {};", faces.join(" ")));
     } else {
-        app.s.undo_stack.pop();
+        app.s.undo_stack.pop_back();
     }
     true
 }
@@ -2773,7 +2774,7 @@ fn extrude_target(app: &IncaApp) -> Option<ExtrudeTarget> {
     let faces: Vec<usize> = h.params.get("faces")?.as_array()?.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect();
     // Read the cap from this node's output, not its input: the manipulator has to sit on the
     // extruded polygon, wherever the previous drag/values left it.
-    let base = app.s.history_out(&mesh, idx).or_else(|| app.s.history_output(&mesh, idx + 1)).or_else(|| app.s.node(&mesh).and_then(|n| n.mesh()).map(|m| m.mesh.clone()))?;
+    let base = app.s.history_out(&mesh, idx).or_else(|| app.s.history_output(&mesh, idx + 1)).or_else(|| app.s.node(&mesh).and_then(|n| n.mesh()).map(|m| (*m.mesh).clone()))?;
     let mut center = DVec3::ZERO;
     let mut normal = DVec3::ZERO;
     for &f in &faces {
@@ -3681,7 +3682,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                     };
                     let m = viewport::symmetry_partners(&app.s, id, &mut verts, &mut w, app.symmetry);
                     let geom = if let Shape::Mesh(m) = &node.shape {
-                        DragGeom::Mesh(m.mesh.clone())
+                        DragGeom::Mesh(Arc::clone(&m.mesh))
                     } else if let Some(c) = node.curve() {
                         DragGeom::Curve(c.clone())
                     } else {
@@ -3811,7 +3812,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             let comp_pivot = d.comp_pivot;
             let (d_handle, d_cur_rot) = (d.handle, DQuat::from(d.cur.rotation));
             let comps: Vec<(String, Vec<u32>, DragGeom)> = d.comps.iter().map(|(a, b, c)| match c {
-                DragGeom::Mesh(pm) => (a.clone(), b.clone(), DragGeom::Mesh(pm.clone())),
+                DragGeom::Mesh(pm) => (a.clone(), b.clone(), DragGeom::Mesh(Arc::clone(pm))),
                 DragGeom::Curve(cu) => (a.clone(), b.clone(), DragGeom::Curve(cu.clone())),
             }).collect();
             let (weights, mirror) = (d.weights.clone(), d.mirror.clone());
@@ -3877,7 +3878,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                     DragGeom::Mesh(_) => {
                         if let Some(m) = app.s.nodes.get_mut(&id).and_then(|n| n.mesh_mut()) {
                             for (v, p) in verts.iter().zip(out) {
-                                m.mesh.v[*v as usize] = p;
+                                Arc::make_mut(&mut m.mesh).v[*v as usize] = p;
                             }
                         }
                     }
@@ -4319,10 +4320,10 @@ fn finish_drag(app: &mut IncaApp, d: GizmoDrag) {
     // JS skips them in `endDrag`, their CVs are the curve)
     for (id, verts, orig) in &d.comps {
         let DragGeom::Mesh(orig) = orig else { continue };
-        let Some(cur) = app.s.node(id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { continue };
+        let Some(cur) = app.s.node(id).and_then(|n| n.mesh()).map(|m| Arc::clone(&m.mesh)) else { continue };
         let deltas: Vec<[f64; 3]> = verts.iter().map(|&v| (cur.v[v as usize] - orig.v[v as usize]).to_array()).collect();
         if let Some(m) = app.s.nodes.get_mut(id).and_then(|n| n.mesh_mut()) {
-            m.mesh = orig.clone();
+            m.mesh = Arc::clone(orig);
         }
         let mut p = inca_core::params::Params::new();
         p.insert("verts".into(), serde_json::json!(verts));
@@ -5629,7 +5630,7 @@ mod tests {
         run(&mut app, vec![egui::Event::PointerMoved(end)], 0.2);
         run(&mut app, vec![egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 0.3);
         assert!(app.s.world_pivot(&id).distance(DVec3::ZERO) > 1e-3, "pivot drag did not move the pivot");
-        assert_eq!(app.s.undo_stack.last().map(|s| s.label.as_str()), Some("pivot"));
+        assert_eq!(app.s.undo_stack.back().map(|s| s.label.as_str()), Some("pivot"));
         app.s.undo();
         assert!(app.s.world_pivot(&id).distance(DVec3::ZERO) < 1e-9, "undo did not restore the pivot");
     }
@@ -5682,7 +5683,7 @@ mod tests {
         assert!((app.s.mesh_world(&id).unwrap().v[vi as usize] - p0).length() < 1e-9, "the mesh must not move");
         app.end_pivot_mode_on_deselect();
         assert_eq!(app.s.comp_pivot, Some(cp), "a frame tick keeps the pivot while the component selection is unchanged");
-        assert_eq!(app.s.undo_stack.last().map(|s| s.label.as_str()), Some("pivot"), "the pivot drag is one undo step");
+        assert_eq!(app.s.undo_stack.back().map(|s| s.label.as_str()), Some("pivot"), "the pivot drag is one undo step");
         app.s.undo();
         assert!(app.s.comp_pivot.is_none(), "undo returns to the pre-drag component pivot");
         assert!((app.s.mesh_world(&id).unwrap().v[vi as usize] - p0).length() < 1e-9, "undo must not move the mesh either");

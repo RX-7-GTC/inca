@@ -168,7 +168,7 @@ pub fn parse_component(s: &Scene, txt: &str) -> Option<(Id, CompMode, Vec<usize>
             let m = n.mesh()?;
             match mode {
                 CompMode::Vertex => m.mesh.v.len(),
-                CompMode::Edge => m.mesh.topo().edges.len(),
+                CompMode::Edge => s.edge_names(&id)?.count(),
                 CompMode::Face => m.mesh.f.len(),
             }
         }
@@ -222,7 +222,9 @@ pub fn component_names(s: &Scene, id: &str) -> Vec<String> {
         }
         return out;
     }
-    let Some(m) = n.mesh() else { return vec![] };
+    if n.mesh().is_none() {
+        return vec![];
+    }
     match s.comp_mode {
         Some(CompMode::Vertex) => {
             for r in ranges(c.v.iter().map(|&x| x as usize).collect()) {
@@ -230,11 +232,12 @@ pub fn component_names(s: &Scene, id: &str) -> Vec<String> {
             }
         }
         Some(CompMode::Edge) => {
-            let topo = m.mesh.topo();
-            let mut es: Vec<usize> = c.e.iter().filter_map(|&(a, b)| topo.edge(a, b)).collect();
-            es.sort();
-            for r in ranges(es) {
-                out.push(format!("{}.e[{r}]", n.name));
+            if let Some(names) = s.edge_names(id).filter(|_| !c.e.is_empty()) {
+                let mut es: Vec<usize> = c.e.iter().filter_map(|&(a, b)| names.index(a, b)).collect();
+                es.sort();
+                for r in ranges(es) {
+                    out.push(format!("{}.e[{r}]", n.name));
+                }
             }
         }
         Some(CompMode::Face) => {
@@ -267,11 +270,11 @@ fn op_faces(s: &Scene, a: &Args, id: &str, all_if_none: bool) -> Vec<usize> {
 }
 fn op_edges(s: &Scene, a: &Args, id: &str) -> Vec<(u32, u32)> {
     let mut v = vec![];
-    let topo = s.node(id).and_then(|n| n.mesh()).map(|m| m.mesh.topo());
+    let names = s.edge_names(id);
     for t in a.strings() {
-        if let (Some((cid, CompMode::Edge, idx)), Some(topo)) = (parse_component(s, &t), &topo) {
+        if let (Some((cid, CompMode::Edge, idx)), Some(names)) = (parse_component(s, &t), &names) {
             if cid == id {
-                v.extend(idx.iter().filter_map(|&i| topo.edges.get(i).copied()));
+                v.extend(idx.iter().filter_map(|&i| names.at(i)));
             }
         }
     }
@@ -446,8 +449,8 @@ fn transform_cmd(s: &mut Scene, name: &str, a: &Args) -> Result<Val, String> {
                     CompMode::Vertex => idx.iter().map(|&i| i as u32).collect(),
                     CompMode::Face => idx.iter().flat_map(|&f| pm.f.get(f).into_iter().flatten().copied()).collect(),
                     CompMode::Edge => {
-                        let t = pm.topo();
-                        idx.iter().filter_map(|&e| t.edges.get(e).copied()).flat_map(|(a, b)| [a, b]).collect()
+                        let Some(names) = s.edge_names(id) else { return Some((id.clone(), vec![])) };
+                        idx.iter().filter_map(|&e| names.at(e)).flat_map(|(a, b)| [a, b]).collect()
                     }
                 };
                 Some((id.clone(), verts.into_iter().collect()))
@@ -2107,9 +2110,10 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
             for id in targets(s, &a) {
                 if let Some(m) = s.nodes.get_mut(&id).and_then(|n| n.mesh_mut()) {
                     m.nurbs = false;
-                    m.mesh.display_edges = None;
-                    m.mesh.soft_angle = 60.0;
-                    let pm = m.mesh.clone();
+                    let pm = std::sync::Arc::make_mut(&mut m.mesh);
+                    pm.display_edges = None;
+                    pm.soft_angle = 60.0;
+                    let pm = std::sync::Arc::clone(&m.mesh);
                     s.bake_mesh(&id, pm);
                     out.push(s.name_of(&id));
                 }
@@ -2755,21 +2759,23 @@ fn select(s: &mut Scene, a: &Args) -> Result<Val, String> {
                 }
             }
         }
-        // Edge indices need the topology, but building it once per component turned a
-        // marquee over a 400k-vertex mesh into hundreds of thousands of rebuilds (the
-        // subdivision hang). Cache it per object, and skip it entirely for vertices/faces.
-        let mut topo_cache: std::collections::HashMap<Id, Option<crate::mesh::Topo>> = std::collections::HashMap::new();
+        // Edge indices need the edge numbering (the kernel view, or the topology), but fetching it
+        // once per component turned a marquee over a 400k-vertex mesh into hundreds of thousands of
+        // rebuilds (the subdivision hang). Cache it per object, and skip it for vertices/faces.
+        let mut names_cache: std::collections::HashMap<Id, Option<crate::scene::EdgeNames>> = std::collections::HashMap::new();
         for (id, m, idx) in comps {
             // JS `Sel.selectComponents` hilites every object whose components are selected
             s.add_hilite(&id);
             // curves have no edges/faces; `parse_component` already restricts them to CVs
-            let topo = if m == CompMode::Edge {
-                topo_cache.entry(id.clone()).or_insert_with(|| s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.topo())).as_ref()
-            } else {
-                None
+            let edges: Vec<Option<(u32, u32)>> = match m {
+                CompMode::Edge => match names_cache.entry(id.clone()).or_insert_with(|| s.edge_names(&id)) {
+                    Some(names) => idx.iter().map(|&i| names.at(i)).collect(),
+                    None => vec![None; idx.len()],
+                },
+                _ => vec![None; idx.len()],
             };
             let c = s.comp.entry(id.clone()).or_default();
-            for i in idx {
+            for (k, i) in idx.into_iter().enumerate() {
                 match (m, mode) {
                     (CompMode::Vertex, SelMode::Remove) => {
                         c.v.remove(&(i as u32));
@@ -2784,13 +2790,13 @@ fn select(s: &mut Scene, a: &Args) -> Result<Val, String> {
                         c.f.insert(i);
                     }
                     (CompMode::Edge, SelMode::Remove) => {
-                        if let Some(e) = topo.as_ref().and_then(|t| t.edges.get(i)) {
-                            c.e.remove(e);
+                        if let Some(e) = edges[k] {
+                            c.e.remove(&e);
                         }
                     }
                     (CompMode::Edge, _) => {
-                        if let Some(e) = topo.as_ref().and_then(|t| t.edges.get(i)) {
-                            c.e.insert(*e);
+                        if let Some(e) = edges[k] {
+                            c.e.insert(e);
                         }
                     }
                 }
@@ -3077,6 +3083,23 @@ mod tests {
         assert!(dt < std::time::Duration::from_secs(10), "selecting {edges} edges took {dt:?}; topology may be rebuilt per component");
     }
 
+    /// `.e[N]` in MEL goes through the cached kernel view (one build), numbers the edges like
+    /// `topo().edges`, and round-trips through `ls -sl`.
+    #[test]
+    fn edge_names_use_the_kernel_view() {
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube -n c; polySmooth -dv 2 -ch 0; selectMode -component;").unwrap();
+        let id = s.find("c").unwrap();
+        let topo = s.node(&id).unwrap().mesh().unwrap().mesh.topo();
+        let n = topo.edges.len();
+        assert_eq!(parse_component(&s, "c.e[*]").unwrap().2.len(), n);
+        mel(&mut s, "select -r c.e[0] c.e[5] c.e[7:9]").unwrap();
+        let want: BTreeSet<(u32, u32)> = [0, 5, 7, 8, 9].iter().map(|&i| topo.edges[i]).collect();
+        assert_eq!(s.comp_sel(&id).e, want);
+        assert_eq!(component_names(&s, &id), vec!["c.e[0]", "c.e[5]", "c.e[7:9]"]);
+        assert_eq!(s.kernel_stats().1, 1, "one kernel build for every lookup");
+    }
+
     #[test]
     fn set_attr_boolean_literals_match_mel() {
         let mut s = Scene::new();
@@ -3150,7 +3173,7 @@ mod tests {
         // blend shape weight on the base
         mel(&mut s, "polyCube -n tgt; move -r 0 0 0 tgt; polyCube -n base;").unwrap();
         let t = s.find("tgt").unwrap();
-        let mut pm = s.node(&t).unwrap().mesh().unwrap().mesh.clone();
+        let mut pm = (*s.node(&t).unwrap().mesh().unwrap().mesh).clone();
         pm.v[0].y += 2.0;
         s.bake_mesh(&t, pm);
         mel(&mut s, "select -r tgt base; blendShape; setAttr base.tgt 0.5;").unwrap();

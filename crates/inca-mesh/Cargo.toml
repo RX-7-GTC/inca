@@ -1,0 +1,11 @@
+[package]
+name = "inca-mesh"
+description = "Inca mesh kernel: index-based half-edge mesh with n-gons, tombstones, typed attributes and bitset selection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+rayon = "1"
+earcutr = "0.5"
