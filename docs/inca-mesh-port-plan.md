@@ -209,7 +209,7 @@ Face and vertex index stability:
 
 ## 7. Switch status
 
-Wave 3 (inca-core): read-only consumers use the cached kernel view (`Scene::kernel_mesh_exact`) and `inca_mesh::ops` where a kernel port is equivalent. They fall back to the PolyMesh code (`topo()`) when `to_kernel` dropped faces with out-of-range vertices, when the selection names something the kernel has no id for, and for the 3.0 behaviour the ports do not have (see "Accepted differences" in `docs/inca-mesh.md`). The kernel ports of derived data and of `op_extrude_faces` / `op_extrude_edges` exist and match, but are not used yet.
+Wave 3 (inca-core): read-only consumers use the cached kernel view (`Scene::kernel_mesh_exact`) and `inca_mesh::ops` where a kernel port is equivalent. They fall back to the PolyMesh code (`topo()`) when `to_kernel` dropped faces with out-of-range vertices, when the selection names something the kernel has no id for, and for the 3.0 behaviour the ports do not have (see "Accepted differences" in `docs/inca-mesh.md`). Derived data is used by `render.rs` when the view is already cached. The kernel ports of `op_extrude_faces` / `op_extrude_edges` exist and match, but are not used (measured slower, see the table).
 
 | Consumer | Status |
 |---|---|
@@ -219,6 +219,8 @@ Wave 3 (inca-core): read-only consumers use the cached kernel view (`Scene::kern
 | `commands.rs`: `parse_component` edge count, `component_names`, `op_edges`, `transform_cmd` component move, `select` | switched via `Scene::edge_names` |
 | `commands.rs`: polyBevel border edges, multi-cut edge ordering | not switched (inputs to mutating ops) |
 | `maya.rs:write_mesh`, `ops.rs` polyBevel default edges, `primitives.rs` | not switched (cold, or run on meshes that are not scene nodes) |
-| derived data (face and corner normals, triangulation), `op_extrude_faces`, `op_extrude_edges` | kernel versions exist and match; not used |
+| `render.rs`: `RenderScene::build` corner normals and triangulation for mesh nodes | switched when `Scene::kernel_mesh_exact_if_cached` has a view (not for smoothed meshes, which are not the node's mesh); the PolyMesh code stays as the cold path and the test reference (`kernel_tris_match_polymesh_over_fixtures`). At 100k faces the build measured 82 to 85 ms (kernel, view warm) against 84 to 88 ms (old), and 92 to 97 ms after an edit against 95 to 98 ms: not slower, but the gain is small because the build is dominated by the rest of the scene build |
+| `fbx.rs:geometry_node` corner normals | not switched: it takes a `PolyMesh` (a clone, or the skin bind mesh) and no node id, and the saving is only the 6 ms (9.1 ms against 2.6 ms at 100k faces, `kernel_vs_old` `normals`) when a view is cached, on a one-shot export |
+| `op_extrude_faces`, `op_extrude_edges` (`ops.rs:polyExtrudeFace`, `polyExtrudeEdge`) | not switched: `Scene::evaluate` replays history over intermediate meshes that are not node meshes, so there is no cached view and the call needs `to_kernel`, the op and `from_kernel`. At 100k faces `kernel_vs_old` `extrude` measured old 5.8 ms (31x31 patch) and 3.5 ms (one face), against 11.0 and 9.2 ms for the kernel op plus `from_kernel` on an already converted view, and 34 and 31 ms from a `PolyMesh`. Even `apply_op` without history, which has the node mesh, would pay a clone and `from_kernel` on top |
 | app (`crates/inca`): viewport buffers, HUD, overlays | not switched (separate change) |
 | all mutating ops | unchanged; editing through the kernel is a later wave |
