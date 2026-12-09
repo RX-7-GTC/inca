@@ -174,7 +174,33 @@ struct ViewState {
     cam: inca_core::scene::CamShape,
 }
 
+/// Where the app reads and writes outside a project, and the file given on the command line. Tests pass a temp dir.
+#[derive(Clone, Debug, Default)]
+pub struct AppPaths {
+    /// Parent of `inca/projects/...`: the default project, autosaves, images and movies.
+    pub documents_root: std::path::PathBuf,
+    /// A scene to open at start.
+    pub open_arg: Option<std::path::PathBuf>,
+}
+
+impl AppPaths {
+    /// The real user folders and the first command line argument that is not a flag.
+    pub fn from_env() -> Self {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from).unwrap_or_default();
+        let docs = home.join("Documents");
+        let documents_root = if docs.is_dir() { docs } else { home };
+        let open_arg = std::env::args().nth(1).filter(|a| !a.starts_with('-')).map(Into::into);
+        AppPaths { documents_root, open_arg }
+    }
+
+    /// Everything under `dir`, nothing to open.
+    pub fn temp(dir: &std::path::Path) -> Self {
+        AppPaths { documents_root: dir.to_path_buf(), open_arg: None }
+    }
+}
+
 pub struct IncaApp {
+    pub paths: AppPaths,
     pub s: Scene,
     pub mel: Interp,
     pub tool: Tool,
@@ -256,7 +282,7 @@ pub struct IncaApp {
     pub gpu_rs: Option<eframe::egui_wgpu::RenderState>,
     /// Last known name of each camera node, so undo/redo can retarget viewport cameras.
     camera_names: HashMap<String, String>,
-    pub smooth_cache: HashMap<String, (u64, inca_core::mesh::PolyMesh)>,
+    pub smooth_cache: HashMap<String, (u64, std::sync::Arc<inca_core::mesh::PolyMesh>)>,
     /// Per-node mesh statistics (verts, edges, faces, tris, uvs) cached by node revision.
     /// The edge count needs the whole edge topology, so `Scene::poly_count` on every frame is
     /// far too slow for heavy meshes (the JS app caches `PolyMesh.topo`).
@@ -536,6 +562,10 @@ impl IncaApp {
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::with_paths(cc, AppPaths::from_env())
+    }
+
+    pub fn with_paths(cc: &eframe::CreationContext<'_>, paths: AppPaths) -> Self {
         theme::apply(&cc.egui_ctx);
         let mut prefs: crate::prefs::Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
         prefs.backend = crate::prefs::read_backend();
@@ -562,6 +592,7 @@ impl IncaApp {
         }
         let keymap: crate::hotkey_editor::Keymap = if active_keymap == 0 { Default::default() } else { keymaps[active_keymap - 1].map.clone() };
         let mut app = IncaApp {
+            paths,
             s: Scene::new(),
             mel: Interp::new(),
             tool: Tool::Select,
@@ -711,8 +742,8 @@ impl IncaApp {
                 app.script_log.clear();
             }
         }
-        if let Some(p) = std::env::args().nth(1).filter(|a| !a.starts_with('-')) {
-            app.open_path(std::path::Path::new(&p));
+        if let Some(p) = app.paths.open_arg.take() {
+            app.open_path(&p);
         }
         app.s.modified = false;
         app.sync_camera_names();
@@ -963,7 +994,7 @@ impl IncaApp {
         let r = self.exec_mel(src, true);
         if self.s.rev == before {
             // nothing changed (a query or an error): drop the empty undo step
-            self.s.undo_stack.pop();
+            self.s.undo_stack.pop_back();
         }
         r
     }
