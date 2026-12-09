@@ -42,3 +42,7 @@ harness = false
 [[bench]]
 name = "selection_scene"
 harness = false
+
+[[bench]]
+name = "render_scene"
+harness = false
