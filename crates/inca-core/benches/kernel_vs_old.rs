@@ -235,6 +235,28 @@ fn bench_all(c: &mut Criterion) {
     cache.triangulation(&fx.km);
     g.bench_function("all/kernel_cached", |b| b.iter(|| cache.triangulation(black_box(&fx.km))));
     g.finish();
+
+    // ---- read-only helpers (PolyMesh only: no kernel port, see docs/inca-mesh-port-plan.md section 7)
+    // `warm` has the topology cache filled, `cold` is the first call after an edit.
+    let mut open = fx.pm.clone();
+    let mut keep = vec![true; open.f.len()];
+    keep[0] = false;
+    open.retain_faces(&keep);
+    assert_eq!(open.boundary_loops().len(), 1);
+    assert_eq!(fx.pm.components_connected().len(), 1);
+    let mut g = c.benchmark_group("readonly");
+    tune(&mut g);
+    g.bench_function("bbox", |b| b.iter(|| black_box(&fx.pm).bbox()));
+    g.bench_function("signed_volume", |b| b.iter(|| black_box(&fx.pm).signed_volume()));
+    g.bench_function("boundary_loops/warm", |b| b.iter(|| black_box(&open).boundary_loops()));
+    g.bench_function("components_connected/warm", |b| b.iter(|| black_box(&fx.pm).components_connected()));
+    g.bench_function("boundary_loops/cold", |b| {
+        b.iter_batched(|| open.invalidate_topo_cache(), |_| open.boundary_loops(), BatchSize::PerIteration)
+    });
+    g.bench_function("components_connected/cold", |b| {
+        b.iter_batched(|| fx.pm.invalidate_topo_cache(), |_| fx.pm.components_connected(), BatchSize::PerIteration)
+    });
+    g.finish();
 }
 
 criterion_group!(benches, bench_all);
