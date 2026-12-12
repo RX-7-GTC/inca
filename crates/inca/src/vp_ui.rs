@@ -4440,15 +4440,57 @@ fn hud(app: &mut IncaApp, idx: usize, cv: &CamView, p: &egui::Painter) {
     }
 }
 
+const INVIEW_W: f32 = 250.0;
+const INVIEW_GAP: f32 = 40.0;
+
+/// Spawn the In-View Editor beside the pointer: to its right when there is room, at the same
+/// height, and inside the viewport. Opened from a shelf/menu outside the view, use the right
+/// side of the viewport instead.
+fn inview_spawn_pos(pointer: Option<Pos2>, rect: Rect) -> Pos2 {
+    let (mut x, mut y) = (rect.max.x - INVIEW_W - 12.0, rect.min.y + (rect.height() * 0.25).min(160.0));
+    if let Some(p) = pointer.filter(|p| rect.contains(*p)) {
+        x = p.x + INVIEW_GAP;
+        if x + INVIEW_W > rect.max.x {
+            x = p.x - INVIEW_GAP - INVIEW_W;
+        }
+        y = p.y - 10.0;
+    }
+    x = x.clamp(rect.min.x + 4.0, (rect.max.x - INVIEW_W - 4.0).max(rect.min.x + 4.0));
+    // leave room for the usual channel rows, so it never spawns half under the bottom edge
+    y = y.clamp(rect.min.y + 4.0, (rect.max.y - 260.0).max(rect.min.y + 4.0));
+    pos2(x, y)
+}
+
+/// Restore the Bevel tool's defaults from its gear menu.
+fn reset_bevel_params(app: &mut IncaApp, id: &str, i: usize) {
+    for (k, v) in [("fraction", 0.5), ("segments", 1.0), ("depth", 1.0), ("mitering", 0.0), ("miterAlong", 0.0)] {
+        app.s.set_history_param(id, i, k, serde_json::json!(v));
+    }
+    app.s.set_history_param(id, i, "chamfer", serde_json::json!(true));
+}
+
+/// Restore the Extrude show's zero offsets from its gear menu.
+fn reset_extrude_params(app: &mut IncaApp, id: &str, i: usize) {
+    for k in ["thickness", "localTranslateZ", "offset"] {
+        app.s.set_history_param(id, i, k, serde_json::json!(0.0));
+    }
+}
+
 /// In-View Editor: the channels of the history node an op just made, in the viewport (JS showHistoryEditor).
 fn inview_editor(app: &mut IncaApp, ui: &mut egui::Ui, rect: Rect) {
     app.inview_rect = None;
-    let Some((id, i)) = app.inview.clone() else { return };
-    let Some(meta) = app.s.history_meta(&id, i) else {
-        app.inview = None;
+    let Some((id, i)) = app.inview.clone() else {
+        app.inview_shown = None;
         return;
     };
-    if meta.ty == "polyExtrudeFace" {
+    let Some(meta) = app.s.history_meta(&id, i) else {
+        app.inview = None;
+        app.inview_shown = None;
+        return;
+    };
+    let is_bevel = meta.ty == "polyBevel";
+    let is_extrude = meta.ty == "polyExtrudeFace";
+    if is_extrude {
         // Automatic Extrude shows are component-only; an explicit Channel Box/T recall also
         // works in Object mode. A viewport click disarms it, so a random polygon cannot re-arm.
         if !app.show_manips_tool
@@ -4459,47 +4501,60 @@ fn inview_editor(app: &mut IncaApp, ui: &mut egui::Ui, rect: Rect) {
         }
     } else if !app.s.sel.contains(&id) && !app.s.hilite().contains(&id) {
         app.inview = None;
+        app.inview_shown = None;
         return;
     }
     let name = meta.name;
-    // dragged by its title bar; kept inside the viewport
-    let off = app.inview_offset;
-    let min = rect.min + vec2(8.0, 96.0) + off;
-    let min = pos2(min.x.clamp(rect.min.x, (rect.max.x - 250.0).max(rect.min.x)), min.y.clamp(rect.min.y, (rect.max.y - 40.0).max(rect.min.y)));
-    let r = Rect::from_min_size(min, vec2(250.0, 10.0));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(r.min, vec2(250.0, rect.height() - 110.0))));
+    // Spawn beside the pointer, on the right when there is room; keep the user's drag.
+    let key = (id.clone(), i);
+    if app.inview_shown.as_ref() != Some(&key) {
+        app.inview_shown = Some(key);
+        app.inview_offset = egui::Vec2::ZERO;
+        app.inview_spawn = inview_spawn_pos(ui.ctx().pointer_hover_pos(), rect);
+    }
+    let min = app.inview_spawn + app.inview_offset;
+    let min = pos2(min.x.clamp(rect.min.x, (rect.max.x - INVIEW_W).max(rect.min.x)), min.y.clamp(rect.min.y, (rect.max.y - 40.0).max(rect.min.y)));
+    let r = Rect::from_min_size(min, vec2(INVIEW_W, 10.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(r.min, vec2(INVIEW_W, rect.height() - 110.0))));
     let mut close = false;
     let frame = egui::Frame::new().fill(Color32::from_rgba_unmultiplied(55, 55, 55, 235)).stroke(Stroke::new(1.0, Color32::from_gray(0x22))).corner_radius(3).inner_margin(egui::Margin::same(6)).show(&mut child, |ui| {
-        ui.set_width(238.0);
-        ui.horizontal(|ui| {
-            let title = ui.add(egui::Label::new(RichText::new(&name).strong()).sense(Sense::drag())).on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to move the In-View Editor");
-            if title.dragged() {
-                app.inview_offset += title.drag_delta();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close = ui.small_button("✕").on_hover_text("Close the In-View Editor").clicked();
-                ui.menu_button("⚙", |ui| {
-                    if ui.button("Reset Extrude").clicked() {
-                        for k in ["thickness", "localTranslateZ", "offset"] {
-                            app.s.set_history_param(&id, i, k, serde_json::json!(0.0));
-                        }
-                        ui.close();
-                    }
-                    if ui.button("Delete History").clicked() {
-                        app.s.delete_history(&id);
-                        app.inview = None;
-                        app.extrude_manip = None;
-                        app.manip_node = None;
-                        ui.close();
-                    }
-                    if ui.button("Close").clicked() {
-                        close = true;
-                        ui.close();
-                    }
-                })
-                .response
-                .on_hover_text("Extrude options");
-            });
+        ui.set_width(INVIEW_W - 12.0);
+        // The whole top bar drags, except the button cluster on the right.
+        let header_w = ui.available_width();
+        let buttons_w = 64.0;
+        let (drag_rect, header) = ui.allocate_exact_size(vec2((header_w - buttons_w).max(0.0), 20.0), Sense::drag());
+        let header = header.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to move the In-View Editor");
+        if header.dragged() {
+            app.inview_offset += header.drag_delta();
+        }
+        let full_header = Rect::from_min_size(drag_rect.min, vec2(header_w, drag_rect.height()));
+        let mut header_ui = ui.new_child(egui::UiBuilder::new().max_rect(full_header).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        header_ui.label(RichText::new(&name).strong());
+        header_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            close = ui.small_button("×").on_hover_text("Close the In-View Editor").clicked();
+            ui.menu_button("⚙", |ui| {
+                if is_bevel && ui.button("Reset Bevel").clicked() {
+                    reset_bevel_params(app, &id, i);
+                    ui.close();
+                }
+                if is_extrude && ui.button("Reset Extrude").clicked() {
+                    reset_extrude_params(app, &id, i);
+                    ui.close();
+                }
+                if ui.button("Delete History").clicked() {
+                    app.s.delete_history(&id);
+                    app.inview = None;
+                    app.extrude_manip = None;
+                    app.manip_node = None;
+                    ui.close();
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("In-View Editor options");
         });
         crate::panels::history_channels(app, ui, &id, i);
     });
@@ -6005,5 +6060,48 @@ mod tests {
         assert!((s.x - 1.0).abs() < 1e-6, "fixed axis must not scale: {s:?}");
         assert!(s.y < 0.0, "free axes must go negative: {s:?}");
         assert!((s.y - s.z).abs() < 1e-6, "both free axes take the same ratio: {s:?}");
+    }
+
+    #[test]
+    fn inview_spawns_beside_the_pointer_and_inside_the_viewport() {
+        let rect = Rect::from_min_size(pos2(100.0, 50.0), vec2(800.0, 600.0));
+        // middle of the view: to the right, same height
+        let p = pos2(300.0, 250.0);
+        let s = inview_spawn_pos(Some(p), rect);
+        assert!(s.x > p.x + 20.0 && (s.y - p.y).abs() <= 12.0, "{s:?}");
+        assert!(s.x + INVIEW_W <= rect.max.x && s.y < rect.max.y, "{s:?}");
+        // near the right edge: flips to the left but stays inside
+        let p = pos2(880.0, 250.0);
+        let s = inview_spawn_pos(Some(p), rect);
+        assert!(s.x < p.x && s.x + INVIEW_W <= rect.max.x, "{s:?}");
+        // opened from a shelf outside the view: right side, not bottom
+        let s = inview_spawn_pos(None, rect);
+        assert!(s.x > rect.center().x && s.y < rect.center().y, "{s:?}");
+        assert!(s.x + INVIEW_W <= rect.max.x && s.y < rect.max.y, "{s:?}");
+    }
+
+    #[test]
+    fn reset_bevel_restores_the_tool_defaults() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        let id = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
+        let mut p = inca_core::params::Params::new();
+        p.insert("fraction".into(), serde_json::json!(0.9));
+        p.insert("segments".into(), serde_json::json!(6));
+        p.insert("depth".into(), serde_json::json!(1.5));
+        p.insert("mitering".into(), serde_json::json!(1));
+        p.insert("miterAlong".into(), serde_json::json!(1));
+        p.insert("chamfer".into(), serde_json::json!(false));
+        app.s.add_history(&id, "polyBevel", p);
+        reset_bevel_params(&mut app, &id, 1);
+        let hr = NodeRef::History(id, 1);
+        assert_eq!(app.s.get_attr(&hr, "fraction"), Some(serde_json::json!(0.5)));
+        assert_eq!(app.s.get_attr(&hr, "segments"), Some(serde_json::json!(1.0)));
+        assert_eq!(app.s.get_attr(&hr, "depth"), Some(serde_json::json!(1.0)));
+        assert_eq!(app.s.get_attr(&hr, "mitering"), Some(serde_json::json!(0.0)));
+        assert_eq!(app.s.get_attr(&hr, "miterAlong"), Some(serde_json::json!(0.0)));
+        assert_eq!(app.s.get_attr(&hr, "chamfer"), Some(serde_json::json!(true)));
     }
 }
