@@ -238,6 +238,8 @@ impl DrawUniform {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pass {
+    /// camera image planes, drawn before everything with no depth
+    ImagePlane,
     /// lines drawn before any geometry, without depth writes (the grid)
     LinesUnder,
     /// opaque shaded triangles
@@ -269,6 +271,8 @@ pub enum Geo {
     CompTris(String),
     TransientTris(Vec<MeshVertex>),
     TransientLines(Vec<LineVertex>),
+    /// Camera image plane: texture key + a unit quad.
+    ImagePlane(String, Vec<MeshVertex>),
 }
 
 /// Result of asking the GPU for a sky-dome `textureFile`.
@@ -435,6 +439,12 @@ pub struct Gpu {
     sky_ok: bool,
     /// group 0 binding 2: sampler for the resolved opaque colour (transmission pass)
     trans_samp: wgpu::Sampler,
+    /// group 2 for the image-plane pipeline: a full-resolution 2D image + sampler
+    image_bgl: wgpu::BindGroupLayout,
+    image_samp: wgpu::Sampler,
+    image_texs: HashMap<String, (wgpu::Texture, wgpu::TextureView, [u32; 2])>,
+    image_bgs: HashMap<String, wgpu::BindGroup>,
+    image_pipe: wgpu::RenderPipeline,
     bg_pipe: wgpu::RenderPipeline,
     /// the depth-tested pipelines for forward depth `[0]` (ortho views) and reversed depth `[1]`
     /// (perspective views), see `FrameUniform::reversed_depth`
@@ -672,6 +682,28 @@ impl Gpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let image_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("image plane"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let image_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("image plane sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("inca image plane"), source: wgpu::ShaderSource::Wgsl(include_str!("image.wgsl").into()) });
+        let image_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("inca image plane"), bind_group_layouts: &[Some(&frame_bgl), Some(&draw_bgl), Some(&image_bgl), Some(&shadow_bgl)], immediate_size: 0 });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("inca"), bind_group_layouts: &[Some(&frame_bgl), Some(&draw_bgl), Some(&tex_bgl), Some(&shadow_bgl)], immediate_size: 0 });
         let mesh_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2, 4 => Float32x2, 5 => Float32x3, 6 => Float32x4, 7 => Float32x4, 8 => Float32x2, 9 => Float32x2, 10 => Float32x2, 11 => Float32x2, 12 => Float32x2, 13 => Float32x2, 14 => Float32];
         let line_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x3, 3 => Float32x3, 4 => Float32, 5 => Float32x3];
@@ -701,6 +733,17 @@ impl Gpu {
             })
         };
         let mesh_vb = [Some(vb_layout(std::mem::size_of::<MeshVertex>() as u64, &mesh_attrs))];
+        let image_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("image plane"),
+            layout: Some(&image_layout),
+            vertex: wgpu::VertexState { module: &image_shader, entry_point: Some("vs_image"), compilation_options: Default::default(), buffers: &mesh_vb },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: Some(false), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+            multisample: ms,
+            fragment: Some(wgpu::FragmentState { module: &image_shader, entry_point: Some("fs_image"), compilation_options: Default::default(), targets: &target(alpha) }),
+            multiview_mask: None,
+            cache: None,
+        });
         let line_vb = [Some(vb_layout(std::mem::size_of::<LineVertex>() as u64, &line_attrs))];
         let mut point_vb = vb_layout(std::mem::size_of::<PointVertex>() as u64, &point_attrs);
         point_vb.step_mode = wgpu::VertexStepMode::Instance;
@@ -754,6 +797,11 @@ impl Gpu {
             sky_key: None,
             sky_ok: false,
             trans_samp,
+            image_bgl,
+            image_samp,
+            image_texs: HashMap::new(),
+            image_bgs: HashMap::new(),
+            image_pipe,
             bg_pipe,
             depth_pipes,
             line_top_pipe,
@@ -827,6 +875,67 @@ impl Gpu {
             wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
         );
         self.bump_hashes.insert(key.to_string(), hash);
+    }
+
+    /// Upload (once) the image plane file and return its key and aspect ratio.
+    pub fn image_plane_texture(&mut self, file: &str, project: Option<&str>) -> Option<(String, f32)> {
+        if file.trim().is_empty() {
+            return None;
+        }
+        let path = inca_core::sky::resolve_path(project, file);
+        let key = path.to_string_lossy().to_string();
+        if !self.image_texs.contains_key(&key) {
+            let img = image::open(&path).ok()?.to_rgba8();
+            let (mut w, mut h) = img.dimensions();
+            let mut img = img;
+            if w.max(h) > 4096 {
+                let scale = 4096.0 / w.max(h) as f64;
+                w = ((w as f64 * scale) as u32).max(1);
+                h = ((h as f64 * scale) as u32).max(1);
+                img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Lanczos3);
+            }
+            // `write_texture` rows must be 256-byte aligned.
+            let row = ((w * 4 + 255) / 256) * 256;
+            let mut data = vec![0u8; (row * h) as usize];
+            for y in 0..h {
+                let src = (y * w * 4) as usize;
+                let dst = (y * row) as usize;
+                data[dst..dst + (w * 4) as usize].copy_from_slice(&img.as_raw()[src..src + (w * 4) as usize]);
+            }
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("image plane"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            let view = tex.create_view(&Default::default());
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("image plane"),
+                layout: &self.image_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.image_samp) },
+                ],
+            });
+            self.image_texs.insert(key.clone(), (tex, view, [w, h]));
+            self.image_bgs.insert(key.clone(), bg);
+        }
+        let [w, h] = self.image_texs.get(&key)?.2;
+        Some((key, w as f32 / h.max(1) as f32))
+    }
+
+    pub fn image_plane_bind_group(&self, key: &str) -> Option<&wgpu::BindGroup> {
+        self.image_bgs.get(key)
     }
 
     fn write_texture_layer(&self, layer: u32, px: &[u8]) {
@@ -1195,6 +1304,10 @@ impl Gpu {
                     ranges[i] = (ttris.len() as u32, v.len() as u32);
                     ttris.extend_from_slice(v);
                 }
+                Geo::ImagePlane(_, v) => {
+                    ranges[i] = (ttris.len() as u32, v.len() as u32);
+                    ttris.extend_from_slice(v);
+                }
                 Geo::TransientLines(v) => {
                     ranges[i] = (tlines.len() as u32, v.len() as u32);
                     tlines.extend_from_slice(v);
@@ -1272,9 +1385,9 @@ impl Gpu {
             let first: &[Pass] = if has_trans {
                 // keep the transmission copy free of lines / selection overlays, like the
                 // three.js transmission target, which only contains opaque geometry
-                &[Pass::LinesUnder, Pass::Mesh]
+                &[Pass::ImagePlane, Pass::LinesUnder, Pass::Mesh]
             } else {
-                &[Pass::LinesUnder, Pass::Mesh, Pass::MeshTransmission, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LinesTop]
+                &[Pass::ImagePlane, Pass::LinesUnder, Pass::Mesh, Pass::MeshTransmission, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LinesTop]
             };
             self.draw_cmds(&mut rp, frame, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, first);
         }
@@ -1318,6 +1431,7 @@ impl Gpu {
         let dp = &self.depth_pipes[frame.reversed_depth() as usize];
         for &pass in passes {
             rp.set_pipeline(match pass {
+                Pass::ImagePlane => &self.image_pipe,
                 Pass::LinesUnder => &self.line_top_pipe,
                 Pass::Mesh => &dp.mesh,
                 Pass::MeshTransmission => &dp.trans,
@@ -1326,9 +1440,18 @@ impl Gpu {
                 Pass::Points => &dp.point,
                 Pass::LinesTop => &self.line_top_pipe,
             });
+            if pass != Pass::ImagePlane {
+                rp.set_bind_group(2, &self.tex_bg, &[]);
+            }
             for (i, d) in draws.iter().enumerate() {
                 if d.pass != pass {
                     continue;
+                }
+                if let Geo::ImagePlane(key, _) = &d.geo {
+                    match self.image_plane_bind_group(key) {
+                        Some(bg) => rp.set_bind_group(2, bg, &[]),
+                        None => continue,
+                    }
                 }
                 let (buf, start, count) = match &d.geo {
                     Geo::MeshTris(k) => match self.meshes.get(k) {
@@ -1356,6 +1479,10 @@ impl Gpu {
                         _ => continue,
                     },
                     Geo::TransientTris(_) => match tri_buf {
+                        Some(b) => (b, ranges[i].0, ranges[i].1),
+                        None => continue,
+                    },
+                    Geo::ImagePlane(_, _) => match tri_buf {
                         Some(b) => (b, ranges[i].0, ranges[i].1),
                         None => continue,
                     },
@@ -1388,7 +1515,7 @@ mod tests {
     /// instead of the app at start-up.
     #[test]
     fn wgsl_shaders_validate() {
-        for (name, src) in [("shader.wgsl", include_str!("shader.wgsl")), ("shadow.wgsl", include_str!("shadow.wgsl"))] {
+        for (name, src) in [("shader.wgsl", include_str!("shader.wgsl")), ("shadow.wgsl", include_str!("shadow.wgsl")), ("image.wgsl", include_str!("image.wgsl"))] {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         }

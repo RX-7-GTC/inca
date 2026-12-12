@@ -274,6 +274,62 @@ pub struct LightShape {
     pub attrs: Params,
 }
 
+/// Maya's `imagePlane` shape: a camera-attached image behind the scene.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImagePlaneShape {
+    /// `imageName`: absolute path, or a path relative to the project.
+    pub image_name: String,
+    /// Distance from the camera along its view axis (Maya default 100 cm).
+    pub depth: f64,
+    /// Maya's size on the camera aperture in inches when locked to the camera.
+    pub size_x: f64,
+    pub size_y: f64,
+    /// Offset on the camera aperture in inches.
+    pub offset_x: f64,
+    pub offset_y: f64,
+    /// Roll around the view vector in degrees.
+    pub rotate: f64,
+    /// 0 None, 1 Outline, 2 RGB, 3 RGBA, 4 Luminance, 5 Alpha.
+    pub display_mode: u8,
+    /// 0 Fill, 1 Best, 2 Horizontal, 3 Vertical, 4 To Size.
+    pub fit: u8,
+    pub maintain_ratio: bool,
+    pub display_only_if_current: bool,
+    pub locked_to_camera: bool,
+    /// World-space centre when not locked to the camera.
+    pub image_center_x: f64,
+    pub image_center_y: f64,
+    /// World-space width/height when not locked to the camera (Maya default 10 cm).
+    pub width: f64,
+    pub height: f64,
+    pub alpha_gain: f64,
+}
+
+impl Default for ImagePlaneShape {
+    fn default() -> Self {
+        ImagePlaneShape {
+            image_name: String::new(),
+            depth: 100.0,
+            size_x: 1.41732,
+            size_y: 0.94488,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            rotate: 0.0,
+            display_mode: 3,
+            fit: 1,
+            maintain_ratio: true,
+            display_only_if_current: false,
+            locked_to_camera: true,
+            image_center_x: 0.0,
+            image_center_y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            alpha_gain: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CamShape {
@@ -310,6 +366,7 @@ pub enum Shape {
     Mesh(Box<MeshShape>),
     Light(LightShape),
     Camera(CamShape),
+    ImagePlane(ImagePlaneShape),
     Curve(Curve),
 }
 
@@ -1382,6 +1439,11 @@ impl Scene {
 
     pub fn create_camera(&mut self, name: &str, cam: CamShape, exact: bool) -> Id {
         self.make_dag("camera", name, None, Shape::Camera(cam), exact, None)
+    }
+
+    /// Create Maya's `imagePlane` shape under a camera.
+    pub fn create_image_plane(&mut self, camera: &str, name: &str, plane: ImagePlaneShape) -> Id {
+        self.make_dag("imagePlane", name, Some(camera), Shape::ImagePlane(plane), false, None)
     }
 
     pub fn create_curve(&mut self, c: Curve, name: &str) -> Id {
@@ -2550,6 +2612,7 @@ impl Scene {
                     },
                     Shape::Light(l) => get_compound(&l.attrs, attr),
                     Shape::Camera(c) => get_compound(serde_json::to_value(c).ok()?.as_object()?, attr),
+                    Shape::ImagePlane(p) => get_compound(serde_json::to_value(p).ok()?.as_object()?, attr),
                     Shape::Curve(c) => match attr {
                         "degree" => Some(json!(c.degree)),
                         "spans" => Some(json!(c.spans())),
@@ -2699,6 +2762,15 @@ impl Scene {
                                     *c = nc;
                                 }
                             }
+                            Shape::ImagePlane(p) => {
+                                let Ok(mut o) = serde_json::to_value(&*p) else { return false };
+                                if !set_compound(o.as_object_mut().unwrap(), attr, v) {
+                                    return false;
+                                }
+                                if let Ok(np) = serde_json::from_value(o) {
+                                    *p = np;
+                                }
+                            }
                             _ => return false,
                         },
                     }
@@ -2736,6 +2808,7 @@ impl Scene {
         match &n.shape {
             Shape::Light(l) => l.attrs.iter().filter(|(_, v)| v.is_number() || v.is_boolean()).map(|(k, _)| k.clone()).collect(),
             Shape::Camera(_) => ["focalLength", "near", "far", "orthoWidth", "coi"].iter().map(|s| s.to_string()).collect(),
+            Shape::ImagePlane(_) => ["imageName", "depth", "sizeX", "sizeY", "offsetX", "offsetY", "rotate", "displayMode", "fit", "maintainRatio", "lockedToCamera", "width", "height", "imageCenterX", "imageCenterY", "alphaGain"].iter().map(|s| s.to_string()).collect(),
             Shape::Mesh(_) => vec!["smoothLevel".into()],
             Shape::Locator if n.kind == "emitter" || n.kind == "field" => n.extra.as_object().map(|e| e.iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect()).unwrap_or_default(),
             _ => vec![],
@@ -4621,6 +4694,9 @@ impl Scene {
             Shape::Camera(c) => {
                 o.insert("cam".into(), serde_json::to_value(c).unwrap());
             }
+            Shape::ImagePlane(p) => {
+                o.insert("imagePlane".into(), serde_json::to_value(p).unwrap());
+            }
             Shape::Curve(c) => {
                 o.insert("curve".into(), serde_json::to_value(c).unwrap());
             }
@@ -4697,6 +4773,7 @@ impl Scene {
                 Shape::Light(LightShape { ty, attrs: full })
             }
             "camera" => Shape::Camera(serde_json::from_value(d["cam"].clone()).unwrap_or_default()),
+            "imagePlane" => Shape::ImagePlane(serde_json::from_value(d["imagePlane"].clone()).unwrap_or_default()),
             "curve" => Shape::Curve(serde_json::from_value(d["curve"].clone()).unwrap_or_default()),
             "locator" => Shape::Locator,
             "group" | "container" => Shape::Group,
@@ -7074,5 +7151,26 @@ mod tests {
         s.add_new_to_current = true;
         let after = s.create_mesh("polyCube", &Params::new(), None);
         assert_eq!(s.node(&after).unwrap().layer, Some(lid));
+    }
+
+    #[test]
+    fn image_plane_node_uses_maya_defaults_and_round_trips() {
+        let mut s = Scene::new();
+        let cam = s.create_camera("testCam", CamShape::default(), false);
+        let plane = s.create_image_plane(&cam, "imagePlane1", ImagePlaneShape::default());
+        assert_eq!(s.node(&plane).unwrap().parent.as_deref(), Some(cam.as_str()));
+        let d = s.serialize_node(&plane);
+        assert_eq!(d["kind"], "imagePlane");
+        assert_eq!(d["imagePlane"]["depth"], 100.0);
+        assert_eq!(d["imagePlane"]["displayMode"], 3);
+        assert_eq!(d["imagePlane"]["fit"], 1);
+        assert_eq!(d["imagePlane"]["maintainRatio"], true);
+        let mut s2 = Scene::new();
+        let loaded = s2.deserialize_node(&d, None, false);
+        let Shape::ImagePlane(p) = &s2.node(&loaded).unwrap().shape else { panic!("imagePlane shape") };
+        assert_eq!(p.depth, 100.0);
+        assert_eq!(p.size_x, 1.41732);
+        assert_eq!(p.size_y, 0.94488);
+        assert!(p.locked_to_camera);
     }
 }

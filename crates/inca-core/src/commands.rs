@@ -879,6 +879,29 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
             let n = s.node(&id).unwrap();
             Ok(Val::Array(vec![Val::Str(n.name.clone()), Val::Str(n.shape_name.clone().unwrap_or_default())]))
         }
+        "imagePlane" => {
+            let cam_name = a.s(&["c", "camera"]).unwrap_or_else(|| "persp".into());
+            let Some(cam_id) = s.find(&cam_name).filter(|id| matches!(s.node(id).map(|n| &n.shape), Some(Shape::Camera(_)))) else {
+                return Err(format!("imagePlane: camera '{cam_name}' not found"));
+            };
+            let mut plane = ImagePlaneShape::default();
+            if let Some(f) = a.s(&["fn", "fileName"]) {
+                plane.image_name = f;
+            }
+            if let Some(w) = a.f(&["w", "width"]) {
+                plane.width = w;
+                plane.size_x = w;
+            }
+            if let Some(h) = a.f(&["h", "height"]) {
+                plane.height = h;
+                plane.size_y = h;
+            }
+            plane.maintain_ratio = a.b(&["mr", "maintainRatio"], plane.maintain_ratio);
+            let nm = a.s(&["n", "name"]).unwrap_or_else(|| "imagePlane1".into());
+            let id = s.create_image_plane(&cam_id, &nm, plane);
+            s.select(std::slice::from_ref(&id), SelMode::Replace);
+            Ok(Val::Str(s.name_of(&id)))
+        }
         "ambientLight" | "directionalLight" | "pointLight" | "spotLight" | "areaLight" | "skyDomeLight" => {
             let id = s.create_light(name);
             if let Some(i) = a.f(&["i", "intensity"]) {

@@ -188,6 +188,7 @@ pub fn select_similar(app: &mut IncaApp) {
             Shape::Mesh(_) => "mesh".into(),
             Shape::Curve(_) => "curve".into(),
             Shape::Camera(_) => "camera".into(),
+            Shape::ImagePlane(_) => "imagePlane".into(),
             Shape::Locator => "locator".into(),
             Shape::Group => "group".into(),
         };

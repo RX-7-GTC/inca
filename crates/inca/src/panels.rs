@@ -706,6 +706,7 @@ fn kind_icon(n: &inca_core::scene::Node) -> &'static str {
         (Shape::Mesh(_), _) => "olMesh",
         (Shape::Group, _) => "olGroup",
         (Shape::Camera(_), _) => "olCamera",
+        (Shape::ImagePlane(_), _) => "imagePlane",
         (Shape::Curve(_), _) => "olCurve",
         (Shape::Locator, _) => "olLocator",
     }
@@ -8686,6 +8687,66 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
             if theme::fold(ui, "Camera Attributes") {
                 let keys: Vec<String> = ["focalLength", "near", "far", "ortho", "orthoWidth", "coi", "horizontalFilmAperture", "verticalFilmAperture"].iter().map(|s| s.to_string()).collect();
                 attr_map_editor(app, ui, &r, &keys);
+            }
+        }
+        Shape::ImagePlane(p) => {
+            let orig = p.clone();
+            let mut plane = orig.clone();
+            let mut remove = false;
+            if theme::fold(ui, "Image Plane") {
+                ui.label(if plane.image_name.is_empty() { "No image".to_string() } else { plane.image_name.clone() });
+                if ui.button("Import / Replace Image...").clicked() {
+                    crate::vp_ui::replace_image_plane_image(app, id.to_string());
+                    return;
+                }
+                if ui.button("Remove Image Plane").clicked() {
+                    remove = true;
+                }
+                let modes = ["None", "Outline", "RGB", "RGBA", "Luminance", "Alpha"];
+                egui::ComboBox::from_id_salt("ipDisplayMode").selected_text(modes[(plane.display_mode as usize).min(5)]).show_ui(ui, |ui| {
+                    for (i, m) in modes.iter().enumerate() {
+                        ui.selectable_value(&mut plane.display_mode, i as u8, *m);
+                    }
+                });
+                let fits = ["Fill", "Best", "Horizontal", "Vertical", "To Size"];
+                egui::ComboBox::from_id_salt("ipFit").selected_text(fits[(plane.fit as usize).min(4)]).show_ui(ui, |ui| {
+                    for (i, f) in fits.iter().enumerate() {
+                        ui.selectable_value(&mut plane.fit, i as u8, *f);
+                    }
+                });
+                ui.checkbox(&mut plane.maintain_ratio, "Maintain Ratio");
+                ui.checkbox(&mut plane.locked_to_camera, "Locked To Camera");
+                ui.checkbox(&mut plane.display_only_if_current, "Display Only If Current");
+                for (label, value, speed, range) in [
+                    ("Depth", &mut plane.depth, 1.0, 0.001..=1.0e9),
+                    ("Size X", &mut plane.size_x, 0.01, 0.001..=1.0e6),
+                    ("Size Y", &mut plane.size_y, 0.01, 0.001..=1.0e6),
+                    ("Offset X", &mut plane.offset_x, 0.01, -1.0e6..=1.0e6),
+                    ("Offset Y", &mut plane.offset_y, 0.01, -1.0e6..=1.0e6),
+                    ("Rotate", &mut plane.rotate, 0.1, -3600.0..=3600.0),
+                    ("Alpha Gain", &mut plane.alpha_gain, 0.01, 0.0..=1.0e6),
+                    ("Width", &mut plane.width, 0.01, 0.001..=1.0e6),
+                    ("Height", &mut plane.height, 0.01, 0.001..=1.0e6),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        ui.add(egui::DragValue::new(value).speed(speed).range(range));
+                    });
+                }
+            }
+            if remove {
+                app.s.checkpoint("remove image plane");
+                app.s.delete_node(id);
+                return;
+            }
+            if plane != orig {
+                app.s.checkpoint("image plane");
+                if let Some(n) = app.s.nodes.get_mut(id) {
+                    if let Shape::ImagePlane(p) = &mut n.shape {
+                        *p = plane;
+                    }
+                }
+                app.s.touch();
             }
         }
         Shape::Curve(c) => {

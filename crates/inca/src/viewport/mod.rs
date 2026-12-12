@@ -1443,6 +1443,71 @@ fn mesh_pass(pbr: &inca_core::materials::Pbr, xray: bool, alpha_map: bool) -> Pa
     }
 }
 
+/// Camera-attached Maya `imagePlane` quads for the active camera, far to near.
+fn image_plane_draws(s: &Scene, vp: &Viewport, cv: &CamView, g: &mut Gpu, cam: Option<&str>) -> Vec<DrawCmd> {
+    let Some(cam_id) = cam else { return vec![] };
+    let Some(cam_node) = s.node(cam_id) else { return vec![] };
+    let Shape::Camera(cam) = &cam_node.shape else { return vec![] };
+    let cam_wm = s.world_matrix(cam_id).as_mat4();
+    let aspect = (cv.size[0] / cv.size[1]).max(1e-6) as f64;
+    let mut out: Vec<(f32, DrawCmd)> = vec![];
+    for n in s.nodes.values() {
+        if n.parent.as_deref() != Some(cam_id) || !s.is_visible(&n.id) {
+            continue;
+        }
+        let Shape::ImagePlane(p) = &n.shape else { continue };
+        if p.display_mode == 0 || p.image_name.trim().is_empty() {
+            continue;
+        }
+        let Some((key, img_aspect)) = g.image_plane_texture(&p.image_name, s.project.as_deref()) else { continue };
+        let (model, plane_aspect) = if p.locked_to_camera {
+            let depth = p.depth.max(1e-3);
+            let (view_w, view_h) = if cam.ortho {
+                (cam.ortho_width, cam.ortho_width / aspect)
+            } else {
+                let h = 2.0 * depth * (cam.fov_y(aspect) * 0.5).tan();
+                (h * aspect, h)
+            };
+            let h_ap = cam.horizontal_film_aperture.max(1e-6);
+            let v_ap = cam.vertical_film_aperture.max(1e-6);
+            let world_w = view_w * (p.size_x / h_ap);
+            let world_h = view_h * (p.size_y / v_ap);
+            let ox = view_w * (p.offset_x / h_ap);
+            let oy = view_h * (p.offset_y / v_ap);
+            let model = cam_wm
+                * Mat4::from_translation(glam::vec3(ox as f32, oy as f32, -depth as f32))
+                * Mat4::from_rotation_z((p.rotate as f32).to_radians())
+                * Mat4::from_scale(glam::vec3((world_w * 0.5) as f32, (world_h * 0.5) as f32, 1.0));
+            (model, (world_w / world_h.max(1e-6)) as f32)
+        } else {
+            let wm = s.world_matrix(&n.id).as_mat4();
+            let world_w = p.width.max(1e-6);
+            let world_h = p.height.max(1e-6);
+            let model = wm
+                * Mat4::from_translation(glam::vec3(p.image_center_x as f32, p.image_center_y as f32, 0.0))
+                * Mat4::from_rotation_z((p.rotate as f32).to_radians())
+                * Mat4::from_scale(glam::vec3((world_w * 0.5) as f32, (world_h * 0.5) as f32, 1.0));
+            (model, (world_w / world_h) as f32)
+        };
+        let v = |x: f32, y: f32, u: f32, v: f32| MeshVertex { pos: [x, y, 0.0], uv: [u, v], tex: [-1.0, 1.0], ..Default::default() };
+        let verts = vec![
+            v(-1.0, 1.0, 0.0, 0.0),
+            v(-1.0, -1.0, 0.0, 1.0),
+            v(1.0, -1.0, 1.0, 1.0),
+            v(-1.0, 1.0, 0.0, 0.0),
+            v(1.0, -1.0, 1.0, 1.0),
+            v(1.0, 1.0, 1.0, 0.0),
+        ];
+        let mut u = DrawUniform::new(model);
+        u.params = [p.display_mode as f32, p.fit as f32, p.alpha_gain as f32, 0.0];
+        u.params2 = [img_aspect, plane_aspect, if p.maintain_ratio { 1.0 } else { 0.0 }, 0.0];
+        u.shadow = [0.0; 4];
+        out.push((p.depth as f32, DrawCmd { pass: Pass::ImagePlane, geo: Geo::ImagePlane(key, verts), u }));
+    }
+    out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out.into_iter().map(|(_, d)| d).collect()
+}
+
 /// Draw list for one viewport; uploads changed meshes.
 pub fn build_draws(
     s: &Scene,
@@ -1456,7 +1521,8 @@ pub fn build_draws(
     smooth_divisions: u32,
     soft_hard: &std::collections::HashSet<String>,
 ) -> Vec<DrawCmd> {
-    let mut draws = vec![];
+    let active_cam = camera_id(s, &vp.camera);
+    let mut draws: Vec<DrawCmd> = image_plane_draws(s, vp, cv, g, active_cam.as_deref());
     // transparent meshes, sorted back-to-front like three.js's transparent pass
     let mut blend_draws: Vec<(f32, DrawCmd)> = vec![];
     // transmissive meshes, also sorted back-to-front (three.js sorts its transmission list)
@@ -1467,7 +1533,6 @@ pub fn build_draws(
     }
     let hilite = s.hilite();
     let lead = s.lead().cloned();
-    let active_cam = camera_id(s, &vp.camera);
     let affected = if vp.show_sel_highlight && !s.sel.is_empty() && !vp.beauty { s.affected_by(&s.sel) } else { Default::default() };
     for id in s.all_dag(false) {
         if !s.is_visible(&id) {
