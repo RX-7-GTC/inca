@@ -1419,6 +1419,19 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
                     p.insert("edges".into(), crate::params::edges_value(&e));
                 }
                 p.insert("fraction".into(), json!(a.f(&["f", "fraction"]).unwrap_or(0.5)));
+                p.insert("segments".into(), json!(a.f(&["segments", "s"]).unwrap_or(1.0).round().clamp(1.0, 50.0) as i64));
+                p.insert("depth".into(), json!(a.f(&["depth", "d"]).unwrap_or(1.0)));
+                p.insert("mitering".into(), json!(a.f(&["mitering", "mi"]).unwrap_or(0.0).round().clamp(0.0, 1.0) as i64));
+                p.insert("miterAlong".into(), json!(a.f(&["miterAlong", "miter_along", "ma"]).unwrap_or(0.0).round().clamp(0.0, 1.0) as i64));
+                p.insert("chamfer".into(), json!(a.b(&["chamfer"], true)));
+                p.insert("subdivideNgons".into(), json!(a.b(&["subdivideNgons", "sn"], true)));
+                p.insert("offsetAsFraction".into(), json!(a.b(&["offsetAsFraction", "oaf"], true)));
+                p.insert("offset".into(), json!(a.f(&["offset", "o"]).unwrap_or(0.2)));
+                p.insert("forceParallel".into(), json!(a.b(&["forceParallel", "fp"], false)));
+                p.insert("angleTolerance".into(), json!(a.f(&["angleTolerance", "at"]).unwrap_or(180.0)));
+                p.insert("mergeVertices".into(), json!(a.b(&["mergeVertices", "mv"], false)));
+                p.insert("mergeVertexTolerance".into(), json!(a.f(&["mergeVertexTolerance", "mvt"]).unwrap_or(0.0)));
+                p.insert("smoothingAngle".into(), json!(a.f(&["smoothingAngle", "sa"]).unwrap_or(30.0)));
                 let r = s.apply_op(&id, "polyBevel", p, history_on(&a));
                 apply_op_selection(s, &id, &r);
                 out.push(last_history_name(s, &id));
@@ -3237,6 +3250,25 @@ mod tests {
         mel(&mut s, "setAttr polyBevel1.fraction 0.8;").unwrap();
         assert_eq!(s.node(&id).unwrap().mesh().unwrap().mesh.f.len(), 26);
         mel(&mut s, "select -r pCube1.e[0]; polyBevel;").unwrap();
+    }
+
+    #[test]
+    fn bevel_profile_history() {
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube; select -r pCube1.e[0]; polyBevel -f 0.2 -segments 2 -depth 1 -mitering 1 -miterAlong 1 -chamfer 1 -ch 1;").unwrap();
+        let id = s.find("pCube1").unwrap();
+        let faces = |s: &Scene| s.node(&id).unwrap().mesh().unwrap().mesh.f.len();
+        assert_eq!(faces(&s), 8);
+        assert!(s.node(&id).unwrap().mesh().unwrap().mesh.boundary_loops().is_empty());
+        mel(&mut s, "setAttr polyBevel1.segments 3;").unwrap();
+        assert_eq!(faces(&s), 9);
+        mel(&mut s, "setAttr polyBevel1.segments 1;").unwrap();
+        assert_eq!(faces(&s), 7);
+        mel(&mut s, "setAttr polyBevel1.segments 2; setAttr polyBevel1.chamfer 0;").unwrap();
+        assert_eq!(faces(&s), 8);
+        mel(&mut s, "polyCube -n b2; polyBevel -segments 2 -mitering 1;").unwrap();
+        let b = s.find("b2").unwrap();
+        assert!(s.node(&b).unwrap().mesh().unwrap().mesh.boundary_loops().is_empty());
     }
 
     #[test]

@@ -531,7 +531,16 @@ pub fn mel_for(app: &IncaApp, id: &str) -> Option<String> {
                 _ => format!("polyExtrudeFacet -thickness {} -ltz 0 -off {} -d {} -kft {} -ch {ch};", f(opt("extrude", "thickness")), f(opt("extrude", "offset")), opt("extrude", "divisions").max(1.0) as i64, opt("extrude", "keepFacesTogether") as i64),
             },
             "bridge" => format!("polyBridgeEdge -dv {};", opt("bridge", "divisions") as i64),
-            "bevel" => format!("polyBevel -f {} -ch {ch};", f(opt("bevel", "fraction"))),
+            "bevel" => format!(
+                // Maya's Bevel tool settings don't expose these; the Marking Menu hardcodes them.
+                "polyBevel -offsetAsFraction 1 -forceParallel 0 -offset 0.2 -f {} -segments {} -depth {} -mitering {} -miterAlong {} -chamfer {} -angleTolerance 180 -subdivideNgons 1 -mergeVertices 1 -mergeVertexTolerance 0.0001 -smoothingAngle 30 -ch {ch};",
+                f(opt("bevel", "fraction")),
+                opt("bevel", "segments") as i64,
+                f(opt("bevel", "depth")),
+                opt("bevel", "mitering") as i64,
+                opt("bevel", "miterAlong") as i64,
+                opt("bevel", "chamfer") as i64
+            ),
             "smoothBind" => format!("skinCluster -tsb -mi {};", opt("smoothBind", "maxInfluences") as i64),
             "insertJoint" => "insertJoint;".into(),
             "mirrorJoint" => format!("mirrorJoint -{} -mb -sr \"left\" \"right\";", ["myz", "mxz", "mxy"][(opt("mirrorJoint", "axis") as usize).min(2)]),

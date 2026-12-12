@@ -8181,6 +8181,11 @@ pub fn history_channels(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, i: usize
             chans.to_vec()
         };
         for c in ordered {
+            // Maya's Bevel tool panel doesn't expose the node-only channels; they stay on the
+            // node and in the Channel Box.
+            if ty == "polyBevel" && !["fraction", "segments", "depth", "mitering", "miterAlong", "chamfer"].contains(&c.key) {
+                continue;
+            }
             let label = c.label.map(String::from).unwrap_or_else(|| ops::nice_name(c.key));
             channel_row(app, ui, std::slice::from_ref(&r), c.key, &label, c.kind, c.min, c.max);
         }

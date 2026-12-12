@@ -62,7 +62,27 @@ pub static OPS: &[OpInfo] = &[
         channels: &[ch("thickness", F, None, None), ch("translateX", F, None, None), ch("translateY", F, None, None), ch("translateZ", F, None, None), ch("localTranslateZ", F, None, None), ch("offset", F, Some(-1.0), Some(1.0)), ch("divisions", I, Some(1.0), Some(50.0)), ch("keepFacesTogether", B, None, None)],
     },
     OpInfo { ty: "polyExtrudeEdge", base: "polyExtrudeEdge", hidden: false, channels: &[ch("offset", F, None, None), ch("translateY", F, None, None)] },
-    OpInfo { ty: "polyBevel", base: "polyBevel", hidden: false, channels: &[ch("fraction", F, Some(0.001), Some(1.0))] },
+    OpInfo {
+        ty: "polyBevel",
+        base: "polyBevel",
+        hidden: false,
+        channels: &[
+            ch("offsetAsFraction", B, None, None),
+            ch("forceParallel", B, None, None),
+            ch("offset", F, None, None),
+            ch("fraction", F, Some(0.001), Some(1.0)),
+            ch("segments", I, Some(1.0), Some(50.0)),
+            ch("depth", F, Some(-2.0), Some(2.0)),
+            Channel { key: "mitering", kind: ChanKind::Enum(&["Auto", "Uniform"]), min: Some(0.0), max: Some(1.0), label: Some("Mitering") },
+            Channel { key: "miterAlong", kind: ChanKind::Enum(&["Auto", "Center"]), min: Some(0.0), max: Some(1.0), label: Some("Miter Along") },
+            ch("chamfer", B, None, None),
+            ch("angleTolerance", F, None, None),
+            ch("subdivideNgons", B, None, None),
+            ch("mergeVertices", B, None, None),
+            ch("mergeVertexTolerance", F, None, None),
+            ch("smoothingAngle", F, None, None),
+        ],
+    },
     OpInfo { ty: "skinCluster", base: "skinCluster", hidden: false, channels: &[] },
     OpInfo { ty: "polySplitRing", base: "polySplitRing", hidden: false, channels: &[Channel { key: "t", kind: F, min: Some(0.001), max: Some(0.999), label: Some("Weight") }, Channel { key: "multiple", kind: I, min: Some(1.0), max: Some(50.0), label: Some("Number Of Edge Loops") }] },
     OpInfo { ty: "deleteComponent", base: "deleteComponent", hidden: false, channels: &[] },
@@ -171,7 +191,23 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
                 Some(e) => e,
                 None => pm.topo().edges,
             };
-            mesh::op_bevel(pm, &es, num_or(p, "fraction", 0.5))
+            let params = mesh::BevelParams {
+                fraction: num_or(p, "fraction", 0.5),
+                segments: num_or(p, "segments", 1.0).round().clamp(1.0, 50.0) as usize,
+                depth: num_or(p, "depth", 1.0),
+                mitering: mesh::BevelMitering::from_index(num_or(p, "mitering", 0.0).round() as i32),
+                miter_along: mesh::BevelMiterAlong::from_index(num_or(p, "miterAlong", 0.0).round() as i32),
+                chamfer: bool_or(p, "chamfer", true),
+                subdivide_ngons: bool_or(p, "subdivideNgons", true),
+                offset_as_fraction: bool_or(p, "offsetAsFraction", true),
+                offset: num_or(p, "offset", 0.2),
+                force_parallel: bool_or(p, "forceParallel", false),
+                angle_tolerance: num_or(p, "angleTolerance", 180.0),
+                merge_vertices: bool_or(p, "mergeVertices", false),
+                merge_vertex_tolerance: num_or(p, "mergeVertexTolerance", 0.0),
+                smoothing_angle: num_or(p, "smoothingAngle", 30.0),
+            };
+            mesh::op_bevel_params(pm, &es, &params)
         }
         "polySplitRing" => {
             let e = p.get("edge").and_then(|e| e.as_array()).ok_or("polySplitRing needs an edge")?;
@@ -325,4 +361,34 @@ fn ids(p: &Params, k: &str) -> Vec<String> {
 
 fn curve_param(p: &Params, k: &str, ctx: &dyn OpCtx) -> Option<Curve> {
     ctx.world_curve(str_or(p, k, "")).or_else(|| p.get("curveData").and_then(|d| serde_json::from_value(d.clone()).ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poly_bevel_channels_match_maya_order() {
+        let (_, _, chans) = info("polyBevel").unwrap();
+        let keys: Vec<&str> = chans.iter().map(|c| c.key).collect();
+        assert_eq!(
+            keys,
+            [
+                "offsetAsFraction",
+                "forceParallel",
+                "offset",
+                "fraction",
+                "segments",
+                "depth",
+                "mitering",
+                "miterAlong",
+                "chamfer",
+                "angleTolerance",
+                "subdivideNgons",
+                "mergeVertices",
+                "mergeVertexTolerance",
+                "smoothingAngle",
+            ]
+        );
+    }
 }

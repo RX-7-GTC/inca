@@ -269,7 +269,18 @@ pub fn window(app: &mut IncaApp, ctx: &egui::Context) {
         keys(app, ui, rect, &resp);
         let n_sel = app.uv_editor.sel_count();
         let n_all: usize = targets(app).iter().filter_map(|i| mesh(app, i)).map(|pm| uv::all_corners(&pm, &CornerIndex::new(&pm)).len()).sum();
-        ui.label(egui::RichText::new(format!("{} mesh(es)   UV corners: {n_sel} / {n_all} selected   Q/W/E/R tools · Alt+MMB pan · Alt+RMB / wheel zoom · Shift constrains · F/A frame", targets(app).len())).size(11.0).color(crate::theme::TEXT_DIM));
+        let (n_shells, n_flipped): (usize, usize) = targets(app)
+            .iter()
+            .filter_map(|i| mesh(app, i))
+            .map(|pm| {
+                let shells = uv::uv_shells(&pm, &CornerIndex::new(&pm)).1.len();
+                let flipped = (0..pm.f.len())
+                    .filter(|&f| pm.face_uv(f).is_some_and(|u| uv::face_uv_area(u) < 0.0))
+                    .count();
+                (shells, flipped)
+            })
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        ui.label(egui::RichText::new(format!("{} mesh(es)   UV corners: {n_sel} / {n_all} selected   shells: {n_shells}   flipped: {n_flipped}   Q/W/E/R tools · Alt+MMB pan · Alt+RMB / wheel zoom · Shift constrains · F/A frame", targets(app).len())).size(11.0).color(crate::theme::TEXT_DIM));
         })
     });
     app.uv_editor.win_rect = shown.map(|r| r.response.rect);
