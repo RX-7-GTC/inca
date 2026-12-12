@@ -133,8 +133,26 @@ pub fn open_rmb(app: &mut IncaApp, idx: usize, cv: &CamView, pos: Pos2, mods: eg
                 vec![Some(acmd("multiCutTool")), Some(acmd("insertEdgeLoopTool")), None, Some(acmd("toVertices")), Some(acmd("toEdges")), None, Some(sub("Assign New Material", new_mats()))],
             ),
             Some(CompMode::Edge) => (
-                vec![("N", cmd("Extrude Edge", "extrude")), ("NE", cmd("Collapse Edge", "collapse")), ("E", cmd("Bridge Edge", "bridge")), ("S", cmd("Delete Edge", "deleteEdgeVertex")), ("W", cmd("Bevel Edge", "bevel")), ("NW", cmd("Merge Edges", "mergeToCenter")), ("SW", sub("Soften/Harden", vec![acmd("softenEdge"), acmd("hardenEdge")])), ("SE", cmd("Fill Hole", "fillHole"))],
-                vec![Some(acmd("insertEdgeLoopTool")), Some(acmd("multiCutTool")), Some(acmd("connect")), None, Some(acmd("selectEdgeLoop")), Some(acmd("selectEdgeRing")), Some(acmd("selectBorder"))],
+                vec![
+                    ("N", acmd("multiCutTool")),
+                    ("NE", cmd("Bridge", "bridge")),
+                    ("E", cmd("Bevel Edge", "bevel")),
+                    ("SE", sub("Soften/Harden Edges", vec![acmd("softenEdge"), acmd("hardenEdge")])),
+                    ("S", cmd("Extrude Edge", "extrude")),
+                    ("SW", cmd("Delete Edge", "deleteEdgeVertex")),
+                    ("W", it("Paint Select Edges", Act::SetTool(Tool::Paint))),
+                    ("NW", sub("Merge/Collapse Edges", vec![cmd("Merge Edges", "mergeToCenter"), cmd("Collapse Edges", "collapse")])),
+                ],
+                vec![
+                    Some(acmd("insertEdgeLoopTool")),
+                    Some(cmd("Add Divisions To Edge", "addDivisions")),
+                    Some(cmd("Fill Hole", "fillHole")),
+                    Some(cmd("Connect Components", "connect")),
+                    None,
+                    Some(acmd("selectEdgeLoop")),
+                    Some(acmd("selectEdgeRing")),
+                    Some(acmd("selectBorder")),
+                ],
             ),
             Some(CompMode::Vertex) => (
                 vec![("N", cmd("Extrude Vertex", "chamferVertex")), ("NE", cmd("Merge Vertices", "merge")), ("E", cmd("Connect", "connect")), ("S", cmd("Delete Vertex", "deleteEdgeVertex")), ("W", cmd("Chamfer Vertex", "chamferVertex")), ("NW", cmd("Merge to Center", "mergeToCenter")), ("SW", cmd("Target Weld Tool", "targetWeldTool"))],
@@ -276,7 +294,9 @@ pub fn block_pointer(app: &IncaApp, ctx: &egui::Context) {
         .fixed_pos(rect.min)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.allocate_exact_size(rect.size(), egui::Sense::click());
+            // clicks and drags: a click-only area still lets the viewport win the drag hit,
+            // so hovering the menu would preselect (and a drag could select) the mesh behind it
+            ui.allocate_exact_size(rect.size(), egui::Sense::click_and_drag());
         });
 }
 
@@ -852,5 +872,64 @@ mod tests {
         let m = app.marking.take().expect("a menu opens");
         assert!(!m.radial.iter().any(|(_, i)| i.label == "Snap Pivot Orientation"));
         assert!(!m.radial.is_empty(), "the object menu opens instead");
+    }
+
+    /// Hovering and clicking the mesh behind an open marking menu must do nothing.
+    #[test]
+    fn open_menu_blocks_preselect_and_clicks_behind_it() {
+        use inca_core::scene::CompMode;
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let mut frame = eframe::Frame::_new_kittest();
+        let id = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
+        app.s.select(std::slice::from_ref(&id), SelMode::Replace);
+        let raw = |events: Vec<egui::Event>| {
+            let mut r = egui::RawInput::default();
+            r.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)));
+            r.events = events;
+            r
+        };
+        let mut run = |app: &mut IncaApp, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(raw(events), |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+        };
+        for _ in 0..4 {
+            run(&mut app, vec![]);
+        }
+        app.action("frameAll");
+        run(&mut app, vec![]);
+        app.set_comp_mode(Some(CompMode::Face));
+        app.s.comp.clear();
+        app.hover_pick = None;
+        let vp = app.active_vp;
+        let rect = app.vps[vp].rect;
+        let cam = app.vps[vp].camera.clone();
+        let cv = viewport::cam_view(&app.s, &cam, [rect.width(), rect.height()]);
+        let on_cube = cv.project(glam::DVec3::ZERO, rect).expect("the cube projects into the viewport");
+        assert!(rect.contains(on_cube), "the cube is on screen: {on_cube:?} in {rect:?}");
+        // a menu in the empty top-left corner; the cube stays clear of its items
+        open_rmb(&mut app, vp, &cv, pos2(rect.min.x + 30.0, rect.min.y + 30.0), egui::Modifiers::NONE, 0.0);
+        app.marking.as_mut().expect("a menu opens").sticky = true;
+        // the opening frame may already preselect; the next frame must not, before egui's
+        // blocking Area has finished its sizing pass
+        run(&mut app, vec![egui::Event::PointerMoved(on_cube)]);
+        app.hover_pick = None;
+        run(&mut app, vec![egui::Event::PointerMoved(on_cube)]);
+        assert!(
+            app.hover_pick.is_none(),
+            "the menu must not preselect the face behind it: {:?}",
+            app.hover_pick
+        );
+        let click = |pressed| egui::Event::PointerButton {
+            pos: on_cube,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        run(&mut app, vec![click(true)]);
+        run(&mut app, vec![click(false)]);
+        assert!(app.s.comp.values().all(|c| c.is_empty()), "a menu click selected a face behind it");
     }
 }

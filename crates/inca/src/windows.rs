@@ -603,7 +603,9 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
         }
         window.show(ctx, |ui| {
             ui.heading("Inca");
-            ui.label(format!("version {}", env!("CARGO_PKG_VERSION")));
+            let version = env!("CARGO_PKG_VERSION");
+            let version = version.strip_suffix(".0").unwrap_or(version);
+            ui.label(format!("version {version}"));
             ui.label("A free, open-source 3D modeling, animation and rendering application.");
             ui.label("Built with egui/eframe, wgpu, glam, transform-gizmo, boolmesh, tobj, gltf, stl_io, rayon and rhai.");
             ui.hyperlink("https://incacad.com");
