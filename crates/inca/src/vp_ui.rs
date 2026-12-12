@@ -396,7 +396,7 @@ pub(crate) fn import_image_plane(app: &mut IncaApp, idx: usize) {
 }
 
 pub(crate) fn import_image_plane_for_camera(app: &mut IncaApp, cam: String) {
-    app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+    app.windows_state.file_dialog.request_with_options(crate::file_dialog::FileSpec {
         title: "Import Image Plane",
         confirm: "Import",
         mode: crate::file_dialog::FileMode::Open,
@@ -404,12 +404,12 @@ pub(crate) fn import_image_plane_for_camera(app: &mut IncaApp, cam: String) {
         start_dir: crate::project::default_dir(app, ""),
         file_name: String::new(),
         on_pick: Box::new(move |app, path| create_image_plane_from_file(app, &cam, &path)),
-    });
+    }, false);
 }
 
 /// Replace the image on an existing imagePlane node (Attribute Editor button).
 pub(crate) fn replace_image_plane_image(app: &mut IncaApp, node: String) {
-    app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
+    app.windows_state.file_dialog.request_with_options(crate::file_dialog::FileSpec {
         title: "Replace Image Plane",
         confirm: "Replace",
         mode: crate::file_dialog::FileMode::Open,
@@ -429,7 +429,7 @@ pub(crate) fn replace_image_plane_image(app: &mut IncaApp, node: String) {
             }
             app.s.touch();
         }),
-    });
+    }, false);
 }
 
 fn create_image_plane_from_file(app: &mut IncaApp, cam: &str, path: &std::path::Path) {

@@ -1444,7 +1444,7 @@ fn mesh_pass(pbr: &inca_core::materials::Pbr, xray: bool, alpha_map: bool) -> Pa
 }
 
 /// Camera-attached Maya `imagePlane` quads for the active camera, far to near.
-fn image_plane_draws(s: &Scene, vp: &Viewport, cv: &CamView, g: &mut Gpu, cam: Option<&str>) -> Vec<DrawCmd> {
+fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) -> Vec<DrawCmd> {
     let Some(cam_id) = cam else { return vec![] };
     let Some(cam_node) = s.node(cam_id) else { return vec![] };
     let Shape::Camera(cam) = &cam_node.shape else { return vec![] };
@@ -1522,7 +1522,7 @@ pub fn build_draws(
     soft_hard: &std::collections::HashSet<String>,
 ) -> Vec<DrawCmd> {
     let active_cam = camera_id(s, &vp.camera);
-    let mut draws: Vec<DrawCmd> = image_plane_draws(s, vp, cv, g, active_cam.as_deref());
+    let mut draws: Vec<DrawCmd> = image_plane_draws(s, cv, g, active_cam.as_deref());
     // transparent meshes, sorted back-to-front like three.js's transparent pass
     let mut blend_draws: Vec<(f32, DrawCmd)> = vec![];
     // transmissive meshes, also sorted back-to-front (three.js sorts its transmission list)

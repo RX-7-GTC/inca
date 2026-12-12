@@ -86,6 +86,10 @@ pub struct FileDialog {
     browser: CbState,
     overwrite: Option<PathBuf>,
     error: Option<String>,
+    /// Selected image and its egui preview (Maya's Open window preview).
+    preview: Option<(PathBuf, egui::TextureHandle)>,
+    /// Show the Maya Options/Referencing sections. Image-plane import turns this off.
+    show_options: bool,
     /// Last folder the browser was in; reused by later Open/Save/Import requests.
     pub(crate) last_dir: Option<PathBuf>,
     /// Name, Size, Type and Date Modified widths. Dragged from the header separators.
@@ -117,6 +121,8 @@ impl Default for FileDialog {
             browser: CbState::default(),
             overwrite: None,
             error: None,
+            preview: None,
+            show_options: true,
             last_dir: None,
             col_widths: [160.0, 70.0, 100.0, 160.0],
             col_drag: None,
@@ -131,16 +137,28 @@ impl Default for FileDialog {
     }
 }
 
+fn is_image_path(path: &std::path::Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "tga" | "bmp" | "tif" | "tiff" | "gif" | "webp")
+}
+
 impl FileDialog {
     pub fn is_open(&self) -> bool {
         self.open && self.spec.is_some()
     }
 
     pub fn request(&mut self, spec: FileSpec) {
+        self.request_with_options(spec, true);
+    }
+
+    /// Request a dialog; image-plane import hides the Maya Options pane.
+    pub fn request_with_options(&mut self, spec: FileSpec, show_options: bool) {
+        self.show_options = show_options;
         self.browser.idle();
         self.back.clear();
         self.fwd.clear();
         self.selected = None;
+        self.preview = None;
         self.overwrite = None;
         self.error = None;
         self.filter = 0;
@@ -171,6 +189,7 @@ impl FileDialog {
         }
         self.place = place;
         self.selected = None;
+        self.preview = None;
         self.file_name.clear();
         self.path_text = self.place.label();
         self.scroll_x = 0.0;
@@ -529,7 +548,41 @@ impl FileDialog {
         self.scroll_x = out.state.offset.x.clamp(0.0, max_scroll);
     }
 
+    /// Maya Open-window image preview for the selected file.
+    fn preview_image(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(path) = self.selected.clone() else {
+            self.preview = None;
+            return false;
+        };
+        if !is_image_path(&path) {
+            self.preview = None;
+            return false;
+        }
+        if !self.preview.as_ref().is_some_and(|(p, _)| p == &path) {
+            let Ok(img) = image::open(&path) else {
+                self.preview = None;
+                ui.label(RichText::new("Cannot preview this image.").color(theme::TEXT_DIM));
+                return false;
+            };
+            let img = img.to_rgba8();
+            let (w, h) = img.dimensions();
+            let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+            let tex = ui.ctx().load_texture(format!("fd-preview:{}", path.display()), color, egui::TextureOptions::LINEAR);
+            self.preview = Some((path, tex));
+        }
+        let Some((_, tex)) = &self.preview else { return false };
+        let size = tex.size_vec2();
+        let max = vec2(ui.available_width().min(260.0), 200.0);
+        let scale = (max.x / size.x.max(1.0)).min(max.y / size.y.max(1.0)).min(1.0);
+        ui.label(RichText::new("Preview").strong());
+        ui.image((tex.id(), size * scale));
+        true
+    }
+
     fn options(&mut self, ui: &mut egui::Ui) {
+        if self.preview_image(ui) {
+            ui.separator();
+        }
         ui.label(RichText::new("Options...").strong());
         egui::CollapsingHeader::new("General Options").default_open(true).show(ui, |ui| {
             let mut execute = true;
@@ -616,41 +669,50 @@ impl FileDialog {
         let total_w = ui.available_width();
         let folder = self.mode() == FileMode::Folder;
         let left_w = 180.0;
-        let split_w = 8.0;
+        let show_right = !folder;
+        let split_w = if self.show_options { 8.0 } else { 0.0 };
         let min_center = 300.0;
         let min_options = 220.0;
         let max_options = (total_w - left_w - min_center - split_w - 22.0).max(min_options);
-        let right_w = if folder { 0.0 } else { self.options_w.clamp(min_options, max_options) };
-        if !folder {
+        let right_w = if show_right { self.options_w.clamp(min_options, max_options) } else { 0.0 };
+        if self.show_options {
             self.options_w = right_w;
         }
-        let center_w = (total_w - left_w - right_w - if folder { 0.0 } else { split_w } - 22.0).max(min_center);
+        let center_w = (total_w - left_w - right_w - split_w - 22.0).max(min_center);
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(vec2(left_w, body_h), Layout::top_down(egui::Align::LEFT), |ui| self.bookmarks(ui, project, &mut result));
             ui.separator();
             ui.allocate_ui_with_layout(vec2(center_w, body_h), Layout::top_down(egui::Align::LEFT), |ui| self.file_list(ui, ctx, &mut result));
-            if !folder {
-                let (r, _) = ui.allocate_exact_size(vec2(split_w, body_h), Sense::hover());
-                #[cfg(test)]
-                {
-                    self.split_rect = Some(r);
+            if show_right {
+                if self.show_options {
+                    let (r, _) = ui.allocate_exact_size(vec2(split_w, body_h), Sense::hover());
+                    #[cfg(test)]
+                    {
+                        self.split_rect = Some(r);
+                    }
+                    let resp = ui.interact(r, egui::Id::new("fd_split"), Sense::drag());
+                    if resp.hovered() || resp.dragged() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                    if resp.drag_started() {
+                        self.split_drag = true;
+                    }
+                    if resp.dragged() && self.split_drag {
+                        self.options_w = (self.options_w - resp.drag_delta().x).clamp(min_options, max_options);
+                    }
+                    if resp.drag_stopped() {
+                        self.split_drag = false;
+                    }
+                    let x = r.center().x;
+                    ui.painter().line_segment([pos2(x, r.min.y + 2.0), pos2(x, r.max.y - 2.0)], egui::Stroke::new(1.0, Color32::from_gray(0x55)));
                 }
-                let resp = ui.interact(r, egui::Id::new("fd_split"), Sense::drag());
-                if resp.hovered() || resp.dragged() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                }
-                if resp.drag_started() {
-                    self.split_drag = true;
-                }
-                if resp.dragged() && self.split_drag {
-                    self.options_w = (self.options_w - resp.drag_delta().x).clamp(min_options, max_options);
-                }
-                if resp.drag_stopped() {
-                    self.split_drag = false;
-                }
-                let x = r.center().x;
-                ui.painter().line_segment([pos2(x, r.min.y + 2.0), pos2(x, r.max.y - 2.0)], egui::Stroke::new(1.0, Color32::from_gray(0x55)));
-                ui.allocate_ui_with_layout(vec2(right_w, body_h), Layout::top_down(egui::Align::LEFT), |ui| self.options(ui));
+                ui.allocate_ui_with_layout(vec2(right_w, body_h), Layout::top_down(egui::Align::LEFT), |ui| {
+                    if self.show_options {
+                        self.options(ui);
+                    } else {
+                        self.preview_image(ui);
+                    }
+                });
             }
         });
         ui.separator();
@@ -966,5 +1028,30 @@ mod tests {
         assert_eq!(d.last_dir, Some(dir.clone()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn selected_image_shows_a_preview() {
+        let ctx = egui::Context::default();
+        let project = ProjectInfo { name: "default".into(), folders: vec![] };
+        let dir = std::env::temp_dir().join(format!("inca_fd_preview_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("preview.png");
+        image::RgbaImage::from_pixel(8, 4, image::Rgba([220, 40, 40, 255])).save(&path).unwrap();
+        let mut d = FileDialog::default();
+        d.request(FileSpec {
+            title: "Import Image Plane",
+            confirm: "Import",
+            mode: FileMode::Open,
+            filters: vec![FileFilter { label: "Images", exts: &["png"] }],
+            start_dir: dir.clone(),
+            file_name: String::new(),
+            on_pick: Box::new(|_, _| {}),
+        });
+        d.selected = Some(path.clone());
+        frame(&ctx, &mut d, &project, vec![], 0.0);
+        assert!(d.preview.as_ref().is_some_and(|(p, _)| p == &path), "selected image was not previewed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
