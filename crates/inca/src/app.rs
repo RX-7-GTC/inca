@@ -323,8 +323,12 @@ pub struct IncaApp {
     pub rig_tool: crate::rig_tools::RigToolState,
     /// Create > Type text
     pub type_text: String,
-    /// where the In-View Editor was dragged to (offset from its default corner)
+    /// where the In-View Editor was dragged to (offset from its spawn point)
     pub inview_offset: egui::Vec2,
+    /// the In-View Editor the spawn/offset belongs to
+    pub inview_shown: Option<(String, usize)>,
+    /// where the current In-View Editor spawned (next to the pointer, inside the viewport)
+    pub inview_spawn: egui::Pos2,
     /// UV component mode (F12): vertex picking that selects UVs in the UV Editor
     pub uv_mode: bool,
     /// user hotkeys (Hotkey Editor)
@@ -666,6 +670,8 @@ impl IncaApp {
             rig_tool: crate::rig_tools::RigToolState::new(),
             type_text: "Inca".into(),
             inview_offset: egui::Vec2::ZERO,
+            inview_shown: None,
+            inview_spawn: egui::Pos2::ZERO,
             uv_mode: false,
             keymap,
             runtime_cmds: crate::hotkey_editor::load_runtime_commands_file()
@@ -1992,6 +1998,54 @@ mod tests {
         assert!(app.show_manips_tool);
         let hname = app.s.history_meta(&id, 1).expect("history node").name;
         assert!(app.panels.expanded.contains(&format!("{id}:{hname}")), "T must re-expand the Channel Box entry");
+    }
+
+    #[test]
+    fn inview_spawns_by_the_pointer_and_drags_from_the_whole_header() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let id = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
+        let mut p = inca_core::params::Params::new();
+        p.insert("fraction".into(), serde_json::json!(0.2));
+        app.s.add_history(&id, "polyBevel", p);
+        app.s.select(std::slice::from_ref(&id), SelMode::Replace);
+        app.manip_node = Some((id.clone(), 1));
+        app.show_manipulator();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut IncaApp, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(raw_with(events), |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+        };
+        let pointer = egui::pos2(800.0, 500.0);
+        run(&mut app, vec![egui::Event::PointerMoved(pointer)]);
+        let spawn = app.inview_spawn;
+        assert!(spawn.x > pointer.x, "the editor should spawn right of the pointer: {spawn:?}");
+        assert!((spawn.y - pointer.y).abs() <= 12.0, "the editor should spawn at the pointer height: {spawn:?}");
+        let rect = app.inview_rect.expect("the In-View Editor is visible");
+        assert!(rect.min.x > pointer.x, "the editor is right of the pointer: {rect:?}");
+        // The empty middle of the top bar must drag, not only the title text.
+        let start = egui::pos2(rect.min.x + 150.0, rect.min.y + 12.0);
+        let end = start + egui::vec2(40.0, 0.0);
+        run(&mut app, vec![egui::Event::PointerMoved(start)]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        run(&mut app, vec![egui::Event::PointerMoved(end)]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        run(&mut app, vec![]);
+        assert!(app.inview_offset.x > 20.0, "dragging the header should move the editor: {:?}", app.inview_offset);
+        // The button cluster is not a drag handle: a drag there must not move or close it.
+        let moved = app.inview_rect.expect("editor still visible");
+        let before = app.inview_offset;
+        let start = egui::pos2(moved.max.x - 16.0, moved.min.y + 12.0);
+        let end = start + egui::vec2(40.0, 0.0);
+        run(&mut app, vec![egui::Event::PointerMoved(start)]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        run(&mut app, vec![egui::Event::PointerMoved(end)]);
+        run(&mut app, vec![egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        run(&mut app, vec![]);
+        assert_eq!(app.inview_offset, before, "the gear/close buttons must not drag the editor");
+        assert!(app.inview.is_some(), "a drag off a button must not close the editor");
     }
 
     #[test]
