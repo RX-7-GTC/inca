@@ -63,6 +63,12 @@ fn fs_image(i: ImageOut) -> @location(0) vec4<f32> {
     }
 
     var uv = i.uv;
+    // Take the gradients of the raw varying before the non-uniform letterbox
+    // discard. On Vulkan the LOD derived from the transformed UV collapses to
+    // the coarsest mip along the quad's shared triangle edge, drawing a seam.
+    let uv_dx = dpdx(i.uv);
+    let uv_dy = dpdy(i.uv);
+    var uv_scale = vec2(draw.image.z, draw.image.w);
     if (draw.params2.z > 0.5) {
         // Image/plane aspect. `wf`/`hf` are the image's size as a fraction of the plane.
         let ratio = draw.params2.x / max(draw.params2.y, 1e-6);
@@ -83,12 +89,13 @@ fn fs_image(i: ImageOut) -> @location(0) vec4<f32> {
             wf = ratio;
         }
         uv = vec2((uv.x - 0.5) / max(wf, 1e-6) + 0.5, (uv.y - 0.5) / max(hf, 1e-6) + 0.5);
+        uv_scale = vec2(draw.image.z / max(wf, 1e-6), draw.image.w / max(hf, 1e-6));
         if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
             discard;
         }
     }
     uv = vec2(draw.image.x + uv.x * draw.image.z, draw.image.y + uv.y * draw.image.w);
-    let t = textureSample(image_tex, image_samp, uv);
+    let t = textureSampleGrad(image_tex, image_samp, uv, uv_dx * uv_scale, uv_dy * uv_scale);
     let gain = max(draw.params.z, 0.0);
     let c = max(t.rgb * draw.tint.rgb + draw.spec.rgb, vec3(0.0));
     if (mode == 2) { // RGB
