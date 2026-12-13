@@ -529,8 +529,13 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
         match decided {
             Some(1) => {
                 app.panels.quit_confirm = false;
-                app.action("saveScene");
-                app.panels.quit = !app.s.modified;
+                if app.s.file.is_some() {
+                    app.action("saveScene");
+                    app.panels.quit = !app.s.modified;
+                } else {
+                    app.panels.quit_after_save = true;
+                    app.action("saveSceneAs");
+                }
             }
             Some(2) => {
                 app.panels.quit_confirm = false;
@@ -624,6 +629,12 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
     }
     floating(app, ctx);
     crate::file_dialog::window(app, ctx);
+    if app.panels.quit_after_save && !app.windows_state.file_dialog.is_open() {
+        app.panels.quit_after_save = false;
+        if !app.s.modified {
+            app.panels.quit = true;
+        }
+    }
     if app.panels.pending_scene_save && !app.windows_state.file_dialog.is_open() {
         app.panels.pending_scene_save = false;
         if !app.s.modified {

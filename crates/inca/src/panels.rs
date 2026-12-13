@@ -515,6 +515,8 @@ pub struct PanelState {
     pub input_mode: usize,
     pub quit: bool,
     pub quit_confirm: bool,
+    /// Save-As was opened from the quit prompt; quit once it completes.
+    pub quit_after_save: bool,
     pub pending_scene: Option<PendingScene>,
     pub pending_scene_save: bool,
     pub confirm_revert: Option<String>,

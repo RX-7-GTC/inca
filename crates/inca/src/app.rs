@@ -1739,6 +1739,16 @@ impl eframe::App for IncaApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // The window close button must ask to save too, not bypass File > Exit.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.panels.quit
+            && self.prefs.confirm_quit
+            && self.s.modified
+            && self.test.is_none()
+        {
+            self.panels.quit_confirm = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         self.end_pivot_mode_on_deselect();
         self.windows_state.window_seen_now.clear();
         self.windows_state.timeline_rect = None;
@@ -2386,5 +2396,23 @@ mod tests {
         out.textures_delta.clear();
         assert!(!app.windows_state.ge_clipboard.is_empty(), "Ctrl+C was swallowed by text focus");
         assert!(!app.hk.capturing, "editor copy should cancel hotkey capture");
+    }
+
+    #[test]
+    fn window_close_prompts_for_unsaved_changes() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let mut frame = eframe::Frame::_new_kittest();
+        app.s.modified = true;
+        app.prefs.confirm_quit = true;
+        let mut raw = raw_with(vec![]);
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        out.textures_delta.clear();
+        let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(app.panels.quit_confirm, "closing a modified scene did not ask to save");
+        assert!(cmds.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose)), "the close request was not cancelled");
     }
 }
