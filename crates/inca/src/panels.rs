@@ -8695,6 +8695,7 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
             let orig = p.clone();
             let mut plane = orig.clone();
             let mut remove = false;
+            let mut detach = false;
             if theme::fold(ui, "Image Plane") {
                 let types = ["Image File", "Texture", "Movie"];
                 ui.horizontal(|ui| {
@@ -8745,6 +8746,22 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
                 });
                 ui.checkbox(&mut plane.maintain_ratio, "Maintain Ratio");
                 ui.checkbox(&mut plane.locked_to_camera, "Locked To Camera");
+                let has_camera_parent = app.s.node(id).and_then(|n| n.parent.clone()).and_then(|pid| app.s.node(&pid)).is_some_and(|n| matches!(&n.shape, Shape::Camera(_)));
+                if has_camera_parent && ui.button("Detach from Camera").clicked() {
+                    detach = true;
+                }
+                if !plane.locked_to_camera {
+                    let cameras: Vec<String> = app.s.nodes.values().filter(|n| matches!(&n.shape, Shape::Camera(_))).map(|n| n.name.clone()).collect();
+                    ui.horizontal(|ui| {
+                        ui.label("Look Through Camera");
+                        let current = if plane.look_through_camera.is_empty() { "(none)".to_string() } else { plane.look_through_camera.clone() };
+                        egui::ComboBox::from_id_salt("ipLookThrough").selected_text(current).show_ui(ui, |ui| {
+                            for name in &cameras {
+                                ui.selectable_value(&mut plane.look_through_camera, name.clone(), name);
+                            }
+                        });
+                    });
+                }
                 ui.checkbox(&mut plane.display_only_if_current, "Display Only If Current");
                 for (label, value, speed, range) in [
                     ("Depth", &mut plane.depth, 1.0, 0.001..=1.0e9),
@@ -8821,6 +8838,10 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
                     }
                 }
                 app.s.touch();
+            }
+            if detach {
+                crate::vp_ui::detach_image_plane(app, id);
+                return;
             }
         }
         Shape::Curve(c) => {

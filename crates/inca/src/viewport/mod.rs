@@ -7,7 +7,7 @@ use glam::{DMat4, DQuat, DVec2, DVec3, DVec4, Mat4};
 use gpu::*;
 use inca_core::math::{euler_deg_from_quat, quat_from_euler_deg, Aabb, Ray};
 use inca_core::mesh::{PolyMesh, Topo};
-use inca_core::scene::{CompMode, Id, Scene, Shape};
+use inca_core::scene::{CamShape, CompMode, Id, ImagePlaneShape, Scene, Shape};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -1444,10 +1444,47 @@ fn mesh_pass(pbr: &inca_core::materials::Pbr, xray: bool, alpha_map: bool) -> Pa
 }
 
 /// Camera-attached Maya `imagePlane` quads for the active camera, far to near.
+/// World-space metrics of a camera-locked image plane, in the camera's local frame.
+pub(crate) struct LockedPlaneMetrics {
+    /// Centre in camera space (x right, y up, -z forward).
+    pub center: DVec3,
+    pub world_w: f64,
+    pub world_h: f64,
+}
+
+pub(crate) fn locked_plane_metrics(p: &ImagePlaneShape, cam: &CamShape) -> LockedPlaneMetrics {
+    let film_aspect = (cam.horizontal_film_aperture / cam.vertical_film_aperture).max(1e-6);
+    let depth = p.depth.max(1e-3);
+    let (view_w, view_h) = if cam.ortho {
+        (cam.ortho_width, cam.ortho_width / film_aspect)
+    } else {
+        let h = 2.0 * depth * (cam.fov_y(film_aspect) * 0.5).tan();
+        (h * film_aspect, h)
+    };
+    let h_ap = cam.horizontal_film_aperture.max(1e-6);
+    let v_ap = cam.vertical_film_aperture.max(1e-6);
+    let squeeze = p.squeeze_correction.clamp(1e-3, 1e3);
+    LockedPlaneMetrics {
+        center: DVec3::new(view_w * (p.offset_x / h_ap), view_h * (p.offset_y / v_ap), -depth),
+        world_w: view_w * (p.size_x / h_ap) / squeeze,
+        world_h: view_h * (p.size_y / v_ap),
+    }
+}
+
 /// Attached planes default to visible through any camera; Display Only If Current
-/// restricts them to the camera they hang under.
-fn image_plane_visible(p: &inca_core::scene::ImagePlaneShape, parent: Option<&str>, active: &str) -> bool {
-    !p.display_only_if_current || parent == Some(active)
+/// restricts them to the camera they hang under. Free planes use their look-through camera.
+fn image_plane_visible(p: &ImagePlaneShape, parent: Option<&str>, active: &str) -> bool {
+    if !p.display_only_if_current {
+        return true;
+    }
+    let gate = if p.locked_to_camera {
+        parent
+    } else if p.look_through_camera.is_empty() {
+        None
+    } else {
+        Some(p.look_through_camera.as_str())
+    };
+    gate.is_none() || gate == Some(active)
 }
 
 fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) -> Vec<DrawCmd> {
@@ -1523,26 +1560,13 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
                 continue;
             };
             let parent_wm = s.world_matrix(parent_id);
-            let film_aspect = (pcam.horizontal_film_aperture / pcam.vertical_film_aperture).max(1e-6);
-            let depth = p.depth.max(1e-3);
-            let (view_w, view_h) = if pcam.ortho {
-                (pcam.ortho_width, pcam.ortho_width / film_aspect)
-            } else {
-                let h = 2.0 * depth * (pcam.fov_y(film_aspect) * 0.5).tan();
-                (h * film_aspect, h)
-            };
-            let h_ap = pcam.horizontal_film_aperture.max(1e-6);
-            let v_ap = pcam.vertical_film_aperture.max(1e-6);
-            let world_w = view_w * (p.size_x / h_ap) / squeeze;
-            let world_h = view_h * (p.size_y / v_ap);
-            let ox = view_w * (p.offset_x / h_ap);
-            let oy = view_h * (p.offset_y / v_ap);
+            let m = locked_plane_metrics(p, pcam);
             let model = parent_wm.as_mat4()
-                * Mat4::from_translation(glam::vec3(ox as f32, oy as f32, -depth as f32))
+                * Mat4::from_translation(m.center.as_vec3())
                 * Mat4::from_rotation_z((p.rotate as f32).to_radians())
-                * Mat4::from_scale(glam::vec3((world_w * 0.5) as f32, (world_h * 0.5) as f32, 1.0));
-            let center = parent_wm.transform_point3(DVec3::new(ox, oy, -depth));
-            (model, (world_w / world_h.max(1e-6)) as f32, center)
+                * Mat4::from_scale(glam::vec3((m.world_w * 0.5) as f32, (m.world_h * 0.5) as f32, 1.0));
+            let center = parent_wm.transform_point3(m.center);
+            (model, (m.world_w / m.world_h.max(1e-6)) as f32, center)
         } else {
             let center = DVec3::new(p.image_center_x, p.image_center_y, p.image_center_z);
             let (sin, cos) = p.rotate.to_radians().sin_cos();
@@ -3996,6 +4020,11 @@ mod tests {
         assert!(!image_plane_visible(&p, Some("persp"), "front"));
         p.display_only_if_current = false;
         assert!(image_plane_visible(&p, Some("persp"), "front"));
+        assert!(image_plane_visible(&p, None, "front"));
+        p.display_only_if_current = true;
+        p.locked_to_camera = false;
+        p.look_through_camera = "front".into();
+        assert!(!image_plane_visible(&p, None, "persp"));
         assert!(image_plane_visible(&p, None, "front"));
     }
 }

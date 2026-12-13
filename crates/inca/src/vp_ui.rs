@@ -395,6 +395,43 @@ pub(crate) fn import_image_plane(app: &mut IncaApp, idx: usize) {
     }
 }
 
+/// Detach a locked image plane into a free world plane, preserving its on-screen
+/// centre and size, and keep the source camera as the look-through camera.
+pub(crate) fn detach_image_plane(app: &mut IncaApp, id: &str) {
+    let Some(n) = app.s.node(id) else { return };
+    let Shape::ImagePlane(p) = &n.shape else { return };
+    let Some(parent_id) = n.parent.clone() else { return };
+    let Some(Shape::Camera(cam)) = app.s.node(&parent_id).map(|n| &n.shape) else { return };
+    let cam_name = app.s.name_of(&parent_id);
+    let locked = p.locked_to_camera;
+    let (center, world_w, world_h) = if locked {
+        let parent_wm = app.s.world_matrix(&parent_id);
+        let m = viewport::locked_plane_metrics(p, cam);
+        let squeeze = p.squeeze_correction.clamp(1e-3, 1e3);
+        (parent_wm.transform_point3(m.center), m.world_w * squeeze, m.world_h)
+    } else {
+        (DVec3::ZERO, 0.0, 0.0)
+    };
+    app.s.checkpoint("detach image plane");
+    if let Some(n) = app.s.nodes.get_mut(id) {
+        if let Shape::ImagePlane(p) = &mut n.shape {
+            if locked {
+                p.locked_to_camera = false;
+                p.image_center_x = center.x;
+                p.image_center_y = center.y;
+                p.image_center_z = center.z;
+                p.width = world_w;
+                p.height = world_h;
+            }
+            if p.look_through_camera.is_empty() {
+                p.look_through_camera = cam_name;
+            }
+        }
+    }
+    app.s.reparent(id, None, None);
+    app.s.touch();
+}
+
 pub(crate) fn import_image_plane_for_camera(app: &mut IncaApp, cam: String) {
     app.windows_state.file_dialog.request_with_options(crate::file_dialog::FileSpec {
         title: "Import Image Plane",
@@ -6193,5 +6230,25 @@ mod tests {
         assert_eq!(app.s.get_attr(&hr, "mitering"), Some(serde_json::json!(0.0)));
         assert_eq!(app.s.get_attr(&hr, "miterAlong"), Some(serde_json::json!(0.0)));
         assert_eq!(app.s.get_attr(&hr, "chamfer"), Some(serde_json::json!(true)));
+    }
+
+    #[test]
+    fn detach_image_plane_preserves_center_and_size() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        let cam = app.s.create_camera("cam", inca_core::scene::CamShape::default(), false);
+        let mut p = inca_core::scene::ImagePlaneShape::default();
+        p.locked_to_camera = true;
+        let id = app.s.create_image_plane(&cam, "imagePlane1", p);
+        detach_image_plane(&mut app, &id);
+        let n = app.s.node(&id).expect("image plane survives");
+        assert!(n.parent.is_none(), "detach must leave the camera hierarchy");
+        let Shape::ImagePlane(p) = &n.shape else { panic!("imagePlane shape") };
+        assert!(!p.locked_to_camera);
+        assert_eq!(p.look_through_camera, "cam");
+        assert!((p.image_center_z + 100.0).abs() < 1e-6, "default camera depth is 100");
+        assert!(p.width > 0.0 && p.height > 0.0);
     }
 }
