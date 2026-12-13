@@ -1479,6 +1479,7 @@ dependencies = [
  "gltf",
  "image",
  "indexmap",
+ "libc",
  "rapier3d",
  "rayon",
  "roxmltree 0.21.1",

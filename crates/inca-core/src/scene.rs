@@ -344,7 +344,7 @@ impl Default for ImagePlaneShape {
             use_frame_extension: false,
             frame_extension: 1,
             frame_offset: 0,
-            frame_cache: 98,
+            frame_cache: crate::sys::default_frame_cache(),
             depth: 100.0,
             size_x: 1.41732,
             size_y: 0.94488,
@@ -7271,7 +7271,7 @@ mod tests {
         let p: ImagePlaneShape = serde_json::from_value(json!({})).unwrap();
         assert_eq!(p.ty, 0);
         assert_eq!(p.frame_extension, 1);
-        assert_eq!(p.frame_cache, 98);
+        assert_eq!(p.frame_cache, crate::sys::default_frame_cache());
         assert_eq!(p.color_gain, [1.0; 3]);
         assert_eq!(p.coverage, [1, 1]);
         assert_eq!(p.squeeze_correction, 1.0);

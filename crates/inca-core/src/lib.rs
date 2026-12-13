@@ -16,6 +16,7 @@ pub mod layer_io;
 pub mod expr;
 pub mod materials;
 pub mod sky;
+pub mod sys;
 pub mod scene;
 pub mod io;
 pub mod commands;

@@ -8805,7 +8805,7 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
                         });
                         ui.horizontal(|ui| {
                             ui.label("Frame Cache");
-                            ui.add(egui::DragValue::new(&mut plane.frame_cache).range(1..=999));
+                            ui.add(egui::DragValue::new(&mut plane.frame_cache).range(1..=9999));
                         });
                     }
                 }
