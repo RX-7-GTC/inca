@@ -1458,7 +1458,7 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
             continue;
         }
         let Shape::ImagePlane(p) = &n.shape else { continue };
-        if p.display_mode == 0 || p.ty != 0 {
+        if p.display_mode == 0 || p.ty > 1 {
             continue;
         }
         // Attached planes default to being visible through any camera; Display Only If
@@ -1466,11 +1466,38 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
         if !image_plane_visible(p, n.parent.as_deref(), cam_id) {
             continue;
         }
-        let file = p.current_image();
-        if file.trim().is_empty() {
-            continue;
-        }
-        let Some((key, _, [img_w, img_h])) = g.image_plane_texture(&file, s.project.as_deref()) else { continue };
+        let (key, [img_w, img_h]) = if p.ty == 1 {
+            let Some(t) = s.texture(&p.source_texture).or_else(|| s.textures().into_iter().find(|t| t.name == p.source_texture)) else { continue };
+            if t.ty == "file" {
+                let file = t.attrs.get("fileTextureName").and_then(|v| v.as_str()).unwrap_or("");
+                if file.trim().is_empty() {
+                    continue;
+                }
+                let raw = t.attrs.get("colorSpace").and_then(|v| v.as_str()) == Some("Raw");
+                let Some((key, _, dims)) = g.image_plane_texture_ex(file, s.project.as_deref(), raw) else { continue };
+                (key, dims)
+            } else {
+                let place = s.place_of(&t).map(|p| p.attrs.clone());
+                let Some(px) = inca_core::materials::viewport_texture_pixels(&t, place.as_ref(), s.project.as_deref()) else { continue };
+                let mut h = DefaultHasher::new();
+                t.ty.hash(&mut h);
+                serde_json::to_string(&t.attrs).unwrap_or_default().hash(&mut h);
+                if let Some(p) = &place {
+                    serde_json::to_string(p).unwrap_or_default().hash(&mut h);
+                }
+                let key = format!("texture:{}:{:x}", t.id, h.finish());
+                let size = inca_core::materials::VIEW_TEX_SIZE;
+                let Some((key, _, dims)) = g.image_plane_texture_rgba(&key, size, size, &px) else { continue };
+                (key, dims)
+            }
+        } else {
+            let file = p.current_image();
+            if file.trim().is_empty() {
+                continue;
+            }
+            let Some((key, _, dims)) = g.image_plane_texture(&file, s.project.as_deref()) else { continue };
+            (key, dims)
+        };
         let full = p.coverage[0] <= 1 || p.coverage[1] <= 1;
         let (cov_x, cov_y, cov_w, cov_h) = if full {
             (0u32, 0u32, img_w, img_h)

@@ -8696,10 +8696,37 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
             let mut plane = orig.clone();
             let mut remove = false;
             if theme::fold(ui, "Image Plane") {
-                ui.label(if plane.image_name.is_empty() { "No image".to_string() } else { plane.image_name.clone() });
-                if ui.button("Import / Replace Image...").clicked() {
-                    crate::vp_ui::replace_image_plane_image(app, id.to_string());
-                    return;
+                let types = ["Image File", "Texture", "Movie"];
+                ui.horizontal(|ui| {
+                    ui.label("Type");
+                    egui::ComboBox::from_id_salt("ipType").selected_text(types[(plane.ty as usize).min(2)]).show_ui(ui, |ui| {
+                        for (i, t) in types.iter().enumerate() {
+                            ui.selectable_value(&mut plane.ty, i as u8, *t);
+                        }
+                    });
+                });
+                if plane.ty == 0 {
+                    ui.label(if plane.image_name.is_empty() { "No image".to_string() } else { plane.image_name.clone() });
+                    if ui.button("Import / Replace Image...").clicked() {
+                        crate::vp_ui::replace_image_plane_image(app, id.to_string());
+                        return;
+                    }
+                } else if plane.ty == 1 {
+                    let textures = app.s.textures();
+                    let current = textures.iter().find(|t| t.name == plane.source_texture || t.id == plane.source_texture).map(|t| t.name.clone()).unwrap_or_else(|| "(none)".into());
+                    ui.horizontal(|ui| {
+                        ui.label("Source Texture");
+                        egui::ComboBox::from_id_salt("ipSourceTexture").selected_text(current).show_ui(ui, |ui| {
+                            for t in &textures {
+                                ui.selectable_value(&mut plane.source_texture, t.name.clone(), &t.name);
+                            }
+                        });
+                    });
+                    if !textures.iter().any(|t| t.name == plane.source_texture || t.id == plane.source_texture) {
+                        ui.label(RichText::new("No texture selected").color(theme::TEXT_DIM));
+                    }
+                } else {
+                    ui.label(RichText::new("Movie image planes are not implemented yet.").color(theme::TEXT_DIM));
                 }
                 if ui.button("Remove Image Plane").clicked() {
                     remove = true;
@@ -8741,18 +8768,20 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
                     ui.add(egui::DragValue::new(&mut plane.image_center_y).speed(0.1));
                     ui.add(egui::DragValue::new(&mut plane.image_center_z).speed(0.1));
                 });
-                ui.checkbox(&mut plane.use_frame_extension, "Use Frame Extension");
-                if plane.use_frame_extension {
-                    ui.horizontal(|ui| {
-                        ui.label("Frame Extension");
-                        ui.add(egui::DragValue::new(&mut plane.frame_extension).speed(1.0));
-                        ui.label("Offset");
-                        ui.add(egui::DragValue::new(&mut plane.frame_offset).speed(1.0));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Frame Cache");
-                        ui.add(egui::DragValue::new(&mut plane.frame_cache).range(1..=999));
-                    });
+                if plane.ty == 0 {
+                    ui.checkbox(&mut plane.use_frame_extension, "Use Frame Extension");
+                    if plane.use_frame_extension {
+                        ui.horizontal(|ui| {
+                            ui.label("Frame Extension");
+                            ui.add(egui::DragValue::new(&mut plane.frame_extension).speed(1.0));
+                            ui.label("Offset");
+                            ui.add(egui::DragValue::new(&mut plane.frame_offset).speed(1.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Frame Cache");
+                            ui.add(egui::DragValue::new(&mut plane.frame_cache).range(1..=999));
+                        });
+                    }
                 }
                 ui.horizontal(|ui| {
                     ui.label("Color Gain");

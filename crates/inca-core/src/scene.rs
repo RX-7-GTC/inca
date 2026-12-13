@@ -283,6 +283,8 @@ pub struct ImagePlaneShape {
     /// 0 Image File, 1 Texture, 2 Movie.
     #[serde(rename = "type")]
     pub ty: u8,
+    /// Texture node id when `type` is Texture.
+    pub source_texture: String,
     /// Use the numeric frame in `imageName` as a sequence.
     pub use_frame_extension: bool,
     /// Replaces the number in `imageName` when `use_frame_extension` is on.
@@ -335,6 +337,7 @@ impl Default for ImagePlaneShape {
         ImagePlaneShape {
             image_name: String::new(),
             ty: 0,
+            source_texture: String::new(),
             use_frame_extension: false,
             frame_extension: 1,
             frame_offset: 0,
@@ -2877,7 +2880,7 @@ impl Scene {
         match &n.shape {
             Shape::Light(l) => l.attrs.iter().filter(|(_, v)| v.is_number() || v.is_boolean()).map(|(k, _)| k.clone()).collect(),
             Shape::Camera(_) => ["focalLength", "near", "far", "orthoWidth", "coi"].iter().map(|s| s.to_string()).collect(),
-            Shape::ImagePlane(_) => ["imageName", "type", "useFrameExtension", "frameExtension", "frameOffset", "frameCache", "depth", "sizeX", "sizeY", "offsetX", "offsetY", "rotate", "displayMode", "fit", "maintainRatio", "lockedToCamera", "width", "height", "imageCenterX", "imageCenterY", "imageCenterZ", "alphaGain", "colorGain", "colorOffset", "coverage", "coverageOrigin", "squeezeCorrection", "textureFilter"].iter().map(|s| s.to_string()).collect(),
+            Shape::ImagePlane(_) => ["imageName", "type", "sourceTexture", "useFrameExtension", "frameExtension", "frameOffset", "frameCache", "depth", "sizeX", "sizeY", "offsetX", "offsetY", "rotate", "displayMode", "fit", "maintainRatio", "lockedToCamera", "width", "height", "imageCenterX", "imageCenterY", "imageCenterZ", "alphaGain", "colorGain", "colorOffset", "coverage", "coverageOrigin", "squeezeCorrection", "textureFilter"].iter().map(|s| s.to_string()).collect(),
             Shape::Mesh(_) => vec!["smoothLevel".into()],
             Shape::Locator if n.kind == "emitter" || n.kind == "field" => n.extra.as_object().map(|e| e.iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect()).unwrap_or_default(),
             _ => vec![],

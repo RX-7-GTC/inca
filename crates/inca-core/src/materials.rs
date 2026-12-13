@@ -660,7 +660,7 @@ impl Texture {
 /// Size of the viewport texture-array layers (one RGBA image per texture).
 pub const VIEW_TEX_SIZE: u32 = 256;
 
-fn srgb_byte(x: f32) -> u8 {
+pub fn srgb_byte(x: f32) -> u8 {
     let x = x.clamp(0.0, 1.0);
     let s = if x <= 0.0031308 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
     (s * 255.0 + 0.5) as u8

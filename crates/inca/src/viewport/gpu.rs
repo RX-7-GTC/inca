@@ -881,59 +881,87 @@ impl Gpu {
 
     /// Upload (once) the image plane file and return its key, aspect ratio, and pixel size.
     pub fn image_plane_texture(&mut self, file: &str, project: Option<&str>) -> Option<(String, f32, [u32; 2])> {
+        self.image_plane_texture_ex(file, project, false)
+    }
+
+    /// Load an image plane file. `raw` pre-encodes linear bytes for `colorSpace: Raw`.
+    pub fn image_plane_texture_ex(&mut self, file: &str, project: Option<&str>, raw: bool) -> Option<(String, f32, [u32; 2])> {
         if file.trim().is_empty() {
             return None;
         }
         let path = inca_core::sky::resolve_path(project, file);
-        let key = path.to_string_lossy().to_string();
+        let key = format!("{}|{}", path.to_string_lossy(), raw);
         if !self.image_texs.contains_key(&key) {
-            let img = image::open(&path).ok()?.to_rgba8();
+            let mut img = image::open(&path).ok()?.to_rgba8();
             let (mut w, mut h) = img.dimensions();
-            let mut img = img;
             if w.max(h) > 4096 {
                 let scale = 4096.0 / w.max(h) as f64;
                 w = ((w as f64 * scale) as u32).max(1);
                 h = ((h as f64 * scale) as u32).max(1);
                 img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Lanczos3);
             }
-            // `write_texture` rows must be 256-byte aligned.
-            let row = ((w * 4 + 255) / 256) * 256;
-            let mut data = vec![0u8; (row * h) as usize];
-            for y in 0..h {
-                let src = (y * w * 4) as usize;
-                let dst = (y * row) as usize;
-                data[dst..dst + (w * 4) as usize].copy_from_slice(&img.as_raw()[src..src + (w * 4) as usize]);
+            if raw {
+                for p in img.chunks_exact_mut(4) {
+                    for c in 0..3 {
+                        p[c] = inca_core::materials::srgb_byte(p[c] as f32 / 255.0);
+                    }
+                }
             }
-            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("image plane"),
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                &data,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
-                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            );
-            let view = tex.create_view(&Default::default());
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("image plane"),
-                layout: &self.image_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.image_samp) },
-                ],
-            });
-            self.image_texs.insert(key.clone(), (tex, view, [w, h]));
-            self.image_bgs.insert(key.clone(), bg);
+            self.store_image_plane_texture(key.clone(), w, h, img.as_raw())?;
         }
         let [w, h] = self.image_texs.get(&key)?.2;
         Some((key, w as f32 / h.max(1) as f32, [w, h]))
+    }
+
+    /// Upload raw RGBA pixels as an image-plane texture (texture-source planes).
+    pub fn image_plane_texture_rgba(&mut self, key: &str, w: u32, h: u32, px: &[u8]) -> Option<(String, f32, [u32; 2])> {
+        if !self.image_texs.contains_key(key) {
+            self.store_image_plane_texture(key.to_string(), w, h, px)?;
+        }
+        let [w, h] = self.image_texs.get(key)?.2;
+        Some((key.to_string(), w as f32 / h.max(1) as f32, [w, h]))
+    }
+
+    fn store_image_plane_texture(&mut self, key: String, w: u32, h: u32, px: &[u8]) -> Option<()> {
+        if w == 0 || h == 0 || px.len() != (w * h * 4) as usize {
+            return None;
+        }
+        // `write_texture` rows must be 256-byte aligned.
+        let row = ((w * 4 + 255) / 256) * 256;
+        let mut data = vec![0u8; (row * h) as usize];
+        for y in 0..h {
+            let src = (y * w * 4) as usize;
+            let dst = (y * row) as usize;
+            data[dst..dst + (w * 4) as usize].copy_from_slice(&px[src..src + (w * 4) as usize]);
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("image plane"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let view = tex.create_view(&Default::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("image plane"),
+            layout: &self.image_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.image_samp) },
+            ],
+        });
+        self.image_texs.insert(key.clone(), (tex, view, [w, h]));
+        self.image_bgs.insert(key, bg);
+        Some(())
     }
 
     pub fn image_plane_bind_group(&self, key: &str) -> Option<&wgpu::BindGroup> {
