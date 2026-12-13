@@ -3,7 +3,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use eframe::egui_wgpu::{self, wgpu};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const DEFAULT_MSAA: u32 = 4;
 /// Plain 8-bit target: the viewport shaders already write gamma-encoded colour (three.js
@@ -446,6 +446,8 @@ pub struct Gpu {
     image_samps: [wgpu::Sampler; 6],
     image_texs: HashMap<String, (wgpu::Texture, wgpu::TextureView, [u32; 2])>,
     image_bgs: HashMap<String, wgpu::BindGroup>,
+    /// Per image plane, the frames kept by `frameCache` (oldest first).
+    image_frames: HashMap<String, VecDeque<String>>,
     image_pipe: wgpu::RenderPipeline,
     bg_pipe: wgpu::RenderPipeline,
     /// the depth-tested pipelines for forward depth `[0]` (ortho views) and reversed depth `[1]`
@@ -461,6 +463,20 @@ pub struct Gpu {
 
 fn vb_layout<'a>(stride: u64, attrs: &'a [wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'a> {
     wgpu::VertexBufferLayout { array_stride: stride, step_mode: wgpu::VertexStepMode::Vertex, attributes: attrs }
+}
+
+/// Move `key` to the newest slot of a frame LRU and return the frames pushed
+/// past `limit`, oldest first.
+fn record_frame(q: &mut VecDeque<String>, key: &str, limit: usize) -> Vec<String> {
+    if let Some(i) = q.iter().position(|k| k == key) {
+        q.remove(i);
+    }
+    q.push_back(key.to_string());
+    let mut old = Vec::new();
+    while q.len() > limit {
+        old.push(q.pop_front().expect("frame queue is non-empty"));
+    }
+    old
 }
 
 impl Gpu {
@@ -817,6 +833,7 @@ impl Gpu {
             image_samps,
             image_texs: HashMap::new(),
             image_bgs: HashMap::new(),
+            image_frames: HashMap::new(),
             image_pipe,
             bg_pipe,
             depth_pipes,
@@ -1022,6 +1039,37 @@ impl Gpu {
 
     pub fn image_plane_bind_group(&self, key: &str) -> Option<&wgpu::BindGroup> {
         self.image_bgs.get(key)
+    }
+
+    /// Track the plane's current image and evict frames beyond its `frameCache`.
+    /// Keys used by the current viewport (`keep`) stay until their owning plane
+    /// drops them from its own LRU.
+    pub fn touch_image_frame(&mut self, plane: &str, key: &str, limit: i32, keep: &HashSet<String>) {
+        let limit = limit.max(1) as usize;
+        let old = record_frame(self.image_frames.entry(plane.to_string()).or_default(), key, limit);
+        for k in old {
+            if !keep.contains(&k) {
+                self.drop_image_texture(&k);
+            }
+        }
+    }
+
+    /// Release frame caches whose image plane no longer exists.
+    pub fn forget_image_planes(&mut self, live: &HashSet<String>, keep: &HashSet<String>) {
+        let stale: Vec<String> = self.image_frames.keys().filter(|p| !live.contains(*p)).cloned().collect();
+        for p in stale {
+            for k in self.image_frames.remove(&p).unwrap_or_default() {
+                if !keep.contains(&k) {
+                    self.drop_image_texture(&k);
+                }
+            }
+        }
+    }
+
+    fn drop_image_texture(&mut self, key: &str) {
+        self.image_texs.remove(key);
+        let bind = format!("{key}|f");
+        self.image_bgs.retain(|k, _| !k.starts_with(&bind));
     }
 
     fn write_texture_layer(&self, layer: u32, px: &[u8]) {
@@ -1605,6 +1653,23 @@ mod tests {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         }
+    }
+
+    #[test]
+    fn frame_cache_evicts_oldest_and_keeps_revisited() {
+        let mut q = VecDeque::new();
+        assert!(record_frame(&mut q, "a", 2).is_empty());
+        assert!(record_frame(&mut q, "b", 2).is_empty());
+        assert_eq!(record_frame(&mut q, "c", 2), ["a"]);
+        assert_eq!(q, ["b", "c"]);
+        // revisiting the oldest makes the other frame the eviction candidate
+        assert!(record_frame(&mut q, "b", 2).is_empty());
+        assert_eq!(q, ["c", "b"]);
+        assert_eq!(record_frame(&mut q, "d", 2), ["c"]);
+        assert_eq!(q, ["b", "d"]);
+        // lowering frameCache drops from the front
+        assert_eq!(record_frame(&mut q, "d", 1), ["b"]);
+        assert_eq!(q, ["d"]);
     }
 
     /// The shaders gamma-encode themselves, so the colour target must store bytes as

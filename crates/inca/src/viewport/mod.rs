@@ -9,7 +9,7 @@ use inca_core::math::{euler_deg_from_quat, quat_from_euler_deg, Aabb, Ray};
 use inca_core::mesh::{PolyMesh, Topo};
 use inca_core::scene::{CamShape, CompMode, Id, ImagePlaneShape, Scene, Shape};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -1490,6 +1490,8 @@ fn image_plane_visible(p: &ImagePlaneShape, parent: Option<&str>, active: &str) 
 fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) -> Vec<DrawCmd> {
     let Some(cam_id) = cam else { return vec![] };
     let mut out: Vec<(f32, DrawCmd)> = vec![];
+    // plane id, current image key and its frameCache limit
+    let mut frames: Vec<(String, String, i32)> = vec![];
     for n in s.nodes.values() {
         if !s.is_visible(&n.id) {
             continue;
@@ -1547,6 +1549,7 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
             (key, dims)
         };
         let Some(bind_key) = g.image_plane_bind_key(&key, p.texture_filter) else { continue };
+        frames.push((n.id.clone(), key.clone(), p.frame_cache));
         let full = p.coverage[0] <= 1 || p.coverage[1] <= 1;
         let (cov_x, cov_y, cov_w, cov_h) = if full {
             (0u32, 0u32, img_w, img_h)
@@ -1613,6 +1616,12 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
         let dist = (center - cv.eye).length() as f32;
         out.push((dist, DrawCmd { pass: Pass::ImagePlane, geo: Geo::ImagePlane(bind_key, verts), u }));
     }
+    let keep: HashSet<String> = frames.iter().map(|f| f.1.clone()).collect();
+    for (id, key, cache) in &frames {
+        g.touch_image_frame(id, key, *cache, &keep);
+    }
+    let live: HashSet<String> = s.nodes.values().filter(|n| matches!(&n.shape, Shape::ImagePlane(_))).map(|n| n.id.clone()).collect();
+    g.forget_image_planes(&live, &keep);
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
     out.into_iter().map(|(_, d)| d).collect()
 }
