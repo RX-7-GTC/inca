@@ -552,15 +552,24 @@ impl FileDialog {
     fn preview_image(&mut self, ui: &mut egui::Ui) -> bool {
         let Some(path) = self.selected.clone() else {
             self.preview = None;
+            if !self.show_options {
+                ui.label(RichText::new("Preview").strong());
+                ui.label(RichText::new("No image selected").color(theme::TEXT_DIM));
+            }
             return false;
         };
         if !is_image_path(&path) {
             self.preview = None;
+            if !self.show_options {
+                ui.label(RichText::new("Preview").strong());
+                ui.label(RichText::new("No image selected").color(theme::TEXT_DIM));
+            }
             return false;
         }
         if !self.preview.as_ref().is_some_and(|(p, _)| p == &path) {
             let Ok(img) = image::open(&path) else {
                 self.preview = None;
+                ui.label(RichText::new("Preview").strong());
                 ui.label(RichText::new("Cannot preview this image.").color(theme::TEXT_DIM));
                 return false;
             };
@@ -670,7 +679,7 @@ impl FileDialog {
         let folder = self.mode() == FileMode::Folder;
         let left_w = 180.0;
         let show_right = !folder;
-        let split_w = if self.show_options { 8.0 } else { 0.0 };
+        let split_w = if show_right { 8.0 } else { 0.0 };
         let min_center = 300.0;
         let min_options = 220.0;
         let max_options = (total_w - left_w - min_center - split_w - 22.0).max(min_options);
@@ -684,8 +693,8 @@ impl FileDialog {
             ui.separator();
             ui.allocate_ui_with_layout(vec2(center_w, body_h), Layout::top_down(egui::Align::LEFT), |ui| self.file_list(ui, ctx, &mut result));
             if show_right {
+                let (r, _) = ui.allocate_exact_size(vec2(split_w, body_h), Sense::hover());
                 if self.show_options {
-                    let (r, _) = ui.allocate_exact_size(vec2(split_w, body_h), Sense::hover());
                     #[cfg(test)]
                     {
                         self.split_rect = Some(r);
@@ -703,9 +712,9 @@ impl FileDialog {
                     if resp.drag_stopped() {
                         self.split_drag = false;
                     }
-                    let x = r.center().x;
-                    ui.painter().line_segment([pos2(x, r.min.y + 2.0), pos2(x, r.max.y - 2.0)], egui::Stroke::new(1.0, Color32::from_gray(0x55)));
                 }
+                let x = r.center().x;
+                ui.painter().line_segment([pos2(x, r.min.y + 2.0), pos2(x, r.max.y - 2.0)], egui::Stroke::new(1.0, Color32::from_gray(0x55)));
                 ui.allocate_ui_with_layout(vec2(right_w, body_h), Layout::top_down(egui::Align::LEFT), |ui| {
                     if self.show_options {
                         self.options(ui);
