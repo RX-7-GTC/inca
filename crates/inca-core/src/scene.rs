@@ -276,10 +276,20 @@ pub struct LightShape {
 
 /// Maya's `imagePlane` shape: a camera-attached image behind the scene.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ImagePlaneShape {
     /// `imageName`: absolute path, or a path relative to the project.
     pub image_name: String,
+    /// 0 Image File, 1 Texture, 2 Movie.
+    #[serde(rename = "type")]
+    pub ty: u8,
+    /// Use the numeric frame in `imageName` as a sequence.
+    pub use_frame_extension: bool,
+    /// Replaces the number in `imageName` when `use_frame_extension` is on.
+    pub frame_extension: i32,
+    /// Offsets the keyed frame extension.
+    pub frame_offset: i32,
+    pub frame_cache: i32,
     /// Distance from the camera along its view axis (Maya default 100 cm).
     pub depth: f64,
     /// Maya's size on the camera aperture in inches when locked to the camera.
@@ -304,12 +314,30 @@ pub struct ImagePlaneShape {
     pub width: f64,
     pub height: f64,
     pub alpha_gain: f64,
+    pub color_gain: [f32; 3],
+    pub color_offset: [f32; 3],
+    /// Pixel crop: [width, height]; values <= 1 mean the full image.
+    pub coverage: [i32; 2],
+    /// Lower-left pixel of the coverage crop.
+    pub coverage_origin: [i32; 2],
+    pub squeeze_correction: f64,
+    /// 0 Nearest, 1 Bilinear, ... (Maya's Texture Filter enum).
+    pub texture_filter: u8,
+    pub composite_depth: bool,
+    pub visible_in_reflections: bool,
+    pub visible_in_refractions: bool,
+    pub frame_visibility: bool,
 }
 
 impl Default for ImagePlaneShape {
     fn default() -> Self {
         ImagePlaneShape {
             image_name: String::new(),
+            ty: 0,
+            use_frame_extension: false,
+            frame_extension: 1,
+            frame_offset: 0,
+            frame_cache: 98,
             depth: 100.0,
             size_x: 1.41732,
             size_y: 0.94488,
@@ -326,7 +354,46 @@ impl Default for ImagePlaneShape {
             width: 10.0,
             height: 10.0,
             alpha_gain: 1.0,
+            color_gain: [1.0; 3],
+            color_offset: [0.0; 3],
+            coverage: [1, 1],
+            coverage_origin: [0, 0],
+            squeeze_correction: 1.0,
+            texture_filter: 0,
+            composite_depth: true,
+            visible_in_reflections: false,
+            visible_in_refractions: false,
+            frame_visibility: false,
         }
+    }
+}
+
+impl ImagePlaneShape {
+    /// The file for the current frame. Maya substitutes the numeric extension in
+    /// `imageName` with `frameExtension + frameOffset`, keeping its zero padding.
+    pub fn current_image(&self) -> String {
+        if !self.use_frame_extension || self.image_name.is_empty() {
+            return self.image_name.clone();
+        }
+        let frame = (self.frame_extension + self.frame_offset).max(0);
+        let path = std::path::Path::new(&self.image_name);
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            return self.image_name.clone();
+        };
+        let ext = path.extension().and_then(|e| e.to_str());
+        let (base, digits) = match stem.rsplit_once('.') {
+            Some((base, digits)) if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) => (base, Some(digits)),
+            _ => (stem, None),
+        };
+        let new_stem = match digits {
+            Some(d) => format!("{base}.{frame:0width$}", width = d.len()),
+            None => format!("{stem}.{frame}"),
+        };
+        let file = match ext {
+            Some(e) => format!("{new_stem}.{e}"),
+            None => new_stem,
+        };
+        path.with_file_name(file).to_string_lossy().replace('\\', "/")
     }
 }
 
@@ -2808,7 +2875,7 @@ impl Scene {
         match &n.shape {
             Shape::Light(l) => l.attrs.iter().filter(|(_, v)| v.is_number() || v.is_boolean()).map(|(k, _)| k.clone()).collect(),
             Shape::Camera(_) => ["focalLength", "near", "far", "orthoWidth", "coi"].iter().map(|s| s.to_string()).collect(),
-            Shape::ImagePlane(_) => ["imageName", "depth", "sizeX", "sizeY", "offsetX", "offsetY", "rotate", "displayMode", "fit", "maintainRatio", "lockedToCamera", "width", "height", "imageCenterX", "imageCenterY", "alphaGain"].iter().map(|s| s.to_string()).collect(),
+            Shape::ImagePlane(_) => ["imageName", "type", "useFrameExtension", "frameExtension", "frameOffset", "frameCache", "depth", "sizeX", "sizeY", "offsetX", "offsetY", "rotate", "displayMode", "fit", "maintainRatio", "lockedToCamera", "width", "height", "imageCenterX", "imageCenterY", "alphaGain", "colorGain", "colorOffset", "coverage", "coverageOrigin", "squeezeCorrection", "textureFilter"].iter().map(|s| s.to_string()).collect(),
             Shape::Mesh(_) => vec!["smoothLevel".into()],
             Shape::Locator if n.kind == "emitter" || n.kind == "field" => n.extra.as_object().map(|e| e.iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect()).unwrap_or_default(),
             _ => vec![],
@@ -7172,5 +7239,33 @@ mod tests {
         assert_eq!(p.size_x, 1.41732);
         assert_eq!(p.size_y, 0.94488);
         assert!(p.locked_to_camera);
+    }
+
+    #[test]
+    fn image_plane_sequences_keep_their_padding() {
+        let mut p = ImagePlaneShape { use_frame_extension: true, frame_extension: 25, ..Default::default() };
+        p.image_name = "C:/shots/pic.0001.png".into();
+        assert_eq!(p.current_image(), "C:/shots/pic.0025.png");
+        p.frame_extension = 1000;
+        assert_eq!(p.current_image(), "C:/shots/pic.1000.png");
+        p.image_name = "C:/shots/pic.1.iff".into();
+        p.frame_extension = 10;
+        p.frame_offset = 2;
+        assert_eq!(p.current_image(), "C:/shots/pic.12.iff");
+        p.image_name = "C:/shots/shot.png".into();
+        assert_eq!(p.current_image(), "C:/shots/shot.12.png");
+        p.use_frame_extension = false;
+        assert_eq!(p.current_image(), "C:/shots/shot.png");
+    }
+
+    #[test]
+    fn image_plane_missing_fields_use_maya_defaults() {
+        let p: ImagePlaneShape = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(p.ty, 0);
+        assert_eq!(p.frame_extension, 1);
+        assert_eq!(p.frame_cache, 98);
+        assert_eq!(p.color_gain, [1.0; 3]);
+        assert_eq!(p.coverage, [1, 1]);
+        assert_eq!(p.squeeze_correction, 1.0);
     }
 }

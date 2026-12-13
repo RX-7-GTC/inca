@@ -37,6 +37,7 @@ struct Draw {
     spec: vec4<f32>,     // rgb specular tint (JS specularColor), a metalness
     sheen: vec4<f32>,    // rgb sheenColor * sheen (three.js uniform), a sheen amount
     trans: vec4<f32>,    // x transmission, y thickness (local space)
+    image: vec4<f32>,    // image planes: x/y = top-left UV, z/w = size
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;

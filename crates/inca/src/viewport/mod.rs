@@ -1456,10 +1456,30 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
             continue;
         }
         let Shape::ImagePlane(p) = &n.shape else { continue };
-        if p.display_mode == 0 || p.image_name.trim().is_empty() {
+        if p.display_mode == 0 || p.ty != 0 {
             continue;
         }
-        let Some((key, img_aspect)) = g.image_plane_texture(&p.image_name, s.project.as_deref()) else { continue };
+        let file = p.current_image();
+        if file.trim().is_empty() {
+            continue;
+        }
+        let Some((key, _, [img_w, img_h])) = g.image_plane_texture(&file, s.project.as_deref()) else { continue };
+        let full = p.coverage[0] <= 1 || p.coverage[1] <= 1;
+        let (cov_x, cov_y, cov_w, cov_h) = if full {
+            (0u32, 0u32, img_w, img_h)
+        } else {
+            let x = p.coverage_origin[0].max(0).min(img_w as i32 - 1) as u32;
+            let y = p.coverage_origin[1].max(0).min(img_h as i32 - 1) as u32;
+            let w = p.coverage[0].max(1).min((img_w - x) as i32) as u32;
+            let h = p.coverage[1].max(1).min((img_h - y) as i32) as u32;
+            (x, y, w, h)
+        };
+        let cov_aspect = (cov_w as f32 / cov_h.max(1) as f32).max(1e-6);
+        let u0 = cov_x as f32 / img_w as f32;
+        let v0 = 1.0 - (cov_y + cov_h) as f32 / img_h as f32;
+        let cw = cov_w as f32 / img_w as f32;
+        let ch = cov_h as f32 / img_h as f32;
+        let squeeze = p.squeeze_correction.clamp(1e-3, 1e3);
         let (model, plane_aspect) = if p.locked_to_camera {
             let depth = p.depth.max(1e-3);
             let (view_w, view_h) = if cam.ortho {
@@ -1470,7 +1490,7 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
             };
             let h_ap = cam.horizontal_film_aperture.max(1e-6);
             let v_ap = cam.vertical_film_aperture.max(1e-6);
-            let world_w = view_w * (p.size_x / h_ap);
+            let world_w = view_w * (p.size_x / h_ap) / squeeze;
             let world_h = view_h * (p.size_y / v_ap);
             let ox = view_w * (p.offset_x / h_ap);
             let oy = view_h * (p.offset_y / v_ap);
@@ -1481,7 +1501,7 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
             (model, (world_w / world_h.max(1e-6)) as f32)
         } else {
             let wm = s.world_matrix(&n.id).as_mat4();
-            let world_w = p.width.max(1e-6);
+            let world_w = p.width.max(1e-6) / squeeze;
             let world_h = p.height.max(1e-6);
             let model = wm
                 * Mat4::from_translation(glam::vec3(p.image_center_x as f32, p.image_center_y as f32, 0.0))
@@ -1500,7 +1520,10 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
         ];
         let mut u = DrawUniform::new(model);
         u.params = [p.display_mode as f32, p.fit as f32, p.alpha_gain as f32, 0.0];
-        u.params2 = [img_aspect, plane_aspect, if p.maintain_ratio { 1.0 } else { 0.0 }, 0.0];
+        u.params2 = [cov_aspect, plane_aspect, if p.maintain_ratio { 1.0 } else { 0.0 }, 0.0];
+        u.tint = [p.color_gain[0], p.color_gain[1], p.color_gain[2], 1.0];
+        u.spec = [p.color_offset[0], p.color_offset[1], p.color_offset[2], 0.0];
+        u.image = [u0, v0, cw, ch];
         u.shadow = [0.0; 4];
         out.push((p.depth as f32, DrawCmd { pass: Pass::ImagePlane, geo: Geo::ImagePlane(key, verts), u }));
     }

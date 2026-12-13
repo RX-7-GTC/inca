@@ -15,6 +15,7 @@ struct Draw {
     spec: vec4<f32>,
     sheen: vec4<f32>,
     trans: vec4<f32>,
+    image: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -86,16 +87,18 @@ fn fs_image(i: ImageOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
+    uv = vec2(draw.image.x + uv.x * draw.image.z, draw.image.y + uv.y * draw.image.w);
     let t = textureSample(image_tex, image_samp, uv);
     let gain = max(draw.params.z, 0.0);
+    let c = max(t.rgb * draw.tint.rgb + draw.spec.rgb, vec3(0.0));
     if (mode == 2) { // RGB
-        return vec4(t.rgb, 1.0);
+        return vec4(c, 1.0);
     }
     if (mode == 3) { // RGBA
-        return vec4(t.rgb, t.a * gain);
+        return vec4(c, t.a * gain);
     }
     if (mode == 4) { // Luminance
-        return vec4(vec3(luma(t.rgb)), 1.0);
+        return vec4(vec3(luma(c)), 1.0);
     }
     // Alpha
     return vec4(vec3(t.a), 1.0);

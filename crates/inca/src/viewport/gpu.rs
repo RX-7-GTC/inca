@@ -163,12 +163,14 @@ pub struct DrawUniform {
     pub sheen: [f32; 4],
     /// x = transmission amount (JS `transmission`), y = thickness in local space
     pub trans: [f32; 4],
+    /// Image-plane UV crop: x/y = top-left, z/w = size.
+    pub image: [f32; 4],
 }
 
 impl DrawUniform {
     pub fn new(model: glam::Mat4) -> Self {
         let n = model.inverse().transpose();
-        DrawUniform { model: model.to_cols_array_2d(), normal: n.to_cols_array_2d(), mvp: model.to_cols_array_2d(), tint: [0.0; 4], params: [0.0, 1.0, 1.5, 0.0], params2: [0.5, 0.0, 0.0, 0.0], shadow: [1.0, 1.0, 0.0, 0.0], spec: [1.0, 1.0, 1.0, 0.0], sheen: [0.0; 4], trans: [0.0; 4] }
+        DrawUniform { model: model.to_cols_array_2d(), normal: n.to_cols_array_2d(), mvp: model.to_cols_array_2d(), tint: [0.0; 4], params: [0.0, 1.0, 1.5, 0.0], params2: [0.5, 0.0, 0.0, 0.0], shadow: [1.0, 1.0, 0.0, 0.0], spec: [1.0, 1.0, 1.0, 0.0], sheen: [0.0; 4], trans: [0.0; 4], image: [0.0; 4] }
     }
     pub fn tint(mut self, c: [f32; 3], a: f32) -> Self {
         self.tint = [c[0], c[1], c[2], a];
@@ -877,8 +879,8 @@ impl Gpu {
         self.bump_hashes.insert(key.to_string(), hash);
     }
 
-    /// Upload (once) the image plane file and return its key and aspect ratio.
-    pub fn image_plane_texture(&mut self, file: &str, project: Option<&str>) -> Option<(String, f32)> {
+    /// Upload (once) the image plane file and return its key, aspect ratio, and pixel size.
+    pub fn image_plane_texture(&mut self, file: &str, project: Option<&str>) -> Option<(String, f32, [u32; 2])> {
         if file.trim().is_empty() {
             return None;
         }
@@ -931,7 +933,7 @@ impl Gpu {
             self.image_bgs.insert(key.clone(), bg);
         }
         let [w, h] = self.image_texs.get(&key)?.2;
-        Some((key, w as f32 / h.max(1) as f32))
+        Some((key, w as f32 / h.max(1) as f32, [w, h]))
     }
 
     pub fn image_plane_bind_group(&self, key: &str) -> Option<&wgpu::BindGroup> {

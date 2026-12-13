@@ -8735,6 +8735,43 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
                         ui.add(egui::DragValue::new(value).speed(speed).range(range));
                     });
                 }
+                ui.checkbox(&mut plane.use_frame_extension, "Use Frame Extension");
+                if plane.use_frame_extension {
+                    ui.horizontal(|ui| {
+                        ui.label("Frame Extension");
+                        ui.add(egui::DragValue::new(&mut plane.frame_extension).speed(1.0));
+                        ui.label("Offset");
+                        ui.add(egui::DragValue::new(&mut plane.frame_offset).speed(1.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Frame Cache");
+                        ui.add(egui::DragValue::new(&mut plane.frame_cache).range(1..=999));
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Color Gain");
+                    for c in &mut plane.color_gain {
+                        ui.add(egui::DragValue::new(c).speed(0.01).range(0.0..=1.0e6));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Color Offset");
+                    for c in &mut plane.color_offset {
+                        ui.add(egui::DragValue::new(c).speed(0.01).range(-1.0e6..=1.0e6));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Coverage");
+                    ui.add(egui::DragValue::new(&mut plane.coverage[0]).range(0..=100_000));
+                    ui.add(egui::DragValue::new(&mut plane.coverage[1]).range(0..=100_000));
+                    ui.label("Origin");
+                    ui.add(egui::DragValue::new(&mut plane.coverage_origin[0]).range(0..=100_000));
+                    ui.add(egui::DragValue::new(&mut plane.coverage_origin[1]).range(0..=100_000));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Squeeze Correction");
+                    ui.add(egui::DragValue::new(&mut plane.squeeze_correction).speed(0.01).range(0.001..=1000.0));
+                });
             }
             if remove {
                 app.s.checkpoint("remove image plane");
