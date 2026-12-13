@@ -8738,6 +8738,7 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
                         ui.selectable_value(&mut plane.display_mode, i as u8, *m);
                     }
                 });
+                ui.checkbox(&mut plane.frame_visibility, "Frame Visibility");
                 let fits = ["Fill", "Best", "Horizontal", "Vertical", "To Size"];
                 egui::ComboBox::from_id_salt("ipFit").selected_text(fits[(plane.fit as usize).min(4)]).show_ui(ui, |ui| {
                     for (i, f) in fits.iter().enumerate() {

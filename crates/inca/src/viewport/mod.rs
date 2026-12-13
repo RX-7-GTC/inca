@@ -1487,7 +1487,24 @@ fn image_plane_visible(p: &ImagePlaneShape, parent: Option<&str>, active: &str) 
     gate.is_none() || gate == Some(active)
 }
 
-fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) -> Vec<DrawCmd> {
+/// World-space outline of the image plane quad (four edges, eight vertices).
+fn plane_frame_lines(model: Mat4, color: [f32; 4]) -> Vec<LineVertex> {
+    let p = [
+        model.transform_point3(glam::vec3(-1.0, -1.0, 0.0)),
+        model.transform_point3(glam::vec3(1.0, -1.0, 0.0)),
+        model.transform_point3(glam::vec3(1.0, 1.0, 0.0)),
+        model.transform_point3(glam::vec3(-1.0, 1.0, 0.0)),
+    ];
+    let mut lines = Vec::with_capacity(8);
+    for i in 0..4 {
+        for pos in [p[i], p[(i + 1) % 4]] {
+            lines.push(LineVertex { pos: pos.to_array(), color, ..Default::default() });
+        }
+    }
+    lines
+}
+
+fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>, show_frames: bool) -> Vec<DrawCmd> {
     let Some(cam_id) = cam else { return vec![] };
     let mut out: Vec<(f32, DrawCmd)> = vec![];
     // plane id, current image key and its frameCache limit
@@ -1497,12 +1514,54 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
             continue;
         }
         let Shape::ImagePlane(p) = &n.shape else { continue };
-        if p.display_mode == 0 || p.ty > 1 {
-            continue;
-        }
         // Attached planes default to being visible through any camera; Display Only If
         // Current restricts them to the camera they hang under.
         if !image_plane_visible(p, n.parent.as_deref(), cam_id) {
+            continue;
+        }
+        let squeeze = p.squeeze_correction.clamp(1e-3, 1e3);
+        let (model, plane_aspect, center) = if p.locked_to_camera {
+            let Some(parent_id) = n.parent.as_deref() else { continue };
+            let Some(pcam) = s.node(parent_id).and_then(|n| match &n.shape {
+                Shape::Camera(c) => Some(c),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let parent_wm = s.world_matrix(parent_id);
+            let m = locked_plane_metrics(p, pcam);
+            let model = parent_wm.as_mat4()
+                * Mat4::from_translation(m.center.as_vec3())
+                * Mat4::from_rotation_z((p.rotate as f32).to_radians())
+                * Mat4::from_scale(glam::vec3((m.world_w * 0.5) as f32, (m.world_h * 0.5) as f32, 1.0));
+            let center = parent_wm.transform_point3(m.center);
+            (model, (m.world_w / m.world_h.max(1e-6)) as f32, center)
+        } else {
+            let center = DVec3::new(p.image_center_x, p.image_center_y, p.image_center_z);
+            let (sin, cos) = p.rotate.to_radians().sin_cos();
+            let right = cv.right * cos + cv.up * sin;
+            let up = cv.up * cos - cv.right * sin;
+            let sx = (p.width.max(1e-6) / squeeze * 0.5) as f32;
+            let sy = (p.height.max(1e-6) * 0.5) as f32;
+            let model = Mat4::from_cols(
+                (right.as_vec3() * sx).extend(0.0),
+                (up.as_vec3() * sy).extend(0.0),
+                (right.cross(up).normalize().as_vec3()).extend(0.0),
+                glam::vec3(center.x as f32, center.y as f32, center.z as f32).extend(1.0),
+            );
+            (model, (p.width.max(1e-6) / squeeze / p.height.max(1e-6)) as f32, center)
+        };
+        let dist = (center - cv.eye).length() as f32;
+        // The frame is the shape's outline, so it also shows with no image or with the
+        // image hidden by the display mode.
+        if show_frames && p.frame_visibility {
+            out.push((dist, DrawCmd {
+                pass: Pass::LinesUnder,
+                geo: Geo::TransientLines(plane_frame_lines(model, C_WIRE)),
+                u: DrawUniform::new(Mat4::IDENTITY),
+            }));
+        }
+        if p.display_mode == 0 || p.ty > 1 {
             continue;
         }
         let (key, [img_w, img_h]) = if p.ty == 1 {
@@ -1565,38 +1624,6 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
         let v0 = 1.0 - (cov_y + cov_h) as f32 / img_h as f32;
         let cw = cov_w as f32 / img_w as f32;
         let ch = cov_h as f32 / img_h as f32;
-        let squeeze = p.squeeze_correction.clamp(1e-3, 1e3);
-        let (model, plane_aspect, center) = if p.locked_to_camera {
-            let Some(parent_id) = n.parent.as_deref() else { continue };
-            let Some(pcam) = s.node(parent_id).and_then(|n| match &n.shape {
-                Shape::Camera(c) => Some(c),
-                _ => None,
-            }) else {
-                continue;
-            };
-            let parent_wm = s.world_matrix(parent_id);
-            let m = locked_plane_metrics(p, pcam);
-            let model = parent_wm.as_mat4()
-                * Mat4::from_translation(m.center.as_vec3())
-                * Mat4::from_rotation_z((p.rotate as f32).to_radians())
-                * Mat4::from_scale(glam::vec3((m.world_w * 0.5) as f32, (m.world_h * 0.5) as f32, 1.0));
-            let center = parent_wm.transform_point3(m.center);
-            (model, (m.world_w / m.world_h.max(1e-6)) as f32, center)
-        } else {
-            let center = DVec3::new(p.image_center_x, p.image_center_y, p.image_center_z);
-            let (sin, cos) = p.rotate.to_radians().sin_cos();
-            let right = cv.right * cos + cv.up * sin;
-            let up = cv.up * cos - cv.right * sin;
-            let sx = (p.width.max(1e-6) / squeeze * 0.5) as f32;
-            let sy = (p.height.max(1e-6) * 0.5) as f32;
-            let model = Mat4::from_cols(
-                (right.as_vec3() * sx).extend(0.0),
-                (up.as_vec3() * sy).extend(0.0),
-                (right.cross(up).normalize().as_vec3()).extend(0.0),
-                glam::vec3(center.x as f32, center.y as f32, center.z as f32).extend(1.0),
-            );
-            (model, (p.width.max(1e-6) / squeeze / p.height.max(1e-6)) as f32, center)
-        };
         let v = |x: f32, y: f32, u: f32, v: f32| MeshVertex { pos: [x, y, 0.0], uv: [u, v], tex: [-1.0, 1.0], ..Default::default() };
         let verts = vec![
             v(-1.0, 1.0, 0.0, 0.0),
@@ -1613,7 +1640,6 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
         u.spec = [p.color_offset[0], p.color_offset[1], p.color_offset[2], 0.0];
         u.image = [u0, v0, cw, ch];
         u.shadow = [0.0; 4];
-        let dist = (center - cv.eye).length() as f32;
         out.push((dist, DrawCmd { pass: Pass::ImagePlane, geo: Geo::ImagePlane(bind_key, verts), u }));
     }
     let keep: HashSet<String> = frames.iter().map(|f| f.1.clone()).collect();
@@ -1640,7 +1666,7 @@ pub fn build_draws(
     soft_hard: &std::collections::HashSet<String>,
 ) -> Vec<DrawCmd> {
     let active_cam = camera_id(s, &vp.camera);
-    let mut draws: Vec<DrawCmd> = image_plane_draws(s, cv, g, active_cam.as_deref());
+    let mut draws: Vec<DrawCmd> = image_plane_draws(s, cv, g, active_cam.as_deref(), !vp.beauty);
     // transparent meshes, sorted back-to-front like three.js's transparent pass
     let mut blend_draws: Vec<(f32, DrawCmd)> = vec![];
     // transmissive meshes, also sorted back-to-front (three.js sorts its transmission list)
@@ -4047,5 +4073,15 @@ mod tests {
         p.look_through_camera = "front".into();
         assert!(!image_plane_visible(&p, None, "persp"));
         assert!(image_plane_visible(&p, None, "front"));
+    }
+
+    #[test]
+    fn image_plane_frame_outlines_the_quad() {
+        let model = Mat4::from_translation(glam::vec3(1.0, 2.0, 3.0));
+        let lines = plane_frame_lines(model, C_WIRE);
+        assert_eq!(lines.len(), 8);
+        assert_eq!(lines[0].pos, [0.0, 1.0, 3.0]);
+        assert_eq!(lines[1].pos, [2.0, 1.0, 3.0]);
+        assert_eq!(lines[7].pos, [0.0, 1.0, 3.0]);
     }
 }
