@@ -1511,8 +1511,19 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
                     continue;
                 }
                 let raw = t.attrs.get("colorSpace").and_then(|v| v.as_str()) == Some("Raw");
-                let Some((key, _, dims)) = g.image_plane_texture_ex(file, s.project.as_deref(), raw) else { continue };
-                (key, dims)
+                let place = s.place_of(&t).map(|p| p.attrs.clone());
+                if let Some(place) = place {
+                    let Some((w, h, px)) = inca_core::materials::placed_file_pixels(&t, Some(&place), s.project.as_deref(), 2048) else { continue };
+                    let mut hash = DefaultHasher::new();
+                    serde_json::to_string(&t.attrs).unwrap_or_default().hash(&mut hash);
+                    serde_json::to_string(&place).unwrap_or_default().hash(&mut hash);
+                    let key = format!("texture-placed:{}:{:x}", t.id, hash.finish());
+                    let Some((key, _, dims)) = g.image_plane_texture_rgba(&key, w, h, &px) else { continue };
+                    (key, dims)
+                } else {
+                    let Some((key, _, dims)) = g.image_plane_texture_ex(file, s.project.as_deref(), raw) else { continue };
+                    (key, dims)
+                }
             } else {
                 let place = s.place_of(&t).map(|p| p.attrs.clone());
                 let Some(px) = inca_core::materials::viewport_texture_pixels(&t, place.as_ref(), s.project.as_deref()) else { continue };
@@ -1535,6 +1546,7 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
             let Some((key, _, dims)) = g.image_plane_texture(&file, s.project.as_deref()) else { continue };
             (key, dims)
         };
+        let Some(bind_key) = g.image_plane_bind_key(&key, p.texture_filter) else { continue };
         let full = p.coverage[0] <= 1 || p.coverage[1] <= 1;
         let (cov_x, cov_y, cov_w, cov_h) = if full {
             (0u32, 0u32, img_w, img_h)
@@ -1599,7 +1611,7 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
         u.image = [u0, v0, cw, ch];
         u.shadow = [0.0; 4];
         let dist = (center - cv.eye).length() as f32;
-        out.push((dist, DrawCmd { pass: Pass::ImagePlane, geo: Geo::ImagePlane(key, verts), u }));
+        out.push((dist, DrawCmd { pass: Pass::ImagePlane, geo: Geo::ImagePlane(bind_key, verts), u }));
     }
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
     out.into_iter().map(|(_, d)| d).collect()

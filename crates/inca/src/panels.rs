@@ -8744,6 +8744,15 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
                         ui.selectable_value(&mut plane.fit, i as u8, *f);
                     }
                 });
+                let filters = ["Nearest (Unfiltered)", "Bilinear", "Mipmap Nearest", "Mipmap Linear", "Mipmap Bilinear", "MipMap Trilinear"];
+                ui.horizontal(|ui| {
+                    ui.label("Texture Filter");
+                    egui::ComboBox::from_id_salt("ipTextureFilter").selected_text(filters[(plane.texture_filter as usize).min(5)]).show_ui(ui, |ui| {
+                        for (i, f) in filters.iter().enumerate() {
+                            ui.selectable_value(&mut plane.texture_filter, i as u8, *f);
+                        }
+                    });
+                });
                 ui.checkbox(&mut plane.maintain_ratio, "Maintain Ratio");
                 ui.checkbox(&mut plane.locked_to_camera, "Locked To Camera");
                 let has_camera_parent = app.s.node(id).and_then(|n| n.parent.clone()).and_then(|pid| app.s.node(&pid)).is_some_and(|n| matches!(&n.shape, Shape::Camera(_)));

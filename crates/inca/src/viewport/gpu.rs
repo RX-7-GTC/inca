@@ -443,7 +443,7 @@ pub struct Gpu {
     trans_samp: wgpu::Sampler,
     /// group 2 for the image-plane pipeline: a full-resolution 2D image + sampler
     image_bgl: wgpu::BindGroupLayout,
-    image_samp: wgpu::Sampler,
+    image_samps: [wgpu::Sampler; 6],
     image_texs: HashMap<String, (wgpu::Texture, wgpu::TextureView, [u32; 2])>,
     image_bgs: HashMap<String, wgpu::BindGroup>,
     image_pipe: wgpu::RenderPipeline,
@@ -696,14 +696,28 @@ impl Gpu {
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             ],
         });
-        let image_samp = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("image plane sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let image_samp = |nearest: bool, mip_linear: bool, mips: bool| {
+            let filter = if nearest { wgpu::FilterMode::Nearest } else { wgpu::FilterMode::Linear };
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("image plane sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: filter,
+                min_filter: filter,
+                mipmap_filter: if mip_linear { wgpu::MipmapFilterMode::Linear } else { wgpu::MipmapFilterMode::Nearest },
+                lod_min_clamp: 0.0,
+                lod_max_clamp: if mips { 32.0 } else { 0.0 },
+                ..Default::default()
+            })
+        };
+        let image_samps = [
+            image_samp(true, false, false),  // Nearest (Unfiltered)
+            image_samp(false, false, false), // Bilinear
+            image_samp(true, false, true),   // Mipmap Nearest
+            image_samp(false, false, true),  // Mipmap Linear
+            image_samp(false, true, true),   // Mipmap Bilinear
+            image_samp(false, true, true),   // MipMap Trilinear
+        ];
         let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("inca image plane"), source: wgpu::ShaderSource::Wgsl(include_str!("image.wgsl").into()) });
         let image_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("inca image plane"), bind_group_layouts: &[Some(&frame_bgl), Some(&draw_bgl), Some(&image_bgl), Some(&shadow_bgl)], immediate_size: 0 });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("inca"), bind_group_layouts: &[Some(&frame_bgl), Some(&draw_bgl), Some(&tex_bgl), Some(&shadow_bgl)], immediate_size: 0 });
@@ -800,7 +814,7 @@ impl Gpu {
             sky_ok: false,
             trans_samp,
             image_bgl,
-            image_samp,
+            image_samps,
             image_texs: HashMap::new(),
             image_bgs: HashMap::new(),
             image_pipe,
@@ -926,42 +940,84 @@ impl Gpu {
         if w == 0 || h == 0 || px.len() != (w * h * 4) as usize {
             return None;
         }
-        // `write_texture` rows must be 256-byte aligned.
-        let row = ((w * 4 + 255) / 256) * 256;
-        let mut data = vec![0u8; (row * h) as usize];
-        for y in 0..h {
-            let src = (y * w * 4) as usize;
-            let dst = (y * row) as usize;
-            data[dst..dst + (w * 4) as usize].copy_from_slice(&px[src..src + (w * 4) as usize]);
-        }
+        let mips = ((w.max(h) as f32).log2().floor() as u32 + 1).clamp(1, 12);
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image plane"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
+            mip_level_count: mips,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &data,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
+        let mut cw = w;
+        let mut ch = h;
+        let mut cur = px.to_vec();
+        for level in 0..mips {
+            // `write_texture` rows must be 256-byte aligned.
+            let row = ((cw * 4 + 255) / 256) * 256;
+            let mut data = vec![0u8; (row * ch) as usize];
+            for y in 0..ch {
+                let src = (y * cw * 4) as usize;
+                let dst = (y * row) as usize;
+                data[dst..dst + (cw * 4) as usize].copy_from_slice(&cur[src..src + (cw * 4) as usize]);
+            }
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(ch) },
+                wgpu::Extent3d { width: cw, height: ch, depth_or_array_layers: 1 },
+            );
+            if level + 1 == mips {
+                break;
+            }
+            let nw = (cw / 2).max(1);
+            let nh = (ch / 2).max(1);
+            let mut next = vec![0u8; (nw * nh * 4) as usize];
+            for y in 0..nh {
+                for x in 0..nw {
+                    for k in 0..4 {
+                        let mut sum = 0u32;
+                        for sy in 0..2 {
+                            for sx in 0..2 {
+                                let px_x = (x * 2 + sx).min(cw - 1);
+                                let px_y = (y * 2 + sy).min(ch - 1);
+                                sum += cur[((px_y * cw + px_x) * 4 + k) as usize] as u32;
+                            }
+                        }
+                        next[((y * nw + x) * 4 + k) as usize] = (sum / 4) as u8;
+                    }
+                }
+            }
+            cur = next;
+            cw = nw;
+            ch = nh;
+        }
         let view = tex.create_view(&Default::default());
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("image plane"),
-            layout: &self.image_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.image_samp) },
-            ],
-        });
-        self.image_texs.insert(key.clone(), (tex, view, [w, h]));
-        self.image_bgs.insert(key, bg);
+        self.image_texs.insert(key, (tex, view, [w, h]));
         Some(())
+    }
+
+    /// Bind group for a texture key and Maya texture-filter enum (0..=5).
+    pub fn image_plane_bind_key(&mut self, key: &str, filter: u8) -> Option<String> {
+        let filter = (filter as usize).min(5);
+        let bind = format!("{key}|f{filter}");
+        if !self.image_bgs.contains_key(&bind) {
+            let bg = {
+                let view = &self.image_texs.get(key)?.1;
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("image plane"),
+                    layout: &self.image_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.image_samps[filter]) },
+                    ],
+                })
+            };
+            self.image_bgs.insert(bind.clone(), bg);
+        }
+        Some(bind)
     }
 
     pub fn image_plane_bind_group(&self, key: &str) -> Option<&wgpu::BindGroup> {

@@ -694,6 +694,44 @@ fn sample_image(img: &image::RgbaImage, u: f64, v: f64) -> [u8; 4] {
 
 /// RGBA8 sRGB pixels for the viewport: procedural textures rendered at `VIEW_TEX_SIZE²`
 /// (the JS `proceduralCanvas`), file textures sampled through the shared 2D placement.
+/// Full-resolution file texture pixels with the texture's place2dTexture applied.
+pub fn placed_file_pixels(t: &Texture, place: Option<&Params>, project: Option<&str>, max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let name = t.attrs.get("fileTextureName").and_then(|v| v.as_str()).unwrap_or("");
+    if name.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(name);
+    let path = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        project.map(|pr| std::path::Path::new(pr).join(p)).unwrap_or_else(|| p.to_path_buf())
+    };
+    let mut img = image::open(&path).ok()?.to_rgba8();
+    let (mut w, mut h) = img.dimensions();
+    if w.max(h) > max_dim {
+        let scale = max_dim as f64 / w.max(h) as f64;
+        w = ((w as f64 * scale) as u32).max(1);
+        h = ((h as f64 * scale) as u32).max(1);
+        img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Lanczos3);
+    }
+    let raw = t.attrs.get("colorSpace").and_then(|v| v.as_str()) == Some("Raw");
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f64 + 0.5) / w as f64;
+            let v = (y as f64 + 0.5) / h as f64;
+            let (su, sv) = place_uv(place, u, v);
+            let px = sample_image(&img, su, sv);
+            let k = ((y * w + x) * 4) as usize;
+            for c in 0..3 {
+                out[k + c] = if raw { srgb_byte(px[c] as f32 / 255.0) } else { px[c] };
+            }
+            out[k + 3] = px[3];
+        }
+    }
+    Some((w, h, out))
+}
+
 pub fn viewport_texture_pixels(t: &Texture, place: Option<&Params>, project: Option<&str>) -> Option<Vec<u8>> {
     let size = VIEW_TEX_SIZE;
     if t.ty == "file" {
