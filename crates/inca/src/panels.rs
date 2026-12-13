@@ -8735,6 +8735,12 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
                         ui.add(egui::DragValue::new(value).speed(speed).range(range));
                     });
                 }
+                ui.horizontal(|ui| {
+                    ui.label("Image Center");
+                    ui.add(egui::DragValue::new(&mut plane.image_center_x).speed(0.1));
+                    ui.add(egui::DragValue::new(&mut plane.image_center_y).speed(0.1));
+                    ui.add(egui::DragValue::new(&mut plane.image_center_z).speed(0.1));
+                });
                 ui.checkbox(&mut plane.use_frame_extension, "Use Frame Extension");
                 if plane.use_frame_extension {
                     ui.horizontal(|ui| {

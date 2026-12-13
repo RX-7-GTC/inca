@@ -310,6 +310,7 @@ pub struct ImagePlaneShape {
     /// World-space centre when not locked to the camera.
     pub image_center_x: f64,
     pub image_center_y: f64,
+    pub image_center_z: f64,
     /// World-space width/height when not locked to the camera (Maya default 10 cm).
     pub width: f64,
     pub height: f64,
@@ -351,6 +352,7 @@ impl Default for ImagePlaneShape {
             locked_to_camera: true,
             image_center_x: 0.0,
             image_center_y: 0.0,
+            image_center_z: 0.0,
             width: 10.0,
             height: 10.0,
             alpha_gain: 1.0,
@@ -2875,7 +2877,7 @@ impl Scene {
         match &n.shape {
             Shape::Light(l) => l.attrs.iter().filter(|(_, v)| v.is_number() || v.is_boolean()).map(|(k, _)| k.clone()).collect(),
             Shape::Camera(_) => ["focalLength", "near", "far", "orthoWidth", "coi"].iter().map(|s| s.to_string()).collect(),
-            Shape::ImagePlane(_) => ["imageName", "type", "useFrameExtension", "frameExtension", "frameOffset", "frameCache", "depth", "sizeX", "sizeY", "offsetX", "offsetY", "rotate", "displayMode", "fit", "maintainRatio", "lockedToCamera", "width", "height", "imageCenterX", "imageCenterY", "alphaGain", "colorGain", "colorOffset", "coverage", "coverageOrigin", "squeezeCorrection", "textureFilter"].iter().map(|s| s.to_string()).collect(),
+            Shape::ImagePlane(_) => ["imageName", "type", "useFrameExtension", "frameExtension", "frameOffset", "frameCache", "depth", "sizeX", "sizeY", "offsetX", "offsetY", "rotate", "displayMode", "fit", "maintainRatio", "lockedToCamera", "width", "height", "imageCenterX", "imageCenterY", "imageCenterZ", "alphaGain", "colorGain", "colorOffset", "coverage", "coverageOrigin", "squeezeCorrection", "textureFilter"].iter().map(|s| s.to_string()).collect(),
             Shape::Mesh(_) => vec!["smoothLevel".into()],
             Shape::Locator if n.kind == "emitter" || n.kind == "field" => n.extra.as_object().map(|e| e.iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect()).unwrap_or_default(),
             _ => vec![],

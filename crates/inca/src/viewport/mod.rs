@@ -1444,19 +1444,26 @@ fn mesh_pass(pbr: &inca_core::materials::Pbr, xray: bool, alpha_map: bool) -> Pa
 }
 
 /// Camera-attached Maya `imagePlane` quads for the active camera, far to near.
+/// Attached planes default to visible through any camera; Display Only If Current
+/// restricts them to the camera they hang under.
+fn image_plane_visible(p: &inca_core::scene::ImagePlaneShape, parent: Option<&str>, active: &str) -> bool {
+    !p.display_only_if_current || parent == Some(active)
+}
+
 fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) -> Vec<DrawCmd> {
     let Some(cam_id) = cam else { return vec![] };
-    let Some(cam_node) = s.node(cam_id) else { return vec![] };
-    let Shape::Camera(cam) = &cam_node.shape else { return vec![] };
-    let cam_wm = s.world_matrix(cam_id).as_mat4();
-    let aspect = (cv.size[0] / cv.size[1]).max(1e-6) as f64;
     let mut out: Vec<(f32, DrawCmd)> = vec![];
     for n in s.nodes.values() {
-        if n.parent.as_deref() != Some(cam_id) || !s.is_visible(&n.id) {
+        if !s.is_visible(&n.id) {
             continue;
         }
         let Shape::ImagePlane(p) = &n.shape else { continue };
         if p.display_mode == 0 || p.ty != 0 {
+            continue;
+        }
+        // Attached planes default to being visible through any camera; Display Only If
+        // Current restricts them to the camera they hang under.
+        if !image_plane_visible(p, n.parent.as_deref(), cam_id) {
             continue;
         }
         let file = p.current_image();
@@ -1480,34 +1487,49 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
         let cw = cov_w as f32 / img_w as f32;
         let ch = cov_h as f32 / img_h as f32;
         let squeeze = p.squeeze_correction.clamp(1e-3, 1e3);
-        let (model, plane_aspect) = if p.locked_to_camera {
-            let depth = p.depth.max(1e-3);
-            let (view_w, view_h) = if cam.ortho {
-                (cam.ortho_width, cam.ortho_width / aspect)
-            } else {
-                let h = 2.0 * depth * (cam.fov_y(aspect) * 0.5).tan();
-                (h * aspect, h)
+        let (model, plane_aspect, center) = if p.locked_to_camera {
+            let Some(parent_id) = n.parent.as_deref() else { continue };
+            let Some(pcam) = s.node(parent_id).and_then(|n| match &n.shape {
+                Shape::Camera(c) => Some(c),
+                _ => None,
+            }) else {
+                continue;
             };
-            let h_ap = cam.horizontal_film_aperture.max(1e-6);
-            let v_ap = cam.vertical_film_aperture.max(1e-6);
+            let parent_wm = s.world_matrix(parent_id);
+            let film_aspect = (pcam.horizontal_film_aperture / pcam.vertical_film_aperture).max(1e-6);
+            let depth = p.depth.max(1e-3);
+            let (view_w, view_h) = if pcam.ortho {
+                (pcam.ortho_width, pcam.ortho_width / film_aspect)
+            } else {
+                let h = 2.0 * depth * (pcam.fov_y(film_aspect) * 0.5).tan();
+                (h * film_aspect, h)
+            };
+            let h_ap = pcam.horizontal_film_aperture.max(1e-6);
+            let v_ap = pcam.vertical_film_aperture.max(1e-6);
             let world_w = view_w * (p.size_x / h_ap) / squeeze;
             let world_h = view_h * (p.size_y / v_ap);
             let ox = view_w * (p.offset_x / h_ap);
             let oy = view_h * (p.offset_y / v_ap);
-            let model = cam_wm
+            let model = parent_wm.as_mat4()
                 * Mat4::from_translation(glam::vec3(ox as f32, oy as f32, -depth as f32))
                 * Mat4::from_rotation_z((p.rotate as f32).to_radians())
                 * Mat4::from_scale(glam::vec3((world_w * 0.5) as f32, (world_h * 0.5) as f32, 1.0));
-            (model, (world_w / world_h.max(1e-6)) as f32)
+            let center = parent_wm.transform_point3(DVec3::new(ox, oy, -depth));
+            (model, (world_w / world_h.max(1e-6)) as f32, center)
         } else {
-            let wm = s.world_matrix(&n.id).as_mat4();
-            let world_w = p.width.max(1e-6) / squeeze;
-            let world_h = p.height.max(1e-6);
-            let model = wm
-                * Mat4::from_translation(glam::vec3(p.image_center_x as f32, p.image_center_y as f32, 0.0))
-                * Mat4::from_rotation_z((p.rotate as f32).to_radians())
-                * Mat4::from_scale(glam::vec3((world_w * 0.5) as f32, (world_h * 0.5) as f32, 1.0));
-            (model, (world_w / world_h) as f32)
+            let center = DVec3::new(p.image_center_x, p.image_center_y, p.image_center_z);
+            let (sin, cos) = p.rotate.to_radians().sin_cos();
+            let right = cv.right * cos + cv.up * sin;
+            let up = cv.up * cos - cv.right * sin;
+            let sx = (p.width.max(1e-6) / squeeze * 0.5) as f32;
+            let sy = (p.height.max(1e-6) * 0.5) as f32;
+            let model = Mat4::from_cols(
+                (right.as_vec3() * sx).extend(0.0),
+                (up.as_vec3() * sy).extend(0.0),
+                (right.cross(up).normalize().as_vec3()).extend(0.0),
+                glam::vec3(center.x as f32, center.y as f32, center.z as f32).extend(1.0),
+            );
+            (model, (p.width.max(1e-6) / squeeze / p.height.max(1e-6)) as f32, center)
         };
         let v = |x: f32, y: f32, u: f32, v: f32| MeshVertex { pos: [x, y, 0.0], uv: [u, v], tex: [-1.0, 1.0], ..Default::default() };
         let verts = vec![
@@ -1525,7 +1547,8 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>) ->
         u.spec = [p.color_offset[0], p.color_offset[1], p.color_offset[2], 0.0];
         u.image = [u0, v0, cw, ch];
         u.shadow = [0.0; 4];
-        out.push((p.depth as f32, DrawCmd { pass: Pass::ImagePlane, geo: Geo::ImagePlane(key, verts), u }));
+        let dist = (center - cv.eye).length() as f32;
+        out.push((dist, DrawCmd { pass: Pass::ImagePlane, geo: Geo::ImagePlane(key, verts), u }));
     }
     out.sort_by(|a, b| b.0.total_cmp(&a.0));
     out.into_iter().map(|(_, d)| d).collect()
@@ -3936,5 +3959,16 @@ mod tests {
         let r = vp.rect;
         let poly = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
         assert_eq!(region_objects(&s, &vp, &cv, &|q| in_polygon(&poly, q), None, &mut MeshCache::default(), true), vec![id]);
+    }
+
+    #[test]
+    fn image_plane_display_only_if_current_follows_its_camera() {
+        let mut p = inca_core::scene::ImagePlaneShape::default();
+        p.display_only_if_current = true;
+        assert!(image_plane_visible(&p, Some("persp"), "persp"));
+        assert!(!image_plane_visible(&p, Some("persp"), "front"));
+        p.display_only_if_current = false;
+        assert!(image_plane_visible(&p, Some("persp"), "front"));
+        assert!(image_plane_visible(&p, None, "front"));
     }
 }
