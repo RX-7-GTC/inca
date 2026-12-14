@@ -8,21 +8,11 @@ pub const PROJECT_DIRS: &[&str] = &[
     "scenes", "assets", "images", "sourceimages", "renderData", "renderData/depth", "renderData/iprImages", "renderData/shaders", "clips", "sound", "scripts", "data", "movies", "timeEditor", "autosave", "sceneAssembly", "cache", "cache/particles", "cache/nCache", "cache/bifrost", "Time Editor/Clip Exports",
 ];
 
-fn documents() -> PathBuf {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
-    let docs = home.join("Documents");
-    if docs.is_dir() {
-        docs
-    } else {
-        home
-    }
-}
-
 /// A folder of the current project, or of the default project when none is set.
 pub fn default_dir(app: &IncaApp, sub: &str) -> PathBuf {
     match &app.s.project {
         Some(p) => Path::new(p).join(sub),
-        None => documents().join("inca").join("projects").join("default").join(sub),
+        None => app.paths.documents_root.join("inca").join("projects").join("default").join(sub),
     }
 }
 
@@ -111,7 +101,7 @@ pub fn open_project_window(app: &mut IncaApp) {
             let p = Path::new(p);
             (p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), p.parent().map(|d| d.display().to_string()).unwrap_or_default())
         }
-        None => ("new_project".into(), documents().join("inca").join("projects").display().to_string()),
+        None => ("new_project".into(), app.paths.documents_root.join("inca").join("projects").display().to_string()),
     };
     app.project_win = Some(ProjectWin { name, location, dirs: vec![true; PROJECT_DIRS.len()] });
 }
