@@ -95,6 +95,9 @@ pub struct FileDialog {
     /// Name, Size, Type and Date Modified widths. Dragged from the header separators.
     col_widths: [f32; 4],
     col_drag: Option<usize>,
+    /// Header column the list is sorted by (0 Name, 1 Size, 2 Type, 3 Date Modified).
+    sort_col: usize,
+    sort_desc: bool,
     /// Horizontal scroll when the columns are wider than the file pane.
     scroll_x: f32,
     /// Width of the Options pane; the file list takes the rest.
@@ -104,6 +107,8 @@ pub struct FileDialog {
     split_rect: Option<Rect>,
     #[cfg(test)]
     sep_rects: [Option<Rect>; 4],
+    #[cfg(test)]
+    head_rects: [Option<Rect>; 4],
 }
 
 impl Default for FileDialog {
@@ -126,6 +131,8 @@ impl Default for FileDialog {
             last_dir: None,
             col_widths: [160.0, 70.0, 100.0, 160.0],
             col_drag: None,
+            sort_col: 0,
+            sort_desc: false,
             scroll_x: 0.0,
             options_w: 300.0,
             split_drag: false,
@@ -133,6 +140,8 @@ impl Default for FileDialog {
             split_rect: None,
             #[cfg(test)]
             sep_rects: [None; 4],
+            #[cfg(test)]
+            head_rects: [None; 4],
         }
     }
 }
@@ -140,6 +149,24 @@ impl Default for FileDialog {
 fn is_image_path(path: &std::path::Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "tga" | "bmp" | "tif" | "tiff" | "gif" | "webp")
+}
+
+/// Folders stay on top; each group follows the chosen column, ties broken by name.
+fn sort_items(items: &mut [Item], col: usize, desc: bool) {
+    let key = |a: &Item, b: &Item| {
+        let primary = match col {
+            1 => a.size.unwrap_or(0).cmp(&b.size.unwrap_or(0)),
+            2 => type_label(a).to_lowercase().cmp(&type_label(b).to_lowercase()),
+            3 => a.modified.cmp(&b.modified),
+            _ => std::cmp::Ordering::Equal,
+        };
+        primary.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    };
+    items.sort_by(|a, b| {
+        let af = matches!(a.target, Target::Folder(_));
+        let bf = matches!(b.target, Target::Folder(_));
+        bf.cmp(&af).then_with(|| if desc { key(b, a) } else { key(a, b) })
+    });
 }
 
 impl FileDialog {
@@ -242,7 +269,7 @@ impl FileDialog {
     fn items(&mut self, ctx: &egui::Context) -> Vec<Item> {
         let mode = self.mode();
         let exts = self.filter_exts();
-        match &self.place {
+        let mut out: Vec<Item> = match &self.place {
             Place::Drives => drives()
                 .into_iter()
                 .map(|d| Item { name: d.display().to_string(), target: Target::Folder(Loc::Dir(d)), size: None, modified: None, created: None })
@@ -251,7 +278,7 @@ impl FileDialog {
                 let dir = dir.clone();
                 self.browser.poll_dirs(ctx);
                 let items = self.browser.list_dir(&dir);
-                let mut out: Vec<Item> = items
+                items
                     .iter()
                     .filter(|i| match &i.target {
                         Target::Folder(_) => true,
@@ -262,15 +289,11 @@ impl FileDialog {
                         _ => false,
                     })
                     .cloned()
-                    .collect();
-                out.sort_by(|a, b| {
-                    let af = matches!(a.target, Target::Folder(_));
-                    let bf = matches!(b.target, Target::Folder(_));
-                    bf.cmp(&af).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                });
-                out
+                    .collect()
             }
-        }
+        };
+        sort_items(&mut out, self.sort_col, self.sort_desc);
+        out
     }
 
     fn is_pending(&self) -> bool {
@@ -434,9 +457,39 @@ impl FileDialog {
                 pos2(x.max(header.min.x), header.min.y),
                 pos2((x + cols[i]).min(header.max.x), header.max.y),
             );
-            if clip.width() > 2.0 {
-                let tx = x + if i == 0 { 4.0 } else { 8.0 };
-                hp.with_clip_rect(clip).text(pos2(tx, header.center().y), Align2::LEFT_CENTER, *label, font.clone(), theme::TEXT_DIM);
+            if clip.width() <= 2.0 {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.head_rects[i] = Some(clip);
+            }
+            let resp = ui.interact(clip, egui::Id::new(("fd_col_sort", i)), Sense::click());
+            if resp.clicked() {
+                if self.sort_col == i {
+                    self.sort_desc = !self.sort_desc;
+                } else {
+                    self.sort_col = i;
+                    self.sort_desc = false;
+                }
+            }
+            let active = self.sort_col == i;
+            let color = if active || resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
+            let tx = x + if i == 0 { 4.0 } else { 8.0 };
+            let cp = hp.with_clip_rect(clip);
+            let galley = cp.layout_no_wrap((*label).to_string(), font.clone(), color);
+            let text_w = galley.size().x;
+            cp.galley(pos2(tx, header.center().y - galley.size().y * 0.5), galley, color);
+            if active {
+                let cx = tx + text_w + 8.0;
+                let cy = header.center().y;
+                let r = 3.0;
+                let pts = if self.sort_desc {
+                    vec![pos2(cx - r, cy - r * 0.8), pos2(cx + r, cy - r * 0.8), pos2(cx, cy + r * 0.8)]
+                } else {
+                    vec![pos2(cx - r, cy + r * 0.8), pos2(cx + r, cy + r * 0.8), pos2(cx, cy - r * 0.8)]
+                };
+                cp.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
             }
         }
         for i in 0..4 {
@@ -1031,6 +1084,68 @@ mod tests {
         }
         assert!(d.col_widths[0] > before + 20.0, "name column did not grow: before={before} after={}", d.col_widths[0]);
         frame(&ctx, &mut d, &project, vec![press(p + vec2(40.0, 0.0), false)], 0.95);
+    }
+
+    #[test]
+    fn file_list_sorts_by_each_column() {
+        use std::time::{Duration, SystemTime};
+        let dir = |n: &str| Item { name: n.into(), target: Target::Folder(Loc::Dir(n.into())), size: None, modified: None, created: None };
+        let file = |n: &str, size: u64, secs: u64| Item {
+            name: n.into(),
+            target: Target::File(PathBuf::from(n)),
+            size: Some(size),
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+            created: None,
+        };
+        let names = |v: &[Item]| v.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        let mut v = vec![file("b.png", 300, 10), dir("zdir"), file("a.jpg", 100, 30), dir("adir"), file("c.obj", 200, 20)];
+        sort_items(&mut v, 0, false);
+        assert_eq!(names(&v), ["adir", "zdir", "a.jpg", "b.png", "c.obj"]);
+        sort_items(&mut v, 0, true);
+        assert_eq!(names(&v), ["zdir", "adir", "c.obj", "b.png", "a.jpg"]);
+        sort_items(&mut v, 1, false);
+        assert_eq!(names(&v), ["adir", "zdir", "a.jpg", "c.obj", "b.png"]);
+        sort_items(&mut v, 1, true);
+        assert_eq!(names(&v), ["zdir", "adir", "b.png", "c.obj", "a.jpg"]);
+        sort_items(&mut v, 2, false);
+        assert_eq!(names(&v), ["adir", "zdir", "a.jpg", "c.obj", "b.png"]);
+        sort_items(&mut v, 3, false);
+        assert_eq!(names(&v), ["adir", "zdir", "b.png", "c.obj", "a.jpg"]);
+        sort_items(&mut v, 3, true);
+        assert_eq!(names(&v), ["zdir", "adir", "a.jpg", "c.obj", "b.png"]);
+    }
+
+    fn click_at(ctx: &egui::Context, d: &mut FileDialog, project: &ProjectInfo, p: egui::Pos2, t: f64) {
+        frame(ctx, d, project, vec![egui::Event::PointerMoved(p)], t);
+        let button = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(ctx, d, project, vec![button(true)], t + 0.05);
+        frame(ctx, d, project, vec![button(false)], t + 0.10);
+    }
+
+    #[test]
+    fn header_click_changes_sort_column_and_direction() {
+        let ctx = egui::Context::default();
+        let project = ProjectInfo { name: "default".into(), folders: vec![] };
+        let mut d = FileDialog::default();
+        d.request(FileSpec {
+            title: "Open",
+            confirm: "Open",
+            mode: FileMode::Open,
+            filters: vec![FileFilter { label: "All Files", exts: &[] }],
+            start_dir: std::env::temp_dir(),
+            file_name: String::new(),
+            on_pick: Box::new(|_, _| {}),
+        });
+        frame(&ctx, &mut d, &project, vec![], 0.0);
+        assert_eq!((d.sort_col, d.sort_desc), (0, false));
+        let name = d.head_rects[0].expect("name header").center();
+        click_at(&ctx, &mut d, &project, name, 0.1);
+        assert_eq!((d.sort_col, d.sort_desc), (0, true));
+        let date = d.head_rects[3].expect("date header").center();
+        click_at(&ctx, &mut d, &project, date, 0.3);
+        assert_eq!((d.sort_col, d.sort_desc), (3, false));
+        click_at(&ctx, &mut d, &project, date, 0.5);
+        assert_eq!((d.sort_col, d.sort_desc), (3, true));
     }
 
     #[test]
