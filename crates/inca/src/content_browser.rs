@@ -2064,38 +2064,22 @@ impl CbState {
 }
 
 fn confirm_dialog(app: &mut IncaApp, ctx: &egui::Context) {
+    use crate::windows::{save_changes_prompt, SaveAnswer};
     let Some(item) = app.windows_state.cb.confirm_open.clone() else { return };
-    let mut answer = None;
-    egui::Modal::new(egui::Id::new("cb_confirm_open")).show(ctx, |ui| {
-        ui.set_width(340.0);
-        ui.label(RichText::new("Save changes to the current scene?").strong());
-        ui.label(format!("You are opening \"{}\".", item.name));
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("Save").clicked() {
-                answer = Some(0);
-            }
-            if ui.button("Don't Save").clicked() {
-                answer = Some(1);
-            }
-            if ui.button("Cancel").clicked() {
-                answer = Some(2);
-            }
-        });
-    });
-    match answer {
-        Some(0) => {
+    let detail = format!("You are opening \"{}\".", item.name);
+    match save_changes_prompt(ctx, "cb_confirm_open", "Open Scene", "Save changes to the current scene?", Some(&detail)) {
+        Some(SaveAnswer::Save) => {
             app.windows_state.cb.confirm_open = None;
             app.action("saveScene");
             if !app.s.modified {
                 open_now(app, &item);
             }
         }
-        Some(1) => {
+        Some(SaveAnswer::DontSave) => {
             app.windows_state.cb.confirm_open = None;
             open_now(app, &item);
         }
-        Some(_) => app.windows_state.cb.confirm_open = None,
+        Some(SaveAnswer::Cancel) => app.windows_state.cb.confirm_open = None,
         None => {}
     }
 }

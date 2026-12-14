@@ -15,6 +15,65 @@ pub(crate) enum RenameAction {
     Cancel,
 }
 
+/// Answer chosen in the shared save-changes prompt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveAnswer {
+    Save,
+    DontSave,
+    Cancel,
+}
+
+/// Centered Maya-style save prompt shared by Quit, New/Open and the Content Browser.
+/// Returns `None` while it is still open.
+pub(crate) fn save_changes_prompt(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    message: &str,
+    detail: Option<&str>,
+) -> Option<SaveAnswer> {
+    const BTN_W: f32 = 86.0;
+    const GAP: f32 = 10.0;
+    const CONTENT_W: f32 = 300.0;
+    let mut decided = None;
+    egui::Window::new(title)
+        .id(egui::Id::new(id))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        // Outer width = 300px content + default window frame margins (6px + 1px stroke each side).
+        .default_width(CONTENT_W + 14.0)
+        .show(ctx, |ui| {
+            ui.set_width(CONTENT_W);
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| {
+                ui.label(message);
+                if let Some(detail) = detail {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(detail).color(theme::TEXT_DIM));
+                }
+                ui.add_space(12.0);
+                let row_w = BTN_W * 3.0 + GAP * 2.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    let size = [BTN_W, 24.0];
+                    if ui.add_sized(size, egui::Button::new("Save")).clicked() {
+                        decided = Some(SaveAnswer::Save);
+                    }
+                    if ui.add_sized(size, egui::Button::new("Don't Save")).clicked() {
+                        decided = Some(SaveAnswer::DontSave);
+                    }
+                    if ui.add_sized(size, egui::Button::new("Cancel")).clicked() {
+                        decided = Some(SaveAnswer::Cancel);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        });
+    decided
+}
+
 /// Modal rename prompt: it stays above every window and blocks input to the rest of the UI,
 /// like Maya's rename dialogs.
 pub(crate) fn rename_prompt(ctx: &egui::Context, id: egui::Id, title: &str, name: &mut String, confirm: &str) -> Option<RenameAction> {
@@ -511,31 +570,8 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
         }
     }
     if app.panels.quit_confirm {
-        let mut decided = None;
-        egui::Window::new("Quit Inca").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.set_width(300.0);
-            ui.add_space(8.0);
-            ui.vertical_centered(|ui| {
-                ui.label("Save changes to the scene before quitting?");
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let btn = [86.0, 24.0];
-                    if ui.add_sized(btn, egui::Button::new("Save")).clicked() {
-                        decided = Some(1);
-                    }
-                    if ui.add_sized(btn, egui::Button::new("Don't Save")).clicked() {
-                        decided = Some(2);
-                    }
-                    if ui.add_sized(btn, egui::Button::new("Cancel")).clicked() {
-                        decided = Some(0);
-                    }
-                });
-            });
-            ui.add_space(8.0);
-        });
-        match decided {
-            Some(1) => {
+        match save_changes_prompt(ctx, "quit_confirm", "Quit Inca", "Save changes to the scene before quitting?", None) {
+            Some(SaveAnswer::Save) => {
                 app.panels.quit_confirm = false;
                 if app.s.file.is_some() {
                     app.action("saveScene");
@@ -545,11 +581,11 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
                     app.action("saveSceneAs");
                 }
             }
-            Some(2) => {
+            Some(SaveAnswer::DontSave) => {
                 app.panels.quit_confirm = false;
                 app.panels.quit = true;
             }
-            Some(_) => app.panels.quit_confirm = false,
+            Some(SaveAnswer::Cancel) => app.panels.quit_confirm = false,
             None => {}
         }
     }
@@ -653,33 +689,18 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
     }
     if !app.panels.pending_scene_save {
         if let Some(action) = app.panels.pending_scene.clone() {
-        let mut decided = None;
-        let detail = match &action {
-            crate::panels::PendingScene::New => "Creating a new scene will replace it.".to_string(),
-            crate::panels::PendingScene::Open(p) => format!(
-                "Opening \"{}\" will replace it.",
-                p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+        let (title, detail) = match &action {
+            crate::panels::PendingScene::New => ("New Scene", "Creating a new scene will replace it.".to_string()),
+            crate::panels::PendingScene::Open(p) => (
+                "Open Scene",
+                format!(
+                    "Opening \"{}\" will replace it.",
+                    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+                ),
             ),
         };
-        egui::Modal::new(egui::Id::new("scene_confirm")).show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.label(RichText::new("Save changes to the current scene?").strong());
-            ui.label(detail);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
-                    decided = Some(1);
-                }
-                if ui.button("Don't Save").clicked() {
-                    decided = Some(2);
-                }
-                if ui.button("Cancel").clicked() {
-                    decided = Some(0);
-                }
-            });
-        });
-        match decided {
-            Some(1) => {
+        match save_changes_prompt(ctx, "scene_confirm", title, "Save changes to the current scene?", Some(&detail)) {
+            Some(SaveAnswer::Save) => {
                 if app.s.file.is_some() {
                     app.action("saveScene");
                     if !app.s.modified {
@@ -691,11 +712,11 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
                     app.action("saveSceneAs");
                 }
             }
-            Some(2) => {
+            Some(SaveAnswer::DontSave) => {
                 app.panels.pending_scene = None;
                 perform_pending_scene(app, &action);
             }
-            Some(_) => app.panels.pending_scene = None,
+            Some(SaveAnswer::Cancel) => app.panels.pending_scene = None,
             None => {}
         }
     }
