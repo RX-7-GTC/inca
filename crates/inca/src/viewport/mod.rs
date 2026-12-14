@@ -1473,18 +1473,14 @@ pub(crate) fn locked_plane_metrics(p: &ImagePlaneShape, cam: &CamShape) -> Locke
 
 /// Attached planes default to visible through any camera; Display Only If Current
 /// restricts them to the camera they hang under. Free planes use their look-through camera.
-fn image_plane_visible(p: &ImagePlaneShape, parent: Option<&str>, active: &str) -> bool {
+fn image_plane_visible(p: &ImagePlaneShape, parent: Option<&str>, active_id: &str, active_name: &str) -> bool {
     if !p.display_only_if_current {
         return true;
     }
-    let gate = if p.locked_to_camera {
-        parent
-    } else if p.look_through_camera.is_empty() {
-        None
-    } else {
-        Some(p.look_through_camera.as_str())
-    };
-    gate.is_none() || gate == Some(active)
+    if p.locked_to_camera {
+        return parent.is_none_or(|id| id == active_id);
+    }
+    p.look_through_camera.is_empty() || p.look_through_camera == active_name
 }
 
 /// World-space outline of the image plane quad (four edges, eight vertices).
@@ -1506,6 +1502,7 @@ fn plane_frame_lines(model: Mat4, color: [f32; 4]) -> Vec<LineVertex> {
 
 fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>, show_frames: bool) -> Vec<DrawCmd> {
     let Some(cam_id) = cam else { return vec![] };
+    let active_name = s.name_of(cam_id);
     let mut out: Vec<(f32, DrawCmd)> = vec![];
     // plane id, current image key and its frameCache limit
     let mut frames: Vec<(String, String, i32)> = vec![];
@@ -1516,7 +1513,7 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>, sh
         let Shape::ImagePlane(p) = &n.shape else { continue };
         // Attached planes default to being visible through any camera; Display Only If
         // Current restricts them to the camera they hang under.
-        if !image_plane_visible(p, n.parent.as_deref(), cam_id) {
+        if !image_plane_visible(p, n.parent.as_deref(), cam_id, &active_name) {
             continue;
         }
         let squeeze = p.squeeze_correction.clamp(1e-3, 1e3);
@@ -4078,16 +4075,16 @@ mod tests {
     fn image_plane_display_only_if_current_follows_its_camera() {
         let mut p = inca_core::scene::ImagePlaneShape::default();
         p.display_only_if_current = true;
-        assert!(image_plane_visible(&p, Some("persp"), "persp"));
-        assert!(!image_plane_visible(&p, Some("persp"), "front"));
+        assert!(image_plane_visible(&p, Some("d3"), "d3", "persp"));
+        assert!(!image_plane_visible(&p, Some("d3"), "d4", "front"));
         p.display_only_if_current = false;
-        assert!(image_plane_visible(&p, Some("persp"), "front"));
-        assert!(image_plane_visible(&p, None, "front"));
+        assert!(image_plane_visible(&p, Some("d3"), "d4", "front"));
+        assert!(image_plane_visible(&p, None, "d4", "front"));
         p.display_only_if_current = true;
         p.locked_to_camera = false;
         p.look_through_camera = "front".into();
-        assert!(!image_plane_visible(&p, None, "persp"));
-        assert!(image_plane_visible(&p, None, "front"));
+        assert!(!image_plane_visible(&p, None, "d3", "persp"));
+        assert!(image_plane_visible(&p, None, "d4", "front"));
     }
 
     #[test]

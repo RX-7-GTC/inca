@@ -8696,161 +8696,237 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
             let mut plane = orig.clone();
             let mut remove = false;
             let mut detach = false;
-            if theme::fold(ui, "Image Plane") {
-                let types = ["Image File", "Texture", "Movie"];
-                ui.horizontal(|ui| {
-                    ui.label("Type");
+            const LABEL_W: f32 = 120.0;
+            let has_camera_parent = app.s.node(id).and_then(|n| n.parent.clone()).and_then(|pid| app.s.node(&pid)).is_some_and(|n| matches!(&n.shape, Shape::Camera(_)));
+            let cameras: Vec<String> = if plane.display_only_if_current && !plane.locked_to_camera {
+                app.s.nodes.values().filter(|n| matches!(&n.shape, Shape::Camera(_))).map(|n| n.name.clone()).collect()
+            } else {
+                vec![]
+            };
+            if theme::fold(ui, "Image Plane Attributes") {
+                let mut replace_image = false;
+                let mut replace_movie = false;
+                egui::Grid::new(("ip_ae_main", id)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Display").truncate());
+                    ui.vertical(|ui| {
+                        ui.radio_value(&mut plane.display_only_if_current, true, "Looking through camera");
+                        ui.radio_value(&mut plane.display_only_if_current, false, "In all views");
+                    });
+                    ui.end_row();
+                    if plane.display_only_if_current && !plane.locked_to_camera {
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new("Look Through").truncate());
+                        let current = if plane.look_through_camera.is_empty() { "(none)".to_string() } else { plane.look_through_camera.clone() };
+                        egui::ComboBox::from_id_salt("ipLookThrough").selected_text(current).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut plane.look_through_camera, String::new(), "(none)");
+                            for name in &cameras {
+                                ui.selectable_value(&mut plane.look_through_camera, name.clone(), name);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    let modes = ["None", "Outline", "RGB", "RGBA", "Luminance", "Alpha"];
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Display Mode").truncate());
+                    egui::ComboBox::from_id_salt("ipDisplayMode").selected_text(modes[(plane.display_mode as usize).min(5)]).show_ui(ui, |ui| {
+                        for (i, m) in modes.iter().enumerate() {
+                            ui.selectable_value(&mut plane.display_mode, i as u8, *m);
+                        }
+                    });
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Color Gain").truncate());
+                    ui.horizontal(|ui| {
+                        for c in &mut plane.color_gain {
+                            ui.add_sized([48.0, 18.0], egui::DragValue::new(c).speed(0.01).range(0.0..=1.0e6));
+                        }
+                    });
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Color Offset").truncate());
+                    ui.horizontal(|ui| {
+                        for c in &mut plane.color_offset {
+                            ui.add_sized([48.0, 18.0], egui::DragValue::new(c).speed(0.01).range(-1.0e6..=1.0e6));
+                        }
+                    });
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Alpha Gain").truncate());
+                    ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.alpha_gain).speed(0.01).range(0.0..=1.0e6));
+                    ui.end_row();
+                });
+                ui.separator();
+                egui::Grid::new(("ip_ae_source", id)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    let types = ["Image File", "Texture", "Movie"];
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Type").truncate());
                     egui::ComboBox::from_id_salt("ipType").selected_text(types[(plane.ty as usize).min(2)]).show_ui(ui, |ui| {
                         for (i, t) in types.iter().enumerate() {
                             ui.selectable_value(&mut plane.ty, i as u8, *t);
                         }
                     });
-                });
-                if plane.ty == 0 {
-                    ui.label(if plane.image_name.is_empty() { "No image".to_string() } else { plane.image_name.clone() });
-                    if ui.button("Import / Replace Image...").clicked() {
-                        crate::vp_ui::replace_image_plane_image(app, id.to_string());
-                        return;
-                    }
-                } else if plane.ty == 1 {
-                    let textures = app.s.textures();
-                    let current = textures.iter().find(|t| t.name == plane.source_texture || t.id == plane.source_texture).map(|t| t.name.clone()).unwrap_or_else(|| "(none)".into());
-                    ui.horizontal(|ui| {
-                        ui.label("Source Texture");
-                        egui::ComboBox::from_id_salt("ipSourceTexture").selected_text(current).show_ui(ui, |ui| {
-                            for t in &textures {
-                                ui.selectable_value(&mut plane.source_texture, t.name.clone(), &t.name);
-                            }
-                        });
-                    });
-                    if !textures.iter().any(|t| t.name == plane.source_texture || t.id == plane.source_texture) {
-                        ui.label(RichText::new("No texture selected").color(theme::TEXT_DIM));
-                    }
-                } else {
-                    ui.label(if plane.image_name.is_empty() { "No movie".to_string() } else { plane.image_name.clone() });
-                    if ui.button("Import / Replace Movie...").clicked() {
-                        crate::vp_ui::replace_image_plane_movie(app, id.to_string());
-                        return;
-                    }
-                    if let Err(e) = inca_core::movie::ffmpeg_status() {
-                        ui.label(RichText::new(e).color(theme::KEY));
-                    }
-                }
-                if ui.button("Remove Image Plane").clicked() {
-                    remove = true;
-                }
-                let modes = ["None", "Outline", "RGB", "RGBA", "Luminance", "Alpha"];
-                egui::ComboBox::from_id_salt("ipDisplayMode").selected_text(modes[(plane.display_mode as usize).min(5)]).show_ui(ui, |ui| {
-                    for (i, m) in modes.iter().enumerate() {
-                        ui.selectable_value(&mut plane.display_mode, i as u8, *m);
-                    }
-                });
-                ui.checkbox(&mut plane.frame_visibility, "Frame Visibility");
-                let fits = ["Fill", "Best", "Horizontal", "Vertical", "To Size"];
-                egui::ComboBox::from_id_salt("ipFit").selected_text(fits[(plane.fit as usize).min(4)]).show_ui(ui, |ui| {
-                    for (i, f) in fits.iter().enumerate() {
-                        ui.selectable_value(&mut plane.fit, i as u8, *f);
-                    }
-                });
-                let filters = ["Nearest (Unfiltered)", "Bilinear", "Mipmap Nearest", "Mipmap Linear", "Mipmap Bilinear", "MipMap Trilinear"];
-                ui.horizontal(|ui| {
-                    ui.label("Texture Filter");
+                    ui.end_row();
+                    let filters = ["Nearest (Unfiltered)", "Bilinear", "Mipmap Nearest", "Mipmap Linear", "Mipmap Bilinear", "MipMap Trilinear"];
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Texture Filter").truncate());
                     egui::ComboBox::from_id_salt("ipTextureFilter").selected_text(filters[(plane.texture_filter as usize).min(5)]).show_ui(ui, |ui| {
                         for (i, f) in filters.iter().enumerate() {
                             ui.selectable_value(&mut plane.texture_filter, i as u8, *f);
                         }
                     });
-                });
-                ui.checkbox(&mut plane.maintain_ratio, "Maintain Ratio");
-                ui.checkbox(&mut plane.locked_to_camera, "Locked To Camera");
-                let has_camera_parent = app.s.node(id).and_then(|n| n.parent.clone()).and_then(|pid| app.s.node(&pid)).is_some_and(|n| matches!(&n.shape, Shape::Camera(_)));
-                if has_camera_parent && ui.button("Detach from Camera").clicked() {
-                    detach = true;
-                }
-                if !plane.locked_to_camera {
-                    let cameras: Vec<String> = app.s.nodes.values().filter(|n| matches!(&n.shape, Shape::Camera(_))).map(|n| n.name.clone()).collect();
-                    ui.horizontal(|ui| {
-                        ui.label("Look Through Camera");
-                        let current = if plane.look_through_camera.is_empty() { "(none)".to_string() } else { plane.look_through_camera.clone() };
-                        egui::ComboBox::from_id_salt("ipLookThrough").selected_text(current).show_ui(ui, |ui| {
-                            for name in &cameras {
-                                ui.selectable_value(&mut plane.look_through_camera, name.clone(), name);
+                    ui.end_row();
+                    if plane.ty == 1 {
+                        let textures = app.s.textures();
+                        let current = textures.iter().find(|t| t.name == plane.source_texture || t.id == plane.source_texture).map(|t| t.name.clone()).unwrap_or_else(|| "(none)".into());
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new("Texture").truncate());
+                        egui::ComboBox::from_id_salt("ipSourceTexture").selected_text(current).show_ui(ui, |ui| {
+                            for t in &textures {
+                                ui.selectable_value(&mut plane.source_texture, t.name.clone(), &t.name);
                             }
                         });
-                    });
-                }
-                ui.checkbox(&mut plane.display_only_if_current, "Display Only If Current");
-                for (label, value, speed, range) in [
-                    ("Depth", &mut plane.depth, 1.0, 0.001..=1.0e9),
-                    ("Size X", &mut plane.size_x, 0.01, 0.001..=1.0e6),
-                    ("Size Y", &mut plane.size_y, 0.01, 0.001..=1.0e6),
-                    ("Offset X", &mut plane.offset_x, 0.01, -1.0e6..=1.0e6),
-                    ("Offset Y", &mut plane.offset_y, 0.01, -1.0e6..=1.0e6),
-                    ("Rotate", &mut plane.rotate, 0.1, -3600.0..=3600.0),
-                    ("Alpha Gain", &mut plane.alpha_gain, 0.01, 0.0..=1.0e6),
-                    ("Width", &mut plane.width, 0.01, 0.001..=1.0e6),
-                    ("Height", &mut plane.height, 0.01, 0.001..=1.0e6),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        ui.add(egui::DragValue::new(value).speed(speed).range(range));
-                    });
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Image Center");
-                    ui.add(egui::DragValue::new(&mut plane.image_center_x).speed(0.1));
-                    ui.add(egui::DragValue::new(&mut plane.image_center_y).speed(0.1));
-                    ui.add(egui::DragValue::new(&mut plane.image_center_z).speed(0.1));
-                });
-                if plane.ty == 0 || plane.ty == 2 {
-                    if plane.ty == 0 {
-                        ui.checkbox(&mut plane.use_frame_extension, "Use Frame Extension");
-                    }
-                    if plane.ty == 2 || plane.use_frame_extension {
+                        ui.end_row();
+                    } else {
+                        let movie = plane.ty == 2;
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new("Image Name").truncate());
                         ui.horizontal(|ui| {
-                            ui.label(if plane.ty == 2 { "Frame Number" } else { "Frame Extension" });
-                            ui.add(egui::DragValue::new(&mut plane.frame_extension).speed(1.0));
-                            ui.label("Offset");
-                            ui.add(egui::DragValue::new(&mut plane.frame_offset).speed(1.0));
+                            ui.add(egui::TextEdit::singleline(&mut plane.image_name).desired_width(180.0).hint_text(if movie { "No movie" } else { "No image" }));
+                            if ui.small_button("...").on_hover_text(if movie { "Import / Replace Movie..." } else { "Import / Replace Image..." }).clicked() {
+                                if movie {
+                                    replace_movie = true;
+                                } else {
+                                    replace_image = true;
+                                }
+                            }
                         });
-                        if plane.ty == 2 {
-                            ui.horizontal(|ui| {
-                                ui.label("Frame In");
-                                ui.add(egui::DragValue::new(&mut plane.frame_in).range(-1..=i32::MAX));
-                                ui.label("Out");
-                                ui.add(egui::DragValue::new(&mut plane.frame_out).range(-1..=i32::MAX));
-                            });
+                        ui.end_row();
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new("Use Image Sequence").truncate());
+                        if movie {
+                            let mut on = true;
+                            ui.add_enabled(false, egui::Checkbox::new(&mut on, ""));
+                        } else {
+                            ui.checkbox(&mut plane.use_frame_extension, "");
                         }
-                        ui.horizontal(|ui| {
-                            ui.label("Frame Cache");
-                            ui.add(egui::DragValue::new(&mut plane.frame_cache).range(1..=9999));
-                        });
+                        ui.end_row();
+                        let frames_on = movie || plane.use_frame_extension;
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new("Image Number").truncate());
+                        ui.add_enabled_ui(frames_on, |ui| ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.frame_extension).speed(1.0)));
+                        ui.end_row();
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new("Frame Offset").truncate());
+                        ui.add_enabled_ui(frames_on, |ui| ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.frame_offset).speed(1.0)));
+                        ui.end_row();
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new("Frame In").truncate());
+                        ui.add_enabled_ui(frames_on, |ui| ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.frame_in).range(-1..=i32::MAX)));
+                        ui.end_row();
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new("Frame Out").truncate());
+                        ui.add_enabled_ui(frames_on, |ui| ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.frame_out).range(-1..=i32::MAX)));
+                        ui.end_row();
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new("Frame Cache").truncate());
+                        ui.add_enabled_ui(frames_on, |ui| ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.frame_cache).range(1..=9999)));
+                        ui.end_row();
+                    }
+                });
+                if plane.ty == 1 && !app.s.textures().iter().any(|t| t.name == plane.source_texture || t.id == plane.source_texture) {
+                    ui.label(RichText::new("No texture selected").color(theme::TEXT_DIM));
+                }
+                if plane.ty == 2 {
+                    if let Err(e) = inca_core::movie::ffmpeg_status() {
+                        ui.label(RichText::new(e).color(theme::KEY));
                     }
                 }
-                ui.horizontal(|ui| {
-                    ui.label("Color Gain");
-                    for c in &mut plane.color_gain {
-                        ui.add(egui::DragValue::new(c).speed(0.01).range(0.0..=1.0e6));
+                if replace_image {
+                    crate::vp_ui::replace_image_plane_image(app, id.to_string());
+                    return;
+                }
+                if replace_movie {
+                    crate::vp_ui::replace_image_plane_movie(app, id.to_string());
+                    return;
+                }
+                ui.separator();
+                if ui.button("Remove Image Plane").clicked() {
+                    remove = true;
+                }
+            }
+            if theme::fold(ui, "Placement") {
+                egui::Grid::new(("ip_ae_placement", id)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Locked To Camera").truncate());
+                    ui.checkbox(&mut plane.locked_to_camera, "");
+                    ui.end_row();
+                    if has_camera_parent {
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new(""));
+                        if ui.button("Detach from Camera").clicked() {
+                            detach = true;
+                        }
+                        ui.end_row();
                     }
+                    let locked = plane.locked_to_camera;
+                    let fits = ["Fill", "Best", "Horizontal", "Vertical", "To Size"];
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Fit").truncate());
+                    egui::ComboBox::from_id_salt("ipFit").selected_text(fits[(plane.fit as usize).min(4)]).show_ui(ui, |ui| {
+                        for (i, f) in fits.iter().enumerate() {
+                            ui.selectable_value(&mut plane.fit, i as u8, *f);
+                        }
+                    });
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Size").truncate());
+                    ui.add_enabled_ui(locked, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([72.0, 18.0], egui::DragValue::new(&mut plane.size_x).speed(0.01).range(0.001..=1.0e6));
+                            ui.add_sized([72.0, 18.0], egui::DragValue::new(&mut plane.size_y).speed(0.01).range(0.001..=1.0e6));
+                        });
+                    });
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Squeeze Correction").truncate());
+                    ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.squeeze_correction).speed(0.01).range(0.001..=1000.0));
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Offset").truncate());
+                    ui.add_enabled_ui(locked, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([72.0, 18.0], egui::DragValue::new(&mut plane.offset_x).speed(0.01).range(-1.0e6..=1.0e6));
+                            ui.add_sized([72.0, 18.0], egui::DragValue::new(&mut plane.offset_y).speed(0.01).range(-1.0e6..=1.0e6));
+                        });
+                    });
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Depth").truncate());
+                    ui.add_enabled_ui(locked, |ui| ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.depth).speed(1.0).range(0.001..=1.0e9)));
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Rotate").truncate());
+                    ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.rotate).speed(0.1).range(-3600.0..=3600.0));
+                    ui.end_row();
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Color Offset");
-                    for c in &mut plane.color_offset {
-                        ui.add(egui::DragValue::new(c).speed(0.01).range(-1.0e6..=1.0e6));
-                    }
+            }
+            if theme::fold(ui, "Placement Extras") {
+                egui::Grid::new(("ip_ae_extras", id)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Coverage").truncate());
+                    ui.horizontal(|ui| {
+                        ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.coverage[0]).range(0..=100_000));
+                        ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.coverage[1]).range(0..=100_000));
+                    });
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Coverage Origin").truncate());
+                    ui.horizontal(|ui| {
+                        ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.coverage_origin[0]).range(0..=100_000));
+                        ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.coverage_origin[1]).range(0..=100_000));
+                    });
+                    ui.end_row();
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Coverage");
-                    ui.add(egui::DragValue::new(&mut plane.coverage[0]).range(0..=100_000));
-                    ui.add(egui::DragValue::new(&mut plane.coverage[1]).range(0..=100_000));
-                    ui.label("Origin");
-                    ui.add(egui::DragValue::new(&mut plane.coverage_origin[0]).range(0..=100_000));
-                    ui.add(egui::DragValue::new(&mut plane.coverage_origin[1]).range(0..=100_000));
+                ui.separator();
+                let free = !plane.locked_to_camera;
+                egui::Grid::new(("ip_ae_extras_free", id)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Image Center").truncate());
+                    ui.add_enabled_ui(free, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([48.0, 18.0], egui::DragValue::new(&mut plane.image_center_x).speed(0.1));
+                            ui.add_sized([48.0, 18.0], egui::DragValue::new(&mut plane.image_center_y).speed(0.1));
+                            ui.add_sized([48.0, 18.0], egui::DragValue::new(&mut plane.image_center_z).speed(0.1));
+                        });
+                    });
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Width").truncate());
+                    ui.add_enabled_ui(free, |ui| ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.width).speed(0.01).range(0.001..=1.0e6)));
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Height").truncate());
+                    ui.add_enabled_ui(free, |ui| ui.add_sized([64.0, 18.0], egui::DragValue::new(&mut plane.height).speed(0.01).range(0.001..=1.0e6)));
+                    ui.end_row();
+                    ui.add_sized([LABEL_W, 18.0], egui::Label::new("Maintain Ratio").truncate());
+                    ui.checkbox(&mut plane.maintain_ratio, "");
+                    ui.end_row();
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Squeeze Correction");
-                    ui.add(egui::DragValue::new(&mut plane.squeeze_correction).speed(0.01).range(0.001..=1000.0));
-                });
+            }
+            if theme::fold(ui, "Object Display") {
+                ui.checkbox(&mut plane.frame_visibility, "Frame Visibility");
             }
             if remove {
                 app.s.checkpoint("remove image plane");
