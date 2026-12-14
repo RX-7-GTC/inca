@@ -16,6 +16,11 @@ pub trait Host {
     fn ui(&mut self, _s: &mut Scene, _cmd: &str, _args: &[Val]) -> Option<Result<Val, String>> {
         None
     }
+    /// Run Python source for MEL's `python` command, on this interpreter and scene, so the
+    /// Python can call back into the same MEL. Hosts without Python return None.
+    fn python(&mut self, _i: &mut crate::mel::Interp, _s: &mut Scene, _src: &str) -> Option<Result<Val, String>> {
+        None
+    }
 }
 pub struct NoHost;
 impl Host for NoHost {}
@@ -28,18 +33,25 @@ pub struct Args {
 
 impl Args {
     pub fn parse(raw: &[Val], arity: &[(&str, usize)]) -> Args {
+        let is_flag = |v: &Val| matches!(v, Val::Str(s) if s.len() > 1 && s.starts_with('-') && s[1..].starts_with(|c: char| c.is_ascii_alphabetic()));
         let mut pos = vec![];
-        let mut flags = vec![];
+        let mut flags: Vec<(String, Vec<Val>)> = vec![];
         let mut i = 0;
         while i < raw.len() {
-            let is_flag = matches!(&raw[i], Val::Str(s) if s.len() > 1 && s.starts_with('-') && s[1..].starts_with(|c: char| c.is_ascii_alphabetic()));
-            if is_flag {
+            if is_flag(&raw[i]) {
                 let f = raw[i].str()[1..].to_string();
                 let n = arity.iter().find(|(k, _)| k.split('|').any(|x| x == f)).map(|x| x.1);
+                // In query mode a flag names the value to return and takes none, as in Maya:
+                // `xform -q -t -ws` must not read `-ws` as the first value of `-t`.
+                let query = flags.iter().any(|(k, _)| k == "q" || k == "query");
+                let n = match n {
+                    Some(_) if query && raw.get(i + 1).is_none_or(is_flag) => Some(0),
+                    n => n,
+                };
                 let n = n.unwrap_or_else(|| {
                     // unknown flag: take one value unless the next item is another flag
                     match raw.get(i + 1) {
-                        Some(Val::Str(s)) if s.starts_with('-') && s.len() > 1 && s[1..].starts_with(|c: char| c.is_ascii_alphabetic()) => 0,
+                        Some(v) if is_flag(v) => 0,
                         None => 0,
                         _ => 1,
                     }
@@ -1941,7 +1953,8 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
             }
             Ok(Val::Str(String::new()))
         }
-        "python" => Err("Python is not available in Inca. Use the Rhai tab of the Script Editor for scripting beyond MEL.".into()),
+        // a host with Python claims `python` in Interp::call before it gets here
+        "python" => Err("Python is not available in this build of Inca. Use the Rhai tab of the Script Editor for scripting beyond MEL.".into()),
         "echo" => {
             let m: Vec<String> = a.pos.iter().map(|v| v.str()).collect();
             s.msg(MsgKind::Result, m.join(" "));
