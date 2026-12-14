@@ -108,6 +108,8 @@ crates/inca/               the application (eframe/egui + wgpu)
 
 [FEATURES.md](../FEATURES.md) lists what works; [PARITY.md](PARITY.md) is the checklist that took the
 Rust app to feature parity with Electron 0.1.12, including the re-check of every closed GitHub issue.
+Planned work: Maya 2020 Cached Playback for image planes — research and implementation guide in
+[CACHED_PLAYBACK.md](CACHED_PLAYBACK.md).
 
 ## Build, run, test
 
