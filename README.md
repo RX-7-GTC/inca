@@ -16,7 +16,8 @@ is an undocumented format Inca can't read: in Maya, save the scene as Maya ASCII
 ## Contributing
 
 Write an issue on the [GitHub issues page](https://github.com/v3ai/inca/issues). Pull requests are welcome;
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the code is organised.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the code is organised, and
+[docs/NODES.md](docs/NODES.md) lists the Maya node types Inca implements and how close each one is.
 
 ## Download and run
 
