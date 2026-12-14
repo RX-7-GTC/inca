@@ -1,9 +1,17 @@
 *.log
-vendor/
+vendor/*
+!vendor/transform-gizmo/
+!vendor/transform-gizmo/**
+!vendor/egui/
+!vendor/egui/**
 .claude/
 *.pdf
 inca-outreach-plan.md
 outreach/
+
+# Affinity Designer icon sources (cursors keep only the exported SVG)
+crates/inca/assets/*.af
+crates/inca/assets/*~lock~
 
 # Rust
 /target/

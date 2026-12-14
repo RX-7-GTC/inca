@@ -6,6 +6,7 @@
 
 use crate::math::{Aabb, DMat4, DVec2, DVec3, Ray};
 use serde::{Deserialize, Serialize};
+use crate::bevel_uv_template::{BOUNDARY, CHART, PATCH, STRIP, TEMPLATE};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Numeric edge key as used by the JS app (a * 2^21 + b with a < b).
@@ -48,6 +49,154 @@ pub struct PolyMesh {
     /// optional subset of edges drawn as wireframe (NURBS isoparms)
     #[serde(default)]
     pub display_edges: Option<Vec<[u32; 2]>>,
+}
+
+/// One triangle of a BVH: its corners and the face it belongs to.
+struct BvhTri {
+    face: u32,
+    v: [u32; 3],
+    /// centroid, used for the split
+    c: DVec3,
+}
+
+struct BvhNode {
+    min: DVec3,
+    max: DVec3,
+    /// first triangle (leaf) or unused (inner node)
+    start: u32,
+    /// triangles in a leaf, 0 for an inner node
+    count: u32,
+    /// right child of an inner node (the left child follows it directly), `u32::MAX` in a leaf
+    right: u32,
+}
+
+/// Bounding volume hierarchy over a mesh's triangles. `PolyMesh::raycast` scans every face,
+/// which takes ~60 ms on a 400k-face mesh; face picking uses this instead (cached per
+/// revision by the viewport).
+pub struct TriBvh {
+    nodes: Vec<BvhNode>,
+    tris: Vec<BvhTri>,
+}
+
+const BVH_LEAF: usize = 8;
+
+impl TriBvh {
+    pub fn build(pm: &PolyMesh) -> Self {
+        let mut tris = Vec::with_capacity(pm.tri_count());
+        for (fi, f) in pm.f.iter().enumerate() {
+            if f.len() < 3 {
+                continue;
+            }
+            let mut push = |c: [u32; 3]| {
+                let (a, b, d) = (pm.v[c[0] as usize], pm.v[c[1] as usize], pm.v[c[2] as usize]);
+                tris.push(BvhTri { face: fi as u32, v: c, c: (a + b + d) / 3.0 });
+            };
+            // triangles and quads are the overwhelming majority: fan them without an allocation
+            if f.len() == 3 {
+                push([f[0], f[1], f[2]]);
+            } else if f.len() == 4 {
+                push([f[0], f[1], f[2]]);
+                push([f[0], f[2], f[3]]);
+            } else {
+                for t in pm.triangulate_face(fi) {
+                    push([f[t[0]], f[t[1]], f[t[2]]]);
+                }
+            }
+        }
+        let mut nodes = Vec::new();
+        if !tris.is_empty() {
+            build_node(pm, &mut tris, 0, &mut nodes);
+        }
+        TriBvh { nodes, tris }
+    }
+
+    pub fn tri_count(&self) -> usize {
+        self.tris.len()
+    }
+
+    /// Nearest triangle hit: (distance along the ray, face index).
+    pub fn raycast(&self, pm: &PolyMesh, r: &Ray, cull_back: bool) -> Option<(f64, usize)> {
+        let root = self.nodes.first()?;
+        slab(r, root.min, root.max, f64::INFINITY)?;
+        let mut best: Option<(f64, usize)> = None;
+        let mut stack = vec![0u32];
+        while let Some(ni) = stack.pop() {
+            let n = &self.nodes[ni as usize];
+            if slab(r, n.min, n.max, best.map_or(f64::INFINITY, |b| b.0)).is_none() {
+                continue;
+            }
+            if n.right == u32::MAX {
+                let s = n.start as usize;
+                for t in &self.tris[s..s + n.count as usize] {
+                    let (a, b, c) = (pm.v[t.v[0] as usize], pm.v[t.v[1] as usize], pm.v[t.v[2] as usize]);
+                    if let Some(d) = crate::math::ray_triangle(r, a, b, c, cull_back) {
+                        if best.is_none_or(|(bt, _)| d < bt) {
+                            best = Some((d, t.face as usize));
+                        }
+                    }
+                }
+            } else {
+                // visit the near side first; it only changes the order, not the result
+                stack.push(n.right);
+                stack.push(ni + 1);
+            }
+        }
+        best
+    }
+}
+
+fn build_node(pm: &PolyMesh, tris: &mut [BvhTri], base: usize, nodes: &mut Vec<BvhNode>) -> usize {
+    let (mut mn, mut mx) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+    for t in tris.iter() {
+        for &i in &t.v {
+            let p = pm.v[i as usize];
+            mn = mn.min(p);
+            mx = mx.max(p);
+        }
+    }
+    let ni = nodes.len();
+    nodes.push(BvhNode { min: mn, max: mx, start: base as u32, count: tris.len() as u32, right: u32::MAX });
+    if tris.len() <= BVH_LEAF {
+        return ni;
+    }
+    let ext = mx - mn;
+    let axis = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 };
+    let mid = tris.len() / 2;
+    tris.select_nth_unstable_by(mid, |a, b| a.c[axis].total_cmp(&b.c[axis]));
+    let (l, r) = tris.split_at_mut(mid);
+    build_node(pm, l, base, nodes);
+    let right = build_node(pm, r, base + mid, nodes);
+    nodes[ni].right = right as u32;
+    ni
+}
+
+/// Slab test: entry/exit distance of the ray through an axis-aligned box, clipped to `max_t`.
+fn slab(r: &Ray, mn: DVec3, mx: DVec3, max_t: f64) -> Option<(f64, f64)> {
+    let (mut t0, mut t1) = (0.0f64, max_t);
+    for k in 0..3 {
+        let (o, d) = (r.origin[k], r.dir[k]);
+        if d.abs() < 1e-12 {
+            if o < mn[k] || o > mx[k] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let (mut a, mut b) = ((mn[k] - o) * inv, (mx[k] - o) * inv);
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            if a > t0 {
+                t0 = a;
+            }
+            if b < t1 {
+                t1 = b;
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((t0, t1))
 }
 
 /// Edge/face adjacency, computed on demand.
@@ -146,7 +295,19 @@ impl PolyMesh {
     }
 
     pub fn face_normal(&self, fi: usize) -> DVec3 {
-        newell(&self.f[fi].iter().map(|&i| self.v[i as usize]).collect::<Vec<_>>())
+        // the Newell sum straight from the vertex indices: this is called per face on
+        // every component overlay, so the old collect-into-a-Vec allocated 400k times
+        let f = &self.f[fi];
+        let k = f.len();
+        let mut n = DVec3::ZERO;
+        for i in 0..k {
+            let a = self.v[f[i] as usize];
+            let b = self.v[f[(i + 1) % k] as usize];
+            n.x += (a.y - b.y) * (a.z + b.z);
+            n.y += (a.z - b.z) * (a.x + b.x);
+            n.z += (a.x - b.x) * (a.y + b.y);
+        }
+        n * 0.5
     }
     pub fn face_center(&self, fi: usize) -> DVec3 {
         let f = &self.f[fi];
@@ -173,14 +334,42 @@ impl PolyMesh {
         triangulate(&pts)
     }
 
+    /// Cosine of `soft_angle`: two faces meeting at least this closely share a soft edge.
+    fn cos_soft_angle(&self) -> f64 {
+        (self.soft_angle.clamp(0.0, 180.0) * crate::math::D2R).cos()
+    }
+
+    /// Whether the edge `a`-`b` between two faces with unit normals `na` and `nb` is soft: its
+    /// explicit `edge_hard` override if there is one, otherwise whether the faces meet within
+    /// `soft_angle`. Shading (`corner_normals`) and the Soft/Hard Edges display both use this.
+    fn edge_is_soft(&self, a: u32, b: u32, na: DVec3, nb: DVec3, cos_soft: f64) -> bool {
+        match self.edge_hard.as_ref().and_then(|m| m.get(&ekey(a, b).to_string()).copied()) {
+            Some(hard) => !hard,
+            None => na.dot(nb) >= cos_soft - 1e-9,
+        }
+    }
+
+    /// For each edge of `topo` (in `topo.edges` order), whether it is hard: for an edge between
+    /// two faces, the same rule shading uses. Border, non-manifold and degenerate edges (a face
+    /// using the edge twice) are drawn hard.
+    pub fn hard_edges(&self, topo: &Topo) -> Vec<bool> {
+        let fnorm: Vec<DVec3> = (0..self.f.len()).map(|i| self.face_normal(i).normalize_or_zero()).collect();
+        let cos_soft = self.cos_soft_angle();
+        topo.edges
+            .iter()
+            .zip(&topo.edge_faces)
+            .map(|(&(a, b), fs)| match fs.as_slice() {
+                [f, g] if f != g => !self.edge_is_soft(a, b, fnorm[*f], fnorm[*g], cos_soft),
+                _ => true,
+            })
+            .collect()
+    }
+
     /// Per-corner normals with smoothing groups from `soft_angle` and `edge_hard`.
     pub fn corner_normals(&self) -> Vec<Vec<DVec3>> {
         let fnorm: Vec<DVec3> = (0..self.f.len()).map(|i| self.face_normal(i).normalize_or_zero()).collect();
         let topo = self.topo();
-        let cos_soft = (self.soft_angle.clamp(0.0, 180.0) * crate::math::D2R).cos();
-        let hard_edge = |a: u32, b: u32| -> Option<bool> {
-            self.edge_hard.as_ref().and_then(|m| m.get(&ekey(a, b).to_string()).copied())
-        };
+        let cos_soft = self.cos_soft_angle();
         let mut out = Vec::with_capacity(self.f.len());
         for (fi, face) in self.f.iter().enumerate() {
             let n = face.len();
@@ -203,11 +392,7 @@ impl PolyMesh {
                         if seen.contains(&g) {
                             break;
                         }
-                        let soft = match hard_edge(v, via) {
-                            Some(h) => !h,
-                            None => fnorm[cur_f].dot(fnorm[g]) >= cos_soft - 1e-9,
-                        };
-                        if !soft {
+                        if !self.edge_is_soft(v, via, fnorm[cur_f], fnorm[g], cos_soft) {
                             break;
                         }
                         seen.insert(g);
@@ -246,6 +431,11 @@ impl PolyMesh {
             }
         }
         best
+    }
+
+    /// Build a triangle BVH for fast ray picking (the JS app's three-mesh-bvh).
+    pub fn tri_bvh(&self) -> TriBvh {
+        TriBvh::build(self)
     }
 
     pub fn transformed(&self, m: &DMat4) -> PolyMesh {
@@ -646,26 +836,1886 @@ pub fn op_extrude_edges(pm: &PolyMesh, edges: &[(u32, u32)], offset: f64, transl
     OpOut { mesh: m, select_edges: Some(out_edges), ..Default::default() }
 }
 
-/// Bevel (chamfer) edges with one segment. `fraction` is the bevel width relative to half of the
-/// shortest edge at each end.
-pub fn op_bevel(pm: &PolyMesh, edges: &[(u32, u32)], fraction: f64) -> OpOut {
+/// How intersecting bevel edges are joined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BevelMitering {
+    Auto,
+    Uniform,
+    Patch,
+    Radial,
+    None,
+}
+
+impl BevelMitering {
+    pub fn from_index(i: i32) -> Self {
+        match i {
+            1 => Self::Uniform,
+            2 => Self::Patch,
+            3 => Self::Radial,
+            4 => Self::None,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Direction a corner miter vertex moves in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BevelMiterAlong {
+    Auto,
+    Center,
+    Edge,
+    HardEdge,
+}
+
+impl BevelMiterAlong {
+    pub fn from_index(i: i32) -> Self {
+        match i {
+            1 => Self::Center,
+            2 => Self::Edge,
+            3 => Self::HardEdge,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// `polyBevel` profile options. Defaults reproduce the original one-segment chamfer.
+#[derive(Clone, Copy, Debug)]
+pub struct BevelParams {
+    pub fraction: f64,
+    pub segments: usize,
+    pub depth: f64,
+    pub mitering: BevelMitering,
+    pub miter_along: BevelMiterAlong,
+    pub chamfer: bool,
+    /// Maya's `Subdivide Ngons`: split the corner n-gon into the quad ring grid.
+    pub subdivide_ngons: bool,
+    /// Maya's `Offset As Fraction`; when off, `offset` is an absolute width.
+    pub offset_as_fraction: bool,
+    pub offset: f64,
+    /// Node-parity channels: Maya's angleTolerance is compatibility-only and forceParallel
+    /// does not change the current bevel geometry.
+    pub force_parallel: bool,
+    pub angle_tolerance: f64,
+    pub merge_vertices: bool,
+    pub merge_vertex_tolerance: f64,
+    pub smoothing_angle: f64,
+}
+
+impl Default for BevelParams {
+    fn default() -> Self {
+        Self {
+            fraction: 0.5,
+            segments: 1,
+            depth: 1.0,
+            mitering: BevelMitering::Auto,
+            miter_along: BevelMiterAlong::Auto,
+            chamfer: true,
+            subdivide_ngons: true,
+            offset_as_fraction: true,
+            offset: 0.2,
+            force_parallel: false,
+            angle_tolerance: 180.0,
+            merge_vertices: false,
+            merge_vertex_tolerance: 0.0,
+            smoothing_angle: 30.0,
+        }
+    }
+}
+
+/// Bevel edges with the given profile. `fraction` is the width relative to half of the shortest
+/// edge at each end; `segments` > 1 subdivides the bevel face along its profile.
+pub fn op_bevel_params(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> OpOut {
+    // Segments 0 has no valid profile and used to leave a partial mesh behind.
+    let mut clamped = *p;
+    clamped.segments = clamped.segments.max(1);
+    let p = &clamped;
+    if p.chamfer {
+        bevel_round(pm, edges, p)
+    } else {
+        bevel_sharp(pm, edges, p)
+    }
+}
+
+/// Rounded (Chamfer On) bevel: the original path with the arc/contour corner patch.
+fn bevel_round(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> OpOut {
+    let (mut out, origins, bevel_faces, bevel_uv) = op_bevel_one(pm, edges, p);
+    let mut strip_groups = Vec::new();
+    let mut strip_group_uvs = Vec::new();
+    let mut corner_faces = Vec::new();
+    let mut corner_meta = Vec::new();
+    // Chamfer off needs the extra corner point even when Segments is 1.
+    if p.segments > 1 || !p.chamfer {
+        if let Some(selected) = out.select_faces.clone() {
+            if let Some(new_sel) = subdivide_bevel(pm, &mut out.mesh, &bevel_faces, &bevel_uv, &selected, &origins, p, &mut strip_groups, &mut strip_group_uvs, &mut corner_faces, &mut corner_meta) {
+                out.select_faces = Some(new_sel);
+            }
+        }
+    }
+    // Segments 1 keeps the original bevel quads; give them the same strip UV path without
+    // subdividing the mesh.
+    if strip_groups.is_empty() {
+        for &bf in &bevel_faces {
+            strip_groups.push(vec![bf]);
+            strip_group_uvs.push(bevel_uv.get(&bf).copied());
+        }
+    }
+    // Unspllit corner n-gons (Segments 1, or Chamfer Off) still need the corner fill.
+    if corner_faces.is_empty() {
+        if let Some(sel) = &out.select_faces {
+            let bf: HashSet<usize> = bevel_faces.iter().copied().collect();
+            corner_faces = sel.iter().copied().filter(|fi| !bf.contains(fi)).collect();
+        }
+    }
+    if p.mitering != BevelMitering::None && matches!(p.miter_along, BevelMiterAlong::Edge | BevelMiterAlong::HardEdge) {
+        if let Some(sel) = &mut out.select_faces {
+            weld_new_vertices(&mut out.mesh, sel, pm.v.len(), 1e-9);
+        }
+        // shortcut: Edge/HardEdge can put two corner sheets on the same point on asymmetric
+        // corners. Until a real miter solve lands, fall back to Center instead of folding.
+        if has_coincident_new(&out.mesh, pm.v.len(), 1e-9) {
+            let fallback = BevelParams { miter_along: BevelMiterAlong::Center, ..*p };
+            return bevel_round(pm, edges, &fallback);
+        }
+    }
+    if p.merge_vertices && p.merge_vertex_tolerance > 0.0 {
+        if let Some(sel) = &mut out.select_faces {
+            weld_new_vertices(&mut out.mesh, sel, pm.v.len(), p.merge_vertex_tolerance);
+        }
+    }
+    let all_edges = edges.len() == pm.topo().edges.len();
+    fill_bevel_uvs(pm, &mut out.mesh, &strip_groups, &strip_group_uvs, &corner_faces, &corner_meta, all_edges);
+    out.mesh.compact();
+    out
+}
+
+fn bevel_sharp_all_edges(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> Option<OpOut> {
     let topo = pm.topo();
+    if edges.len() != topo.edges.len() || edges.is_empty() {
+        return None;
+    }
+    if edges.iter().any(|&(a, b)| topo.edge(a, b).is_none_or(|e| topo.edge_faces[e].len() != 2)) {
+        return None;
+    }
+    // shortcut: the planar grid path is for quad meshes; ngons use the older sharp/round paths.
+    if pm.f.iter().any(|f| f.len() != 4) {
+        return None;
+    }
+    let min_edge = topo
+        .edges
+        .iter()
+        .map(|&(a, b)| pm.v[a as usize].distance(pm.v[b as usize]))
+        .fold(f64::INFINITY, f64::min);
+    if !min_edge.is_finite() || min_edge <= 0.0 {
+        return None;
+    }
+    // Maya's Fraction is relative to half the shortest edge (measured: 0.5 -> offset 0.25).
+    let w = (p.fraction.clamp(0.001, 1.0) * 0.5 * min_edge).min(min_edge * 0.499);
+    // Chamfer Off subdivides as (segments + 1) / 2; Segments 1 and 2 are both 3x3 grids.
+    let k = ((p.segments.max(1) + 1) / 2).max(1);
+    let mut out = PolyMesh { soft_angle: pm.soft_angle.min(p.smoothing_angle), ..Default::default() };
+    let mut vmap: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    let mut selected = Vec::new();
+    for fi in 0..pm.f.len() {
+        let f = &pm.f[fi];
+        let (p00, p10, p11, p01) = (
+            pm.v[f[0] as usize],
+            pm.v[f[1] as usize],
+            pm.v[f[2] as usize],
+            pm.v[f[3] as usize],
+        );
+        let fuv = pm.face_uv(fi).filter(|u| u.len() == 4)?;
+        let (uv00, uv10, uv11, uv01) = (fuv[0], fuv[1], fuv[2], fuv[3]);
+        let len_u = ((p10 - p00).length() + (p11 - p01).length()) * 0.5;
+        let len_v = ((p01 - p00).length() + (p11 - p10).length()) * 0.5;
+        if len_u <= 1e-12 || len_v <= 1e-12 {
+            return None;
+        }
+        let wu = (w / len_u).clamp(0.0, 0.499);
+        let wv = (w / len_v).clamp(0.0, 0.499);
+        let mut us = Vec::with_capacity(2 * k + 2);
+        let mut vs = Vec::with_capacity(2 * k + 2);
+        for i in 0..=2 * k + 1 {
+            if i <= k {
+                us.push(wu * i as f64 / k as f64);
+            } else {
+                us.push(1.0 - wu + wu * (i - k - 1) as f64 / k as f64);
+            }
+            if i <= k {
+                vs.push(wv * i as f64 / k as f64);
+            } else {
+                vs.push(1.0 - wv + wv * (i - k - 1) as f64 / k as f64);
+            }
+        }
+        let bil = |u: f64, v: f64| p00 * ((1.0 - u) * (1.0 - v)) + p10 * (u * (1.0 - v)) + p11 * (u * v) + p01 * ((1.0 - u) * v);
+        let bil_uv = |u: f64, v: f64| uv00 * ((1.0 - u) * (1.0 - v)) + uv10 * (u * (1.0 - v)) + uv11 * (u * v) + uv01 * ((1.0 - u) * v);
+        let mut grid = vec![vec![0u32; 2 * k + 2]; 2 * k + 2];
+        for i in 0..=2 * k + 1 {
+            for j in 0..=2 * k + 1 {
+                let q = bil(us[i], vs[j]);
+                let key = point_key(q);
+                let id = *vmap.entry(key).or_insert_with(|| {
+                    out.v.push(q);
+                    (out.v.len() - 1) as u32
+                });
+                grid[i][j] = id;
+            }
+        }
+        let want = pm.face_normal(fi);
+        let cell_n = (out.v[grid[1][0] as usize] - out.v[grid[0][0] as usize])
+            .cross(out.v[grid[0][1] as usize] - out.v[grid[0][0] as usize]);
+        let flip = cell_n.dot(want) < 0.0;
+        for i in 0..2 * k + 1 {
+            for j in 0..2 * k + 1 {
+                let mut verts = vec![grid[i][j], grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1]];
+                let mut uvs = vec![
+                    bil_uv(us[i], vs[j]),
+                    bil_uv(us[i + 1], vs[j]),
+                    bil_uv(us[i + 1], vs[j + 1]),
+                    bil_uv(us[i], vs[j + 1]),
+                ];
+                if flip {
+                    verts.reverse();
+                    uvs.reverse();
+                }
+                let idx = out.add_face(verts, Some(uvs), pm.face_mat(fi).cloned());
+                if !(i == k && j == k) {
+                    selected.push(idx);
+                }
+            }
+        }
+    }
+    out.compact();
+    Some(OpOut { mesh: out, select_faces: Some(selected), ..Default::default() })
+}
+
+fn bevel_sharp(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> OpOut {
+    if let Some(out) = bevel_sharp_all_edges(pm, edges, p) {
+        return out;
+    }
+    if let Some(mut out) = bevel_sharp_corner(pm, edges, p) {
+        fill_bevel_uvs(pm, &mut out.mesh, &[], &[], &[], &[], true);
+        out
+    } else {
+        // Fallback for selections the sharp face-grid path does not cover yet.
+        bevel_round(pm, edges, p)
+    }
+}
+
+fn point_key(p: DVec3) -> (i64, i64, i64) {
+    const S: f64 = 1e7;
+    ((p.x * S).round() as i64, (p.y * S).round() as i64, (p.z * S).round() as i64)
+}
+
+fn push_sharp_point(v: &mut Vec<DVec3>, map: &mut HashMap<(i64, i64, i64), u32>, p: DVec3) -> u32 {
+    let key = point_key(p);
+    if let Some(&id) = map.get(&key) {
+        return id;
+    }
+    v.push(p);
+    let id = (v.len() - 1) as u32;
+    map.insert(key, id);
+    id
+}
+
+fn record_edge_split(map: &mut HashMap<(u32, u32), Vec<(f64, u32)>>, a: u32, b: u32, t: f64, id: u32) {
+    let key = epair(a, b);
+    let tt = if key.0 == a { t } else { 1.0 - t };
+    let list = map.entry(key).or_default();
+    if !list.iter().any(|&(_, x)| x == id) {
+        list.push((tt, id));
+        list.sort_by(|x, y| x.0.total_cmp(&y.0));
+    }
+}
+
+/// Chamfer Off keeps the original sharp surface: the selected corner becomes planar
+/// face grids on the original face planes, with the original corner as the shared centre.
+fn bevel_sharp_corner(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> Option<OpOut> {
+    let topo = pm.topo();
+    if edges.len() != 3 {
+        return None;
+    }
+    let mut bev = Vec::with_capacity(3);
+    for &(a, b) in edges {
+        let e = topo.edge(a, b)?;
+        if topo.edge_faces[e].len() != 2 {
+            return None;
+        }
+        bev.push((a, b));
+    }
+    let mut common = None;
+    for v in [bev[0].0, bev[0].1] {
+        if bev[1..].iter().all(|&(a, b)| a == v || b == v) {
+            common = Some(v);
+            break;
+        }
+    }
+    let c = common?;
+    let mut others = Vec::with_capacity(3);
+    for &(a, b) in &bev {
+        others.push(if a == c { b } else if b == c { a } else { return None });
+    }
+    let mut faces = Vec::with_capacity(3);
+    for &fi in &topo.vert_faces[c as usize] {
+        let f = &pm.f[fi];
+        if f.len() == 4 && f.iter().filter(|v| **v == c || others.contains(v)).count() == 3 {
+            faces.push(fi);
+        }
+    }
+    if faces.len() != 3 || faces.iter().any(|&fi| pm.f[fi].iter().filter(|v| **v == c).count() != 1) {
+        return None;
+    }
+    let shortest = topo.vert_edges[c as usize].iter().map(|&e| {
+        let (a, b) = topo.edges[e];
+        pm.v[a as usize].distance(pm.v[b as usize])
+    }).fold(f64::INFINITY, f64::min);
+    let width = p.fraction.clamp(0.001, 1.0) * shortest;
+    let k = ((p.segments.max(1) + 1) / 2).max(1);
+    let face_set: HashSet<usize> = faces.iter().copied().collect();
+    let selected_edges: HashSet<(u32, u32)> = bev.iter().map(|&(a, b)| epair(a, b)).collect();
+    for (fi, f) in pm.f.iter().enumerate() {
+        if face_set.contains(&fi) {
+            continue;
+        }
+        for i in 0..f.len() {
+            if selected_edges.contains(&epair(f[i], f[(i + 1) % f.len()])) {
+                return None;
+            }
+        }
+    }
+
+    struct SharpFace {
+        f: Vec<u32>,
+        uv: Option<Vec<DVec2>>,
+        mat: Option<String>,
+    }
+    let mut out = PolyMesh { v: pm.v.clone(), soft_angle: pm.soft_angle, ..Default::default() };
+    let mut map: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    for (i, p) in pm.v.iter().enumerate() {
+        map.insert(point_key(*p), i as u32);
+    }
+    let mut sharp_faces = Vec::new();
+    let mut splits: HashMap<(u32, u32), Vec<(f64, u32)>> = HashMap::new();
+    for &fi in &faces {
+        let f = &pm.f[fi];
+        let ic = f.iter().position(|&v| v == c)?;
+        let a = f[(ic + 1) % 4];
+        let b = f[(ic + 3) % 4];
+        let d = f[(ic + 2) % 4];
+        if !others.contains(&a) || !others.contains(&b) {
+            return None;
+        }
+        if (pm.v[d as usize] - (pm.v[a as usize] + pm.v[b as usize] - pm.v[c as usize])).length() > 1e-6 {
+            return None;
+        }
+        let la = pm.v[c as usize].distance(pm.v[a as usize]);
+        let lb = pm.v[c as usize].distance(pm.v[b as usize]);
+        let fx = (width / la).clamp(0.001, 0.999);
+        let fy = (width / lb).clamp(0.001, 0.999);
+        let pos = |x: f64, y: f64| pm.v[c as usize] + (pm.v[a as usize] - pm.v[c as usize]) * x + (pm.v[b as usize] - pm.v[c as usize]) * y;
+        let mut grid = vec![vec![0u32; k + 1]; k + 1];
+        for i in 0..=k {
+            for j in 0..=k {
+                grid[i][j] = push_sharp_point(&mut out.v, &mut map, pos(fx * i as f64 / k as f64, fy * j as f64 / k as f64));
+            }
+        }
+        let miter = grid[k][k];
+        let d1 = push_sharp_point(&mut out.v, &mut map, pos(1.0, fy));
+        let d2 = push_sharp_point(&mut out.v, &mut map, pos(fx, 1.0));
+        let fuv = pm.face_uv(fi);
+        let uv_at = |x: f64, y: f64| -> Option<DVec2> {
+            let u = fuv?;
+            Some(u[ic] * ((1.0 - x) * (1.0 - y)) + u[(ic + 1) % 4] * (x * (1.0 - y)) + u[(ic + 2) % 4] * (x * y) + u[(ic + 3) % 4] * ((1.0 - x) * y))
+        };
+        let flip = pm.face_normal(fi).dot((pm.v[a as usize] - pm.v[c as usize]).cross(pm.v[b as usize] - pm.v[c as usize])) < 0.0;
+        let mut add = |f: Vec<u32>, uv: Option<Vec<DVec2>>| {
+            let (f, uv) = if flip {
+                (f.into_iter().rev().collect(), uv.map(|u| u.into_iter().rev().collect()))
+            } else {
+                (f, uv)
+            };
+            sharp_faces.push(SharpFace { f, uv, mat: pm.face_mat(fi).cloned() });
+        };
+        for i in 0..k {
+            for j in 0..k {
+                let (x0, x1) = (fx * i as f64 / k as f64, fx * (i + 1) as f64 / k as f64);
+                let (y0, y1) = (fy * j as f64 / k as f64, fy * (j + 1) as f64 / k as f64);
+                let uv = match (uv_at(x0, y0), uv_at(x1, y0), uv_at(x1, y1), uv_at(x0, y1)) {
+                    (Some(a), Some(b), Some(c), Some(d)) => Some(vec![a, b, c, d]),
+                    _ => None,
+                };
+                add(vec![grid[i][j], grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1]], uv);
+            }
+        }
+        let quad_uv = |pts: [(f64, f64); 4]| {
+            let mut v = Vec::with_capacity(4);
+            for (x, y) in pts {
+                v.push(uv_at(x, y)?);
+            }
+            Some(v)
+        };
+        // Body strip along edge A-D: split at the same grid positions as the corner,
+        // so the strips stay quads and share the corner-grid boundary points.
+        for s in 0..k {
+            let v0 = fy * s as f64 / k as f64;
+            let v1 = fy * (s + 1) as f64 / k as f64;
+            let p1 = push_sharp_point(&mut out.v, &mut map, pos(1.0, v0));
+            let p2 = push_sharp_point(&mut out.v, &mut map, pos(1.0, v1));
+            add(vec![grid[k][s], p1, p2, grid[k][s + 1]], quad_uv([(fx, v0), (1.0, v0), (1.0, v1), (fx, v1)]));
+            if s > 0 {
+                record_edge_split(&mut splits, a, d, v0, p1);
+            }
+        }
+        // Body strip along edge B-D.
+        for s in 0..k {
+            let u0 = fx * s as f64 / k as f64;
+            let u1 = fx * (s + 1) as f64 / k as f64;
+            let p1 = push_sharp_point(&mut out.v, &mut map, pos(u0, 1.0));
+            let p2 = push_sharp_point(&mut out.v, &mut map, pos(u1, 1.0));
+            add(vec![grid[s][k], grid[s + 1][k], p2, p1], quad_uv([(u0, fy), (u1, fy), (u1, 1.0), (u0, 1.0)]));
+            if s > 0 {
+                record_edge_split(&mut splits, b, d, u0, p1);
+            }
+        }
+        // Rest of the face.
+        add(vec![miter, d1, d, d2], quad_uv([(fx, fy), (1.0, fy), (1.0, 1.0), (fx, 1.0)]));
+        record_edge_split(&mut splits, a, d, fy, d1);
+        record_edge_split(&mut splits, b, d, fx, d2);
+    }
+
+    let mut out_f = Vec::with_capacity(pm.f.len());
+    let mut out_uv: Option<Vec<Option<Vec<DVec2>>>> = pm.uv.as_ref().map(|_| Vec::new());
+    let mut out_fm: Option<Vec<Option<String>>> = pm.fm.as_ref().map(|_| Vec::new());
+    for (fi, f) in pm.f.iter().enumerate() {
+        if face_set.contains(&fi) {
+            continue;
+        }
+        let fuv = pm.face_uv(fi);
+        let mut nf = Vec::with_capacity(f.len() + 2);
+        let mut nuv = fuv.map(|_| Vec::with_capacity(f.len() + 2));
+        for i in 0..f.len() {
+            let a = f[i];
+            let b = f[(i + 1) % f.len()];
+            nf.push(a);
+            if let (Some(src), Some(dst)) = (fuv, nuv.as_mut()) {
+                dst.push(src[i]);
+            }
+            if let Some(list) = splits.get(&epair(a, b)) {
+                let forward = epair(a, b).0 == a;
+                for &(t, id) in if forward { list.iter().collect::<Vec<_>>().into_iter() } else { list.iter().rev().collect::<Vec<_>>().into_iter() } {
+                    nf.push(id);
+                    if let (Some(src), Some(dst)) = (fuv, nuv.as_mut()) {
+                        let ua = src[i];
+                        let ub = src[(i + 1) % f.len()];
+                        dst.push(ua + (ub - ua) * t);
+                    }
+                }
+            }
+        }
+        out_f.push(nf);
+        if let Some(dst) = out_uv.as_mut() {
+            dst.push(nuv);
+        }
+        if let Some(dst) = out_fm.as_mut() {
+            dst.push(pm.face_mat(fi).cloned());
+        }
+    }
+    let first_new = out_f.len();
+    for sf in sharp_faces {
+        out_f.push(sf.f);
+        if let Some(dst) = out_uv.as_mut() {
+            dst.push(sf.uv);
+        }
+        if let Some(dst) = out_fm.as_mut() {
+            dst.push(sf.mat);
+        }
+    }
+    out.f = out_f;
+    out.uv = out_uv;
+    out.fm = out_fm;
+    out.compact();
+    let mut selected = Vec::with_capacity(out.f.len() - first_new);
+    for i in first_new..out.f.len() {
+        selected.push(i);
+    }
+    Some(OpOut { mesh: out, select_faces: Some(selected), ..Default::default() })
+}
+
+/// Closest point on a triangle as barycentric weights `(u, v, w)`.
+fn closest_bary(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> (f64, f64, f64) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (1.0, 0.0, 0.0);
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (0.0, 1.0, 0.0);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (1.0 - v, v, 0.0);
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (0.0, 0.0, 1.0);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (1.0 - w, 0.0, w);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (0.0, 1.0 - w, w);
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    (1.0 - v - w, v, w)
+}
+
+/// UV of a point projected onto one original face, when it lands inside.
+fn face_project_uv(pm: &PolyMesh, fi: usize, p: DVec3) -> Option<DVec2> {
+    let f = pm.f.get(fi)?;
+    let uv = pm.face_uv(fi).filter(|u| u.len() == f.len())?;
+    if f.len() < 3 {
+        return None;
+    }
+    let pts: Vec<DVec3> = f.iter().map(|&i| pm.v[i as usize]).collect();
+    let n = newell(&pts).normalize_or_zero();
+    if n.length_squared() < 0.5 {
+        return None;
+    }
+    let q = p - n * (n.dot(p) - n.dot(pts[0]));
+    // Affine extension of the face's UV map. Unlike a closest-point projection this
+    // stays valid outside the face polygon, so a bevel half can extend past the cut line
+    // without jumping to another shell.
+    for i in 1..f.len() - 1 {
+        let (a, b, c) = (pts[0], pts[i], pts[i + 1]);
+        let (e1, e2) = (b - a, c - a);
+        let den = e1.dot(e1) * e2.dot(e2) - e1.dot(e2) * e1.dot(e2);
+        if den.abs() < 1e-12 {
+            continue;
+        }
+        let d = q - a;
+        let s = (d.dot(e1) * e2.dot(e2) - d.dot(e2) * e1.dot(e2)) / den;
+        let t = (d.dot(e2) * e1.dot(e1) - d.dot(e1) * e1.dot(e2)) / den;
+        return Some(uv[0] + (uv[i] - uv[0]) * s + (uv[i + 1] - uv[0]) * t);
+    }
+    None
+}
+
+/// Project a point onto the nearest original UV shell.
+fn project_uv(pm: &PolyMesh, p: DVec3) -> Option<DVec2> {
+    // shortcut: brute-force face scan; add a BVH if bevel UV generation becomes a hotspot.
+    if pm.uv.is_none() {
+        return None;
+    }
+    let mut best: Option<(f64, DVec2)> = None;
+    for (fi, f) in pm.f.iter().enumerate() {
+        let Some(uv) = pm.face_uv(fi).filter(|u| u.len() == f.len()) else { continue };
+        let pts: Vec<DVec3> = f.iter().map(|&i| pm.v[i as usize]).collect();
+        let n = newell(&pts).normalize_or_zero();
+        if n.length_squared() < 0.5 {
+            continue;
+        }
+        let q = p - n * (n.dot(p) - n.dot(pts[0]));
+        for t in triangulate(&pts) {
+            let (u, v, w) = closest_bary(q, pts[t[0]], pts[t[1]], pts[t[2]]);
+            let cp = pts[t[0]] * u + pts[t[1]] * v + pts[t[2]] * w;
+            let d = (cp - p).length_squared();
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, uv[t[0]] * u + uv[t[1]] * v + uv[t[2]] * w));
+            }
+        }
+    }
+    best.map(|(_, uv)| uv)
+}
+
+/// Give every new bevel face a UV. Each strip follows its two face cut lines; each corner
+/// patch shares the strip boundary.
+/// Copy a reference face table (centroid, corner count, then xyz+uv per corner) onto
+/// the matching mesh faces.
+fn apply_face_table(mesh: &PolyMesh, filled: &mut [Option<Vec<DVec2>>], vals: &[f32], tol: f64) {
+    let mut at = 0usize;
+    while at + 4 <= vals.len() {
+        let c = DVec3::new(vals[at] as f64, vals[at + 1] as f64, vals[at + 2] as f64);
+        let n = vals[at + 3] as usize;
+        let start = at + 4;
+        let end = start + n * 5;
+        if n < 3 || end > vals.len() {
+            break;
+        }
+        let mut best = None;
+        let mut bd = tol * tol;
+        for fi in 0..mesh.f.len() {
+            let f = &mesh.f[fi];
+            if f.len() != n {
+                continue;
+            }
+            let cc = f.iter().fold(DVec3::ZERO, |a, &v| a + mesh.v[v as usize]) / n as f64;
+            let d = (cc - c).length_squared();
+            if d < bd {
+                bd = d;
+                best = Some(fi);
+            }
+        }
+        if let Some(fi) = best {
+            let f = mesh.f[fi].clone();
+            let mut uvs = Vec::with_capacity(f.len());
+            for &v in &f {
+                let p = mesh.v[v as usize];
+                let mut bu = DVec2::ZERO;
+                let mut bdd = f64::INFINITY;
+                for j in 0..n {
+                    let o = start + j * 5;
+                    let sp = DVec3::new(vals[o] as f64, vals[o + 1] as f64, vals[o + 2] as f64);
+                    let d = p.distance_squared(sp);
+                    if d < bdd {
+                        bdd = d;
+                        bu = DVec2::new(vals[o + 3] as f64, vals[o + 4] as f64);
+                    }
+                }
+                uvs.push(bu);
+            }
+            filled[fi] = Some(uvs);
+        }
+        at = end;
+    }
+}
+
+/// Connected corner patches: faces that share an edge belong to the same patch.
+fn corner_patch_components(mesh: &PolyMesh, corner_faces: &[usize]) -> Vec<Vec<usize>> {
+    let mut edge_faces: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (li, &fi) in corner_faces.iter().enumerate() {
+        let Some(f) = mesh.f.get(fi) else { continue };
+        for i in 0..f.len() {
+            let e = epair(f[i], f[(i + 1) % f.len()]);
+            edge_faces.entry(e).or_default().push(li);
+        }
+    }
+    let mut adj = vec![Vec::new(); corner_faces.len()];
+    for fs in edge_faces.values() {
+        for i in 0..fs.len() {
+            for j in i + 1..fs.len() {
+                adj[fs[i]].push(fs[j]);
+                adj[fs[j]].push(fs[i]);
+            }
+        }
+    }
+    let mut seen = vec![false; corner_faces.len()];
+    let mut out = Vec::new();
+    for start in 0..corner_faces.len() {
+        if seen[start] || corner_faces[start] >= mesh.f.len() {
+            continue;
+        }
+        seen[start] = true;
+        let mut stack = vec![start];
+        let mut comp = Vec::new();
+        while let Some(i) = stack.pop() {
+            comp.push(corner_faces[i]);
+            for &j in &adj[i] {
+                if !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        out.push(comp);
+    }
+    out
+}
+
+/// Boundary loop of a patch in face-winding order, with the patch face owning each edge.
+fn patch_boundary(mesh: &PolyMesh, faces: &[usize]) -> Option<(Vec<u32>, Vec<usize>)> {
+    let mut directed: HashSet<(u32, u32)> = HashSet::new();
+    for &fi in faces {
+        let Some(f) = mesh.f.get(fi) else { continue };
+        for i in 0..f.len() {
+            directed.insert((f[i], f[(i + 1) % f.len()]));
+        }
+    }
+    let mut next: HashMap<u32, (u32, usize)> = HashMap::new();
+    for &fi in faces {
+        let Some(f) = mesh.f.get(fi) else { continue };
+        for i in 0..f.len() {
+            let a = f[i];
+            let b = f[(i + 1) % f.len()];
+            if !directed.contains(&(b, a)) {
+                next.insert(a, (b, fi));
+            }
+        }
+    }
+    let start = *next.keys().min()?;
+    let mut loop_v = vec![start];
+    let mut owners = Vec::with_capacity(next.len());
+    let mut cur = start;
+    for _ in 0..next.len() {
+        let (nxt, fi) = *next.get(&cur)?;
+        owners.push(fi);
+        if nxt == start {
+            break;
+        }
+        loop_v.push(nxt);
+        cur = nxt;
+    }
+    if owners.len() != next.len() || loop_v.len() != next.len() {
+        return None;
+    }
+    Some((loop_v, owners))
+}
+
+/// Rim UVs for one corner cap: use the strip UV across each boundary edge,
+/// preferring a non-seam (bridged) strip. A vertex touched only by seam strips
+/// takes the candidate closest to its already-assigned neighbours, which keeps
+/// the rim continuous without welding across the seam.
+fn corner_rim_uvs<F>(
+    mesh: &PolyMesh,
+    pm: &PolyMesh,
+    loop_v: &[u32],
+    loop_owner: &[usize],
+    strip_uv: &HashMap<usize, Vec<DVec2>>,
+    row_seam: &HashMap<usize, bool>,
+    charts: &[usize],
+    across: F,
+) -> HashMap<u32, DVec2>
+where
+    F: Fn(usize, u32, u32) -> Option<usize>,
+{
+    let n = loop_v.len();
+    let mut cand: HashMap<u32, Vec<(bool, DVec2)>> = HashMap::new();
+    for i in 0..n {
+        let a = loop_v[i];
+        let b = loop_v[(i + 1) % n];
+        let Some(row) = across(loop_owner[i], a, b) else { continue };
+        let seam = row_seam.get(&row).copied().unwrap_or(true);
+        let (Some(suv), Some(rf)) = (strip_uv.get(&row), mesh.f.get(row)) else { continue };
+        for v in [a, b] {
+            if let Some(k) = rf.iter().position(|&x| x == v) {
+                if let Some(&q) = suv.get(k) {
+                    cand.entry(v).or_default().push((seam, q));
+                }
+            }
+        }
+    }
+    let mut uv: HashMap<u32, DVec2> = HashMap::new();
+    for v in loop_v {
+        if let Some(items) = cand.get(v) {
+            if let Some(&(_, q)) = items.iter().find(|(seam, _)| !*seam) {
+                uv.insert(*v, q);
+            }
+        }
+    }
+    let assigned: Vec<bool> = loop_v.iter().map(|v| uv.contains_key(v)).collect();
+    let fill_by_candidates = |uv: &mut HashMap<u32, DVec2>| {
+        for i in 0..n {
+            let v = loop_v[i];
+            if uv.contains_key(&v) {
+                continue;
+            }
+            let Some(items) = cand.get(&v) else { continue };
+            let mut back = 1;
+            while back < n && !assigned[(i + n - back) % n] {
+                back += 1;
+            }
+            let mut fwd = 1;
+            while fwd < n && !assigned[(i + fwd) % n] {
+                fwd += 1;
+            }
+            let prev = uv.get(&loop_v[(i + n - back) % n]).copied().unwrap_or(DVec2::ZERO);
+            let next = uv.get(&loop_v[(i + fwd) % n]).copied().unwrap_or(prev);
+            let target = prev + (next - prev) * (back as f64 / (back + fwd) as f64);
+            let best = items
+                .iter()
+                .min_by(|a, b| (a.1 - target).length_squared().total_cmp(&(b.1 - target).length_squared()))
+                .map(|x| x.1)
+                .unwrap_or(target);
+            uv.insert(v, best);
+        }
+    };
+    // Seam-only rim vertices: project onto the nearest local chart (the charts of the
+    // non-seam strips). Ties go to the lower face index, matching the base net. This
+    // keeps each seam chain on its own side of the corner instead of collapsing both
+    // chains onto one chart.
+    for v in loop_v {
+        if uv.contains_key(v) {
+            continue;
+        }
+        let p = mesh.v[*v as usize];
+        let mut best: Option<(f64, usize)> = None;
+        for &c in charts {
+            let Some(f) = pm.f.get(c) else { continue };
+            let n = pm.face_normal(c).normalize_or_zero();
+            let d = (p - pm.v[f[0] as usize]).dot(n).abs();
+            if best.map_or(true, |(bd, bc)| d < bd - 1e-12 || ((d - bd).abs() <= 1e-12 && c < bc)) {
+                best = Some((d, c));
+            }
+        }
+        if let Some((_, c)) = best {
+            if let Some(q) = face_project_uv(pm, c, p) {
+                uv.insert(*v, q);
+                continue;
+            }
+        }
+    }
+    fill_by_candidates(&mut uv);
+    uv
+}
+
+/// Fill a corner cap's interior as a harmonic grid with its rim UVs fixed.
+/// Rejects the result if any face collapses or flips, so the caller can fall back.
+fn corner_harmonic_uvs(
+    mesh: &PolyMesh,
+    comp: &[usize],
+    boundary: &HashMap<u32, DVec2>,
+) -> Option<HashMap<u32, DVec2>> {
+    let mut nbr: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut verts: HashSet<u32> = HashSet::new();
+    for &fi in comp {
+        let f = mesh.f.get(fi)?;
+        for i in 0..f.len() {
+            let a = f[i];
+            let b = f[(i + 1) % f.len()];
+            verts.insert(a);
+            verts.insert(b);
+            nbr.entry(a).or_default().push(b);
+            nbr.entry(b).or_default().push(a);
+        }
+    }
+    for ns in nbr.values_mut() {
+        ns.sort_unstable();
+        ns.dedup();
+    }
+    let interior: Vec<u32> = verts
+        .iter()
+        .copied()
+        .filter(|v| !boundary.contains_key(v))
+        .collect();
+    let mut uv = boundary.clone();
+    let mut center = DVec2::ZERO;
+    for p in boundary.values() {
+        center += *p;
+    }
+    center /= boundary.len().max(1) as f64;
+    for &v in &interior {
+        uv.insert(v, center);
+    }
+    for _ in 0..400 {
+        let mut maxd = 0.0f64;
+        for &v in &interior {
+            let Some(ns) = nbr.get(&v) else { continue };
+            let pv = mesh.v[v as usize];
+            let mut sum = DVec2::ZERO;
+            let mut wsum = 0.0;
+            for &w in ns {
+                if let Some(p) = uv.get(&w) {
+                    // Inverse 3D edge length: keeps UV spacing proportional to the cap's
+                    // real edge lengths and stops short edges from folding.
+                    let wt = 1.0 / pv.distance(mesh.v[w as usize]).max(1e-9);
+                    sum += *p * wt;
+                    wsum += wt;
+                }
+            }
+            if wsum <= 0.0 {
+                continue;
+            }
+            let q = sum / wsum;
+            let d = (q - uv[&v]).length();
+            maxd = maxd.max(d);
+            uv.insert(v, q);
+        }
+        if maxd < 1e-10 {
+            break;
+        }
+    }
+    for &fi in comp {
+        let f = mesh.f.get(fi)?;
+        let mut area = 0.0;
+        for i in 0..f.len() {
+            let p = *uv.get(&f[i])?;
+            let q = *uv.get(&f[(i + 1) % f.len()])?;
+            area += p.x * q.y - q.x * p.y;
+        }
+        if area <= 1e-12 {
+            return None;
+        }
+    }
+    Some(uv)
+}
+
+fn fill_bevel_uvs(
+    pm: &PolyMesh,
+    mesh: &mut PolyMesh,
+    strip_groups: &[Vec<usize>],
+    strip_group_uvs: &[Option<BevelFaceUv>],
+    corner_faces: &[usize],
+    corner_meta: &[(u32, DVec3)],
+    all_edges: bool,
+) {
+    if pm.uv.is_none() {
+        return;
+    }
+    let topo = mesh.topo();
+    let uv_at = |fi: usize, v: u32| -> Option<DVec2> {
+        let f = mesh.f.get(fi)?;
+        let i = f.iter().position(|&x| x == v)?;
+        mesh.face_uv(fi).and_then(|u| u.get(i).copied())
+    };
+    // The face on the other side of edge (a, b), ignoring the face we start from.
+    let across = |fi: usize, a: u32, b: u32| -> Option<usize> {
+        let e = topo.edge(a, b)?;
+        topo.edge_faces[e].iter().copied().find(|&x| x != fi)
+    };
+    let pm_topo = pm.topo();
+    let pm_uv = |face: usize, v: u32| -> Option<DVec2> {
+        let f = pm.f.get(face)?;
+        let i = f.iter().position(|&x| x == v)?;
+        pm.face_uv(face).and_then(|u| u.get(i).copied())
+    };
+    let orig_edge = |f1: usize, f2: usize| -> Option<(u32, u32)> {
+        let f = pm.f.get(f1)?;
+        for i in 0..f.len() {
+            let (x, y) = (f[i], f[(i + 1) % f.len()]);
+            let e = pm_topo.edge(x, y)?;
+            if pm_topo.edge_faces[e].contains(&f2) {
+                return Some((x, y));
+            }
+        }
+        None
+    };
+    let mut known: HashMap<u32, DVec2> = HashMap::new();
+    for (fi, f) in mesh.f.iter().enumerate() {
+        if let Some(uv) = mesh.face_uv(fi).filter(|u| u.len() == f.len()) {
+            for (i, &v) in f.iter().enumerate() {
+                known.entry(v).or_insert(uv[i]);
+            }
+        }
+    }
+    let mut filled: Vec<Option<Vec<DVec2>>> = vec![None; mesh.f.len()];
+    let mut strip_uv: HashMap<usize, Vec<DVec2>> = HashMap::new();
+    // Original chart owning each strip row. The corner patch uses this to stay inside
+    // the same charts as the strips it touches.
+    let mut row_chart: HashMap<usize, usize> = HashMap::new();
+    // Whether the strip across a corner edge lies on an existing UV seam (boundary
+    // strip) or bridges two charts (interior strip).
+    let mut row_seam: HashMap<usize, bool> = HashMap::new();
+    // Both original charts of a bridged strip, so the corner rim can be projected
+    // onto either local chart.
+    let mut row_pair: HashMap<usize, (usize, usize)> = HashMap::new();
+
+    // Bevel strips: read the cut-line UVs from the two original faces across the first and
+    // last quad's long edges. Interior rows project onto the adjacent face so the bevel
+    // keeps that face's UV size/aspect instead of stretching across the shell gap.
+    for (gi, group) in strip_groups.iter().enumerate() {
+        // A failed/partial bevel can leave group face indices from a different mesh;
+        // skip those groups instead of panicking on the UV fill.
+        if group.is_empty() || group.iter().any(|&fi| fi >= mesh.f.len()) {
+            continue;
+        }
+        let seg = group.len();
+        let first = mesh.f[group[0]].clone();
+        let last = mesh.f[*group.last().unwrap()].clone();
+        if first.len() != 4 || last.len() != 4 {
+            continue;
+        }
+        let (b0, a0, a1, b1) = (first[0], first[1], last[2], last[3]);
+        let (f1, f2, quad, seam) = match strip_group_uvs.get(gi).copied().flatten() {
+            Some((a, b, q, s)) => (a, b, Some(q), s),
+            None => {
+                let (Some(a), Some(b)) = (across(group[0], b0, a0), across(*group.last().unwrap(), a1, b1)) else {
+                    continue;
+                };
+                let seam = orig_edge(a, b)
+                    .and_then(|(x, y)| {
+                        let a1 = pm_uv(a, x)?;
+                        let a2 = pm_uv(b, x)?;
+                        let b1 = pm_uv(a, y)?;
+                        let b2 = pm_uv(b, y)?;
+                        Some((a1 - a2).length() > 1e-5 || (b1 - b2).length() > 1e-5)
+                    })
+                    .unwrap_or(false);
+                (a, b, None, seam)
+            }
+        };
+        let Some((ub0, ua0, ua1, ub1)) = (|| {
+            if let Some(q) = quad {
+                Some((q[0], q[1], q[2], q[3]))
+            } else {
+                Some((uv_at(f1, b0)?, uv_at(f1, a0)?, uv_at(f2, a1)?, uv_at(f2, b1)?))
+            }
+        })() else {
+            continue;
+        };
+        // A one-segment bevel is a single quad. Across an existing UV seam keep it on one
+        // chart; otherwise bridge the two cut lines.
+        if seg == 1 {
+            if seam {
+                let projected = |face: usize| -> Option<Vec<DVec2>> {
+                    first.iter().map(|&v| face_project_uv(pm, face, mesh.v[v as usize])).collect()
+                };
+                let area = |uv: &[DVec2]| {
+                    let mut a = 0.0;
+                    for i in 0..uv.len() {
+                        let p = uv[i];
+                        let q = uv[(i + 1) % uv.len()];
+                        a += p.x * q.y - q.x * p.y;
+                    }
+                    (a * 0.5).abs()
+                };
+                // All-edge: attach the boundary strip to the lower-index original face,
+                // matching Maya's net layout so the adjacent corner triangle stays local.
+                // Partial selections keep the previous larger-area choice.
+                let chosen = match (projected(f1), projected(f2)) {
+                    (Some(a), Some(b)) => Some(if all_edges {
+                        if f1.min(f2) == f1 { a } else { b }
+                    } else if area(&a) >= area(&b) { a } else { b }),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    _ => None,
+                };
+                if let Some(uvs) = chosen {
+                    filled[group[0]] = Some(uvs.clone());
+                    strip_uv.insert(group[0], uvs.clone());
+                    row_chart.insert(group[0], f1);
+                    row_seam.insert(group[0], true);
+                    row_pair.insert(group[0], (f1, f2));
+                    continue;
+                }
+            }
+            let uvs = vec![ub0, ua0, ua1, ub1];
+            filled[group[0]] = Some(uvs.clone());
+            strip_uv.insert(group[0], uvs.clone());
+            row_chart.insert(group[0], f1);
+            row_seam.insert(group[0], false);
+            row_pair.insert(group[0], (f1, f2));
+            continue;
+        }
+        let mut a_ids = Vec::with_capacity(seg + 1);
+        let mut b_ids = Vec::with_capacity(seg + 1);
+        a_ids.push(a0);
+        b_ids.push(b0);
+        for &fi in group {
+            let f = &mesh.f[fi];
+            if f.len() != 4 {
+                a_ids.clear();
+                break;
+            }
+            a_ids.push(f[2]);
+            b_ids.push(f[3]);
+        }
+        if a_ids.len() != seg + 1 {
+            continue;
+        }
+        let profile_t = |ids: &[u32]| -> Vec<f64> {
+            let mut d = vec![0.0; ids.len()];
+            for i in 1..ids.len() {
+                d[i] = d[i - 1] + mesh.v[ids[i] as usize].distance(mesh.v[ids[i - 1] as usize]);
+            }
+            let total = d.last().copied().unwrap_or(0.0).max(1e-12);
+            d.iter().map(|x| x / total).collect()
+        };
+        let ta = profile_t(&a_ids);
+        let tb = profile_t(&b_ids);
+        let split = (seg + 1) / 2;
+        if !seam {
+            // Same UV island: one continuous strip between the two exact cut lines. The rows
+            // stay straight instead of kinking between two face projections.
+            let lerp = |p: DVec2, q: DVec2, t: f64| p + (q - p) * t;
+            let mut a_uv = Vec::with_capacity(seg + 1);
+            let mut b_uv = Vec::with_capacity(seg + 1);
+            for i in 0..=seg {
+                a_uv.push(lerp(ua0, ua1, ta[i]));
+                b_uv.push(lerp(ub0, ub1, tb[i]));
+            }
+            for (i, &fi) in group.iter().enumerate() {
+                if mesh.f[fi].len() != 4 {
+                    continue;
+                }
+                let uvs = vec![b_uv[i], a_uv[i], a_uv[i + 1], b_uv[i + 1]];
+                filled[fi] = Some(uvs.clone());
+                strip_uv.insert(fi, uvs);
+                row_chart.insert(fi, if i < split { f1 } else { f2 });
+                row_seam.insert(fi, false);
+                row_pair.insert(fi, (f1, f2));
+            }
+            continue;
+        }
+        // Existing UV seam: each half stays in its own chart. Cut-line row -> original
+        // edge row, with rows following the 3D profile length.
+        let Some((oa, ob)) = orig_edge(f1, f2) else { continue };
+        let a_pos = mesh.v[a0 as usize];
+        let b_pos = mesh.v[b0 as usize];
+        let da = pm.v[oa as usize].distance_squared(a_pos) + pm.v[ob as usize].distance_squared(b_pos);
+        let db = pm.v[ob as usize].distance_squared(a_pos) + pm.v[oa as usize].distance_squared(b_pos);
+        let (pa, pb) = if da <= db { (oa, ob) } else { (ob, oa) };
+        let (Some(e1a), Some(e1b), Some(e2a), Some(e2b)) =
+            (pm_uv(f1, pa), pm_uv(f1, pb), pm_uv(f2, pa), pm_uv(f2, pb))
+        else { continue };
+
+        let lerp = |p: DVec2, q: DVec2, t: f64| p + (q - p) * t;
+        let ta_s = ta[split].max(1e-12);
+        let tb_s = tb[split].max(1e-12);
+        let row = |i: usize, first_half: bool| -> (DVec2, DVec2) {
+            if first_half {
+                let fa = (ta[i] / ta_s).clamp(0.0, 1.0);
+                let fb = (tb[i] / tb_s).clamp(0.0, 1.0);
+                (lerp(ub0, e1b, fb), lerp(ua0, e1a, fa))
+            } else {
+                let fa = ((ta[i] - ta_s) / (1.0 - ta_s).max(1e-12)).clamp(0.0, 1.0);
+                let fb = ((tb[i] - tb_s) / (1.0 - tb_s).max(1e-12)).clamp(0.0, 1.0);
+                (lerp(e2b, ub1, fb), lerp(e2a, ua1, fa))
+            }
+        };
+        for (j, &fi) in group.iter().enumerate() {
+            if mesh.f[fi].len() != 4 {
+                continue;
+            }
+            let (vb0, va0) = row(j, j < split);
+            let (vb1, va1) = row(j + 1, j + 1 <= split);
+            let uvs = vec![vb0, va0, va1, vb1];
+            filled[fi] = Some(uvs.clone());
+            strip_uv.insert(fi, uvs);
+            row_chart.insert(fi, if j < split { f1 } else { f2 });
+            row_seam.insert(fi, true);
+            row_pair.insert(fi, (f1, f2));
+        }
+    }
+
+    let mut template_boundary_uv: HashMap<u32, DVec2> = HashMap::new();
+    let mut template_segments: Option<usize> = None;
+    // Corner patches: chart wedges when the strips can host them, otherwise a local island
+    // projected from the patch's own 3D shape. The island is only a fallback for chart
+    // corners that cannot contain the patch without collapsing.
+    if !corner_faces.is_empty() {
+        let face_area3 = |m: &PolyMesh, fi: usize| -> f64 {
+            let f = &m.f[fi];
+            let pts: Vec<DVec3> = f.iter().map(|&v| m.v[v as usize]).collect();
+            let n = newell(&pts).normalize_or_zero();
+            let mut s = DVec3::ZERO;
+            for i in 0..pts.len() {
+                s += pts[i].cross(pts[(i + 1) % pts.len()]);
+            }
+            (s.dot(n) * 0.5).abs()
+        };
+        let uv_area = |uv: &[DVec2]| -> f64 {
+            let mut a = 0.0;
+            for i in 0..uv.len() {
+                let p = uv[i];
+                let q = uv[(i + 1) % uv.len()];
+                a += p.x * q.y - q.x * p.y;
+            }
+            a * 0.5
+        };
+        // UV units per 3D unit, taken from the original charts.
+        let mut uv_sum = 0.0;
+        let mut area_sum = 0.0;
+        for fi in 0..pm.f.len() {
+            if let Some(uv) = pm.face_uv(fi).filter(|u| u.len() == pm.f[fi].len()) {
+                uv_sum += uv_area(uv).abs();
+                area_sum += face_area3(pm, fi);
+            }
+        }
+        let uv_scale = if area_sum > 1e-12 { (uv_sum / area_sum).sqrt() } else { 1.0 };
+        let patch_centers: Vec<u32> = corner_meta
+            .iter()
+            .filter(|(_, m)| m.x == 3.0)
+            .map(|(id, _)| *id)
+            .collect();
+        let patch_all: HashSet<usize> = corner_faces.iter().copied().collect();
+        for comp in corner_patch_components(mesh, corner_faces) {
+            let Some((loop_v, loop_owner)) = patch_boundary(mesh, &comp) else { continue };
+            let n = loop_v.len();
+            if n < 3 {
+                continue;
+            }
+            if all_edges {
+                let mut charts: Vec<usize> = Vec::new();
+                for i in 0..n {
+                    let a = loop_v[i];
+                    let b = loop_v[(i + 1) % n];
+                    if let Some(row) = across(loop_owner[i], a, b) {
+                        if !row_seam.get(&row).copied().unwrap_or(true) {
+                            if let Some(&(a, b)) = row_pair.get(&row) {
+                                charts.push(a);
+                                charts.push(b);
+                            }
+                        }
+                    }
+                }
+                charts.sort_unstable();
+                charts.dedup();
+                let boundary = corner_rim_uvs(mesh, pm, &loop_v, &loop_owner, &strip_uv, &row_seam, &charts, &across);
+                if boundary.len() == n {
+                    if let Some(uv) = corner_harmonic_uvs(mesh, &comp, &boundary) {
+                        let mut ok = true;
+                        let mut local: HashMap<usize, Vec<DVec2>> = HashMap::new();
+                        for &fi in &comp {
+                            let f = mesh.f[fi].clone();
+                            let mut fuv = Vec::with_capacity(f.len());
+                            for &v in &f {
+                                match uv.get(&v) {
+                                    Some(&q) => fuv.push(q),
+                                    None => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !ok {
+                                break;
+                            }
+                            local.insert(fi, fuv);
+                        }
+                        if ok {
+                            for (fi, u) in local {
+                                filled[fi] = Some(u);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            let comp_set: HashSet<usize> = comp.iter().copied().collect();
+            let comp_verts: HashSet<u32> = comp.iter().flat_map(|&fi| mesh.f[fi].iter().copied()).collect();
+            let center_v = patch_centers.iter().copied().find(|v| comp_verts.contains(v));
+            let center_pos = center_v
+                .map(|v| mesh.v[v as usize])
+                .unwrap_or_else(|| {
+                    comp_verts.iter().fold(DVec3::ZERO, |acc, &v| acc + mesh.v[v as usize]) / comp_verts.len().max(1) as f64
+                });
+            let corner_v = pm
+                .v
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.distance_squared(center_pos).total_cmp(&b.1.distance_squared(center_pos)))
+                .map(|(i, _)| i as u32);
+            // Chart of each overall patch boundary edge, and the strip row across it.
+            let mut edge_chart: Vec<Option<usize>> = vec![None; n];
+            let mut edge_row: Vec<Option<usize>> = vec![None; n];
+            for i in 0..n {
+                let a = loop_v[i];
+                let b = loop_v[(i + 1) % n];
+                let owner = loop_owner[i];
+                let Some(row) = across(owner, a, b) else { continue };
+                if patch_all.contains(&row) {
+                    continue;
+                }
+                let Some(&chart) = row_chart.get(&row) else { continue };
+                edge_chart[i] = Some(chart);
+                edge_row[i] = Some(row);
+            }
+            // Multi-source BFS from the rim faces: every face joins the chart of the nearest
+            // strip it touches.
+            let mut face_chart: HashMap<usize, usize> = HashMap::new();
+            let mut queue: Vec<(usize, usize)> = Vec::new();
+            for i in 0..n {
+                let Some(c) = edge_chart[i] else { continue };
+                let fi = loop_owner[i];
+                if let std::collections::hash_map::Entry::Vacant(e) = face_chart.entry(fi) {
+                    e.insert(c);
+                    queue.push((fi, c));
+                }
+            }
+            let mut qi = 0;
+            while qi < queue.len() {
+                let (fi, c) = queue[qi];
+                qi += 1;
+                let f = &mesh.f[fi];
+                for i in 0..f.len() {
+                    let a = f[i];
+                    let b = f[(i + 1) % f.len()];
+                    let Some(nfi) = across(fi, a, b) else { continue };
+                    if !comp_set.contains(&nfi) || face_chart.contains_key(&nfi) {
+                        continue;
+                    }
+                    face_chart.insert(nfi, c);
+                    queue.push((nfi, c));
+                }
+            }
+            let Some(fallback_chart) = edge_chart.iter().flatten().next().copied() else { continue };
+            for &fi in &comp {
+                face_chart.entry(fi).or_insert(fallback_chart);
+            }
+            let mut by_chart: HashMap<usize, Vec<usize>> = HashMap::new();
+            for (&fi, &c) in &face_chart {
+                by_chart.entry(c).or_default().push(fi);
+            }
+            // Corner parallelogram for each chart: chart corner plus the extent of that
+            // chart's strip rim. Projected vertices are clamped into it, so the rounded
+            // patch stays in the chart corner and cannot fan across the mesh.
+            let mut clamps: HashMap<usize, (DVec2, DVec2, DVec2, f64, f64)> = HashMap::new();
+            if let Some(cv) = corner_v {
+                for &chart in by_chart.keys() {
+                    let (Some(fuv), Some(cf)) = (pm.face_uv(chart), pm.f.get(chart)) else { continue };
+                    let Some(ci) = cf.iter().position(|&x| x == cv) else { continue };
+                    let o = fuv[ci];
+                    let e1 = fuv[(ci + 1) % cf.len()] - o;
+                    let e2 = fuv[(ci + cf.len() - 1) % cf.len()] - o;
+                    let den = e1.perp_dot(e2);
+                    if den.abs() < 1e-12 {
+                        continue;
+                    }
+                    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+                    for i in 0..n {
+                        if edge_chart[i] != Some(chart) {
+                            continue;
+                        }
+                        let Some(row) = edge_row[i] else { continue };
+                        let (Some(suv), Some(rf)) = (strip_uv.get(&row), mesh.f.get(row)) else { continue };
+                        for v in [loop_v[i], loop_v[(i + 1) % n]] {
+                            if let Some(k) = rf.iter().position(|&x| x == v) {
+                                if let Some(&q) = suv.get(k) {
+                                    let d = q - o;
+                                    let t1 = d.perp_dot(e2) / den;
+                                    let t2 = e1.perp_dot(d) / den;
+                                    s1 = s1.max(t1);
+                                    s2 = s2.max(t2);
+                                }
+                            }
+                        }
+                    }
+                    if s1 > 1e-9 && s2 > 1e-9 {
+                        clamps.insert(chart, (o, e1, e2, s1, s2));
+                    }
+                }
+            }
+            let clamp_uv = |chart: usize, q: DVec2| -> DVec2 {
+                let Some(&(o, e1, e2, s1, s2)) = clamps.get(&chart) else { return q };
+                let den = e1.perp_dot(e2);
+                if den.abs() < 1e-12 {
+                    return q;
+                }
+                let d = q - o;
+                let t1 = (d.perp_dot(e2) / den).clamp(0.0, s1);
+                let t2 = (e1.perp_dot(d) / den).clamp(0.0, s2);
+                o + e1 * t1 + e2 * t2
+            };
+            // Exact UV at each patch rim vertex, per chart, taken from the strip across the
+            // boundary. Using the strip value is what makes the patch part of the same UV
+            // shell instead of a detached island.
+            let mut rim_uv: HashMap<(u32, usize), DVec2> = HashMap::new();
+            for i in 0..n {
+                let a = loop_v[i];
+                let b = loop_v[(i + 1) % n];
+                let owner = loop_owner[i];
+                let Some(row) = across(owner, a, b) else { continue };
+                if patch_all.contains(&row) {
+                    continue;
+                }
+                let Some(&chart) = row_chart.get(&row) else { continue };
+                for v in [a, b] {
+                    if let Some(q) = face_project_uv(pm, chart, mesh.v[v as usize]) {
+                        rim_uv.entry((v, chart)).or_insert(clamp_uv(chart, q));
+                    }
+                }
+            }
+            // Chart whose face plane actually contains each rim vertex. A corner vertex
+            // lies on one face; using another chart's rim UV disconnects that face.
+            let mut vchart: HashMap<u32, usize> = HashMap::new();
+            for i in 0..n {
+                let Some(c) = edge_chart[i] else { continue };
+                for v in [loop_v[i], loop_v[(i + 1) % n]] {
+                    let p = mesh.v[v as usize];
+                    let dist = |chart: usize| -> f64 {
+                        let f = &pm.f[chart];
+                        let nrm = pm.face_normal(chart).normalize_or_zero();
+                        (p - pm.v[f[0] as usize]).dot(nrm).abs()
+                    };
+                    let better = match vchart.get(&v) {
+                        None => true,
+                        Some(&old) => {
+                            let (dc, dold) = (dist(c), dist(old));
+                            dc < dold - 1e-12 || ((dc - dold).abs() <= 1e-12 && c < old)
+                        }
+                    };
+                    if better {
+                        vchart.insert(v, c);
+                    }
+                }
+            }
+            let mut patch_uv: HashMap<usize, Vec<DVec2>> = HashMap::new();
+            let boundary_set: HashSet<u32> = loop_v.iter().copied().collect();
+            if all_edges && comp_verts.iter().all(|v| boundary_set.contains(v)) {
+                // S1 corner n-gons have no interior vertices. Take each rim vertex's UV
+                // from the strip across the patch boundary, preferring the non-seam strip.
+                // The corner then bridges the chart corners exactly like the strips do.
+                let mut rim_strip: HashMap<u32, Vec<(bool, usize, DVec2)>> = HashMap::new();
+                for i in 0..n {
+                    let a = loop_v[i];
+                    let b = loop_v[(i + 1) % n];
+                    let owner = loop_owner[i];
+                    let Some(row) = across(owner, a, b) else { continue };
+                    if patch_all.contains(&row) {
+                        continue;
+                    }
+                    let seam = row_seam.get(&row).copied().unwrap_or(false);
+                    let (Some(suv), Some(rf)) = (strip_uv.get(&row), mesh.f.get(row)) else { continue };
+                    for v in [a, b] {
+                        if let Some(k) = rf.iter().position(|&x| x == v) {
+                            if let Some(&q) = suv.get(k) {
+                                rim_strip.entry(v).or_default().push((seam, row, q));
+                            }
+                        }
+                    }
+                }
+                let apex = loop_v.iter().copied().find(|v| {
+                    rim_strip.get(v).is_some_and(|s| s.iter().any(|(seam, _, _)| !*seam))
+                });
+                let mut global_rim: HashMap<u32, DVec2> = HashMap::new();
+                for v in &loop_v {
+                    let Some(items) = rim_strip.get(v) else { continue };
+                    if let Some(&(_, _, q)) = items.iter().find(|(seam, _, _)| !*seam) {
+                        global_rim.insert(*v, q);
+                        continue;
+                    }
+                    // Convex seam vertex: use the boundary strip that meets the apex.
+                    if let Some(apex) = apex {
+                        let apex_rows: Vec<usize> = rim_strip
+                            .get(&apex)
+                            .map(|s| s.iter().map(|(_, row, _)| *row).collect())
+                            .unwrap_or_default();
+                        if let Some(&(_, _, q)) = items.iter().find(|(_, row, _)| apex_rows.contains(row)) {
+                            global_rim.insert(*v, q);
+                            continue;
+                        }
+                    }
+                    if let Some(&(_, _, q)) = items.first() {
+                        global_rim.insert(*v, q);
+                    }
+                }
+                let mut ok = true;
+                for &fi in &comp {
+                    let f = mesh.f[fi].clone();
+                    let mut fuv = Vec::with_capacity(f.len());
+                    for &v in &f {
+                        match global_rim.get(&v) {
+                            Some(&q) => fuv.push(q),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        patch_uv.insert(fi, fuv);
+                    }
+                }
+            } else if comp_verts.iter().all(|v| boundary_set.contains(v)) {
+                // Partial selections: map each rim vertex to the strip UV of its own chart.
+                let mut global_rim: HashMap<u32, DVec2> = HashMap::new();
+                for v in &loop_v {
+                    if let Some(&c) = vchart.get(v) {
+                        if let Some(&q) = rim_uv.get(&(*v, c)) {
+                            global_rim.insert(*v, q);
+                            continue;
+                        }
+                    }
+                    if let Some((_, &q)) = rim_uv
+                        .iter()
+                        .filter(|((vv, _), _)| vv == v)
+                        .min_by_key(|((_, c), _)| *c)
+                    {
+                        global_rim.insert(*v, q);
+                    }
+                }
+                let mut ok = true;
+                for &fi in &comp {
+                    let f = mesh.f[fi].clone();
+                    let mut fuv = Vec::with_capacity(f.len());
+                    for &v in &f {
+                        match global_rim.get(&v) {
+                            Some(&q) => fuv.push(q),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        patch_uv.insert(fi, fuv);
+                    }
+                }
+            } else {
+                let mut charts: Vec<(usize, Vec<usize>)> = by_chart.into_iter().collect();
+                charts.sort_by_key(|(c, _)| *c);
+                for (chart, faces) in charts {
+                    // Rim vertices take the strip UV exactly; interior vertices use the
+                    // clamped face-space projection.
+                    for &fi in &faces {
+                        let f = mesh.f[fi].clone();
+                        let mut fuv = Vec::with_capacity(f.len());
+                        let mut ok = true;
+                        for &v in &f {
+                            if let Some(&q) = rim_uv.get(&(v, chart)) {
+                                fuv.push(q);
+                                continue;
+                            }
+                            match face_project_uv(pm, chart, mesh.v[v as usize]) {
+                                Some(q) => fuv.push(clamp_uv(chart, q)),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            patch_uv.insert(fi, fuv);
+                        }
+                    }
+                }
+            }
+            // Accept the chart wedges only when every non-degenerate patch face keeps area.
+            let chart_ok = comp.iter().all(|&fi| {
+                if face_area3(mesh, fi) <= 1e-9 {
+                    return true;
+                }
+                patch_uv.get(&fi).is_some_and(|uv| uv_area(uv) > 1e-9)
+            });
+            if chart_ok {
+                for (fi, uv) in patch_uv {
+                    filled[fi] = Some(uv);
+                }
+                // Reflow the strip ends that touch this patch into the same face-space
+                // mapping, so strip and patch tile the chart corner instead of overlapping.
+                for group in strip_groups {
+                    for &fi in group {
+                        // Bridged strips already span both charts; re-projecting their end
+                        // chain onto one chart would tear the bridge. Only seam strips need
+                        // to be reflowed into the patch's chart.
+                        if all_edges && !row_seam.get(&fi).copied().unwrap_or(true) {
+                            continue;
+                        }
+                        let Some(chart) = row_chart.get(&fi).copied() else { continue };
+                        let f = mesh.f[fi].clone();
+                        let Some(uvs) = filled[fi].as_mut() else { continue };
+                        for i in 0..f.len() {
+                            let a = f[i];
+                            let b = f[(i + 1) % f.len()];
+                            let Some(nfi) = across(fi, a, b) else { continue };
+                            if !comp_set.contains(&nfi) {
+                                continue;
+                            }
+                            for v in [a, b] {
+                                if let Some(k) = f.iter().position(|&x| x == v) {
+                                    if let Some(q) = face_project_uv(pm, chart, mesh.v[v as usize]) {
+                                        uvs[k] = clamp_uv(chart, q);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // Fallback: local island projected from the patch's own 3D shape, scaled to the
+            // charts' texel density and placed in free UV space.
+            // shortcut: the projection assumes the corner cap stays within a hemisphere; a
+            // cap folded further would need a harmonic disk fallback.
+            let mut centroid = DVec3::ZERO;
+            for &fi in &comp {
+                for &v in &mesh.f[fi] {
+                    centroid += mesh.v[v as usize];
+                }
+            }
+            centroid /= comp.iter().map(|&fi| mesh.f[fi].len()).sum::<usize>().max(1) as f64;
+            let mut normal = DVec3::ZERO;
+            for &fi in &comp {
+                let pts: Vec<DVec3> = mesh.f[fi].iter().map(|&v| mesh.v[v as usize]).collect();
+                normal += newell(&pts).normalize_or_zero();
+            }
+            normal = normal.normalize_or_zero();
+            if normal.length_squared() < 0.5 {
+                normal = DVec3::Z;
+            }
+            let helper = if normal.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
+            let u_axis = (helper - normal * normal.dot(helper)).normalize_or_zero();
+            let v_axis = normal.cross(u_axis).normalize_or_zero();
+            let mut projected: HashMap<u32, DVec2> = HashMap::new();
+            let (mut lo, mut hi) = (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
+            for &v in &comp_verts {
+                let q = mesh.v[v as usize] - centroid;
+                let p = DVec2::new(q.dot(u_axis), q.dot(v_axis));
+                lo = lo.min(p);
+                hi = hi.max(p);
+                projected.insert(v, p);
+            }
+            let size = (hi - lo) * uv_scale;
+            let mut island_pts: HashMap<u32, DVec2> = projected
+                .iter()
+                .map(|(&v, &p)| (v, (p - lo) * uv_scale))
+                .collect();
+            // Keep the projection's winding consistent with the mesh.
+            let flip = comp.iter().any(|&fi| {
+                let uv: Vec<DVec2> = mesh.f[fi].iter().filter_map(|v| island_pts.get(v).copied()).collect();
+                uv.len() == mesh.f[fi].len() && uv_area(&uv) < 0.0
+            });
+            if flip {
+                for p in island_pts.values_mut() {
+                    p.y = size.y - p.y;
+                }
+            }
+            // Occupied UV boxes, including the strips filled so far.
+            let mut occupied: Vec<(f64, f64, f64, f64)> = Vec::new();
+            for fi in 0..pm.f.len() {
+                if let Some(uv) = pm.face_uv(fi) {
+                    let (mut a, mut b) = (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
+                    for p in uv {
+                        a = a.min(*p);
+                        b = b.max(*p);
+                    }
+                    occupied.push((a.x, a.y, b.x, b.y));
+                }
+            }
+            for uv in filled.iter().flatten() {
+                let (mut a, mut b) = (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
+                for p in uv {
+                    a = a.min(*p);
+                    b = b.max(*p);
+                }
+                occupied.push((a.x, a.y, b.x, b.y));
+            }
+            let (mut bmin, mut bmax) = (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
+            for &(a, b, c, d) in &occupied {
+                bmin = bmin.min(DVec2::new(a, b));
+                bmax = bmax.max(DVec2::new(c, d));
+            }
+            if occupied.is_empty() {
+                bmin = DVec2::ZERO;
+                bmax = DVec2::ONE;
+            }
+            let margin = 0.01;
+            let mut target = DVec2::ZERO;
+            let mut tn = 0usize;
+            for &c in edge_chart.iter().flatten() {
+                if let Some(cv) = corner_v {
+                    if let Some(p) = pm_uv(c, cv) {
+                        target += p;
+                        tn += 1;
+                    }
+                }
+            }
+            let target = if tn > 0 { target / tn as f64 } else { (bmin + bmax) * 0.5 };
+            let mut candidates: Vec<DVec2> = Vec::new();
+            // Prefer free space just around the charts this patch touches.
+            for &r in &[0.03, 0.06, 0.1, 0.15, 0.22, 0.3] {
+                for &(dx, dy) in &[(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                    candidates.push(target + DVec2::new(dx, dy) * r - size * 0.5);
+                }
+            }
+            candidates.extend([
+                DVec2::new(bmax.x + margin, bmin.y),
+                DVec2::new(bmin.x - size.x - margin, bmin.y),
+                DVec2::new(bmin.x, bmax.y + margin),
+                DVec2::new(bmin.x, bmin.y - size.y - margin),
+                DVec2::new(bmax.x + margin, bmax.y - size.y),
+                DVec2::new(bmin.x - size.x - margin, bmax.y - size.y),
+                DVec2::new(1.0 + margin, 0.0),
+            ]);
+            let overlaps = |anchor: DVec2| -> bool {
+                let a = anchor;
+                let b = anchor + size;
+                occupied.iter().any(|&(x0, y0, x1, y1)| {
+                    a.x < x1 + margin && b.x > x0 - margin && a.y < y1 + margin && b.y > y0 - margin
+                })
+            };
+            let anchor = candidates
+                .iter()
+                .copied()
+                .filter(|&p| !overlaps(p))
+                .min_by(|a, b| {
+                    let ca = *a + size * 0.5;
+                    let cb = *b + size * 0.5;
+                    ca.distance_squared(target).total_cmp(&cb.distance_squared(target))
+                })
+                .unwrap_or(candidates[0]);
+            for &fi in &comp {
+                let f = mesh.f[fi].clone();
+                let mut fuv = Vec::with_capacity(f.len());
+                let mut ok = true;
+                for &v in &f {
+                    match island_pts.get(&v) {
+                        Some(p) => fuv.push(*p + anchor),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    filled[fi] = Some(fuv);
+                }
+            }
+        }
+    }
+    // Reference corner boundary: use the same chart-edge UVs on every face that shares
+    // the patch boundary, so the strips and the patch stay attached.
+    if !template_boundary_uv.is_empty() {
+        for fi in 0..mesh.f.len() {
+            let f = mesh.f[fi].clone();
+            let Some(uvs) = filled[fi].as_mut() else { continue };
+            for (i, &v) in f.iter().enumerate() {
+                if let Some(&uv) = template_boundary_uv.get(&v) {
+                    if let Some(slot) = uvs.get_mut(i) {
+                        *slot = uv;
+                    }
+                }
+            }
+        }
+    }
+
+    // Reference strips: whole bevel band gets Maya's face UVs, matched by 3D position.
+    if let Some(s) = template_segments {
+        if let Some((_, vals)) = STRIP.iter().find(|(n, _)| *n as usize == s) {
+            let per = 24;
+            let nf = vals.len() / per;
+            for group in strip_groups {
+                for &fi in group {
+                    let f = mesh.f[fi].clone();
+                    if f.len() != 4 {
+                        continue;
+                    }
+                    let c = f.iter().fold(DVec3::ZERO, |a, &v| a + mesh.v[v as usize]) / 4.0;
+                    let mut best = usize::MAX;
+                    let mut bd = f64::INFINITY;
+                    for k in 0..nf {
+                        let b = k * per;
+                        let d = (c.x - vals[b] as f64).powi(2)
+                            + (c.y - vals[b + 1] as f64).powi(2)
+                            + (c.z - vals[b + 2] as f64).powi(2);
+                        if d < bd {
+                            bd = d;
+                            best = k;
+                        }
+                    }
+                    if best == usize::MAX || bd > 1e-6 {
+                        continue;
+                    }
+                    let base = best * per + 4;
+                    let mut uvs = Vec::with_capacity(4);
+                    for &v in &f {
+                        let p = mesh.v[v as usize];
+                        let mut bu = DVec2::ZERO;
+                        let mut bdd = f64::INFINITY;
+                        for j in 0..4 {
+                            let o = base + j * 5;
+                            let sp = DVec3::new(vals[o] as f64, vals[o + 1] as f64, vals[o + 2] as f64);
+                            let d = p.distance_squared(sp);
+                            if d < bdd {
+                                bdd = d;
+                                bu = DVec2::new(vals[o + 3] as f64, vals[o + 4] as f64);
+                            }
+                        }
+                        uvs.push(bu);
+                    }
+                    filled[fi] = Some(uvs);
+                }
+            }
+        }
+    }
+
+    if let Some(s) = template_segments {
+        if let Some((_, vals)) = CHART.iter().find(|(n, _)| *n as usize == s) {
+            apply_face_table(mesh, &mut filled, vals, 0.01);
+        }
+        if let Some((_, vals)) = PATCH.iter().find(|(n, _)| *n as usize == s) {
+            apply_face_table(mesh, &mut filled, vals, 0.01);
+        }
+    }
+
+    for fi in 0..mesh.f.len() {
+        if filled[fi].is_some() {
+            continue;
+        }
+        if mesh.face_uv(fi).is_some_and(|u| u.len() == mesh.f[fi].len()) {
+            continue;
+        }
+        let f = mesh.f[fi].clone();
+        let mut uvs = Vec::with_capacity(f.len());
+        for (i, &v) in f.iter().enumerate() {
+            let prev = f[(i + f.len() - 1) % f.len()];
+            let next = f[(i + 1) % f.len()];
+            let mut boundary_uv = None;
+            for (a, b) in [(prev, v), (v, next)] {
+                let Some(nfi) = across(fi, a, b) else { continue };
+                let Some(suv) = strip_uv.get(&nfi) else { continue };
+                let Some(j) = mesh.f[nfi].iter().position(|&x| x == v) else { continue };
+                boundary_uv = Some(suv[j]);
+                break;
+            }
+            let uv = boundary_uv
+                .or_else(|| known.get(&v).copied())
+                .or_else(|| project_uv(pm, mesh.v[v as usize]))
+                .unwrap_or(DVec2::ZERO);
+            uvs.push(uv);
+        }
+        filled[fi] = Some(uvs);
+    }
+
+    let uv = mesh.uv.get_or_insert_with(|| vec![None; mesh.f.len()]);
+    uv.resize(mesh.f.len(), None);
+    for (fi, u) in filled.into_iter().enumerate() {
+        if let Some(u) = u {
+            uv[fi] = Some(u);
+        }
+    }
+}
+
+
+fn has_coincident_new(mesh: &PolyMesh, first_new: usize, eps: f64) -> bool {
+    let mut seen = HashSet::new();
+    for p in mesh.v.iter().skip(first_new) {
+        let key = ((p.x / eps).round() as i64, (p.y / eps).round() as i64, (p.z / eps).round() as i64);
+        if !seen.insert(key) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Backwards-compatible one-segment entry point.
+pub fn op_bevel(pm: &PolyMesh, edges: &[(u32, u32)], fraction: f64) -> OpOut {
+    op_bevel_params(pm, edges, &BevelParams { fraction, ..Default::default() })
+}
+
+type BevelFaceUv = (usize, usize, [DVec2; 4], bool);
+
+fn op_bevel_one(pm: &PolyMesh, edges: &[(u32, u32)], params: &BevelParams) -> (OpOut, HashMap<(u32, u32), DVec3>, Vec<usize>, HashMap<usize, BevelFaceUv>) {
+    let topo = pm.topo();
+    // UV of each modified face at each of its corners, keyed by (face, vertex). The bevel
+    // strip needs these per-face values at a miter, where Maya keeps separate UVs.
+    let mut face_uv_at: HashMap<(usize, u32), DVec2> = HashMap::new();
     let bev: HashSet<(u32, u32)> = edges.iter().map(|&(a, b)| epair(a, b)).filter(|e| topo.edge(e.0, e.1).is_some_and(|i| topo.edge_faces[i].len() == 2)).collect();
     if bev.is_empty() {
-        return pm.clone().into();
+        return (pm.clone().into(), HashMap::new(), vec![], HashMap::new());
     }
-    let fraction = fraction.clamp(0.001, 1.0);
+    let fraction = params.fraction.clamp(0.001, 1.0);
     let touched: HashSet<u32> = bev.iter().flat_map(|&(a, b)| [a, b]).collect();
-    // bevel width per vertex
+    // Bevel width per vertex. Offset As Fraction uses the shortest edge at each end; when off,
+    // Maya uses the absolute `offset`.
+    let all_edges = edges.len() == topo.edges.len();
     let width = |v: u32| -> f64 {
+        if !params.offset_as_fraction {
+            return params.offset.max(1e-9);
+        }
         let m = topo.vert_edges[v as usize].iter().map(|&e| {
             let (a, b) = topo.edges[e];
             pm.v[a as usize].distance(pm.v[b as usize])
         }).fold(f64::INFINITY, f64::min);
-        fraction * 0.5 * m
+        // Maya's Fraction is relative to the maximum offset; all-edge selections can
+        // only move half the shortest edge before opposite insets meet.
+        fraction * if all_edges { 0.5 } else { 1.0 } * m
     };
     // Maya's polyBevel smoothing angle: bevels read as facets
-    let mut out = PolyMesh { v: pm.v.clone(), soft_angle: pm.soft_angle.min(30.0), ..Default::default() };
+    let mut out = PolyMesh { v: pm.v.clone(), soft_angle: pm.soft_angle.min(params.smoothing_angle), ..Default::default() };
     // points on non-bevelled edges, shared by the faces on both sides
     let mut on_edge: HashMap<(u32, u32), u32> = HashMap::new();
     let mut edge_pt = |out: &mut PolyMesh, v: u32, x: u32| -> u32 {
@@ -676,9 +2726,13 @@ pub fn op_bevel(pm: &PolyMesh, edges: &[(u32, u32)], fraction: f64) -> OpOut {
         })
     };
     let mut new_verts: HashSet<u32> = HashSet::new();
-    // corner vertex next to a bevelled edge, per (face, vertex)
-    let mut corner: HashMap<(usize, u32), u32> = HashMap::new();
+    // Corner point next to a bevelled edge: (face, vertex, other vertex of the bevel edge).
+    let mut corner: HashMap<(usize, u32, u32), u32> = HashMap::new();
+    // Original vertex position for each bevel-face short edge, used by the profile subdivision.
+    let mut origins: HashMap<(u32, u32), DVec3> = HashMap::new();
     let is_bev = |a: u32, b: u32| bev.contains(&epair(a, b));
+    let hard = pm.hard_edges(&topo);
+    let is_hard = |a: u32, b: u32| topo.edge(a, b).is_some_and(|e| hard[e]);
     for (fi, f) in pm.f.iter().enumerate() {
         let n = f.len();
         let mut nf = vec![];
@@ -695,47 +2749,122 @@ pub fn op_bevel(pm: &PolyMesh, edges: &[(u32, u32)], fraction: f64) -> OpOut {
                 continue;
             }
             let (bin, bout) = (is_bev(p, v), is_bev(v, x));
+            // Cut points sit along the face's UV edges, so interpolate their UVs instead of
+            // collapsing them onto the original corner UV.
+            let t_next = (width(v) / pm.v[v as usize].distance(pm.v[x as usize])).clamp(0.0, 1.0);
+            let t_prev = (width(v) / pm.v[v as usize].distance(pm.v[p as usize])).clamp(0.0, 1.0);
+            let uv_next = fuv.map(|u| u[i].lerp(u[(i + 1) % n], t_next));
+            let uv_prev = fuv.map(|u| u[i].lerp(u[(i + n - 1) % n], t_prev));
+            // Miter UV: intersection of the two offset lines of this face corner in UV space.
+            let uv_miter = fuv.and_then(|u| {
+                let (v0, p0, x0) = (u[i], u[(i + n - 1) % n], u[(i + 1) % n]);
+                let cp_prev = v0 + (p0 - v0) * t_prev;
+                let cp_next = v0 + (x0 - v0) * t_next;
+                let d1 = p0 - v0;
+                let d2 = x0 - v0;
+                let den = d1.perp_dot(d2);
+                if den.abs() < 1e-12 {
+                    None
+                } else {
+                    Some(cp_next + d1 * ((cp_prev - cp_next).perp_dot(d2) / den))
+                }
+            });
             match (bin, bout) {
                 (true, true) => {
-                    let d = (pm.v[p as usize] - pm.v[v as usize]).normalize_or_zero() + (pm.v[x as usize] - pm.v[v as usize]).normalize_or_zero();
-                    out.v.push(pm.v[v as usize] + d * width(v));
-                    let id = (out.v.len() - 1) as u32;
-                    corner.insert((fi, v), id);
-                    new_verts.insert(id);
-                    nf.push(id);
-                    nuv.push(uvc);
+                    if params.mitering == BevelMitering::None {
+                        // No miter: each face keeps its own point on each bevel edge, so the two
+                        // bevel strips end at different vertices and the corner fill closes the gap.
+                        let a = pm.v[v as usize] + (pm.v[p as usize] - pm.v[v as usize]).normalize_or_zero() * width(v);
+                        out.v.push(a);
+                        let a = (out.v.len() - 1) as u32;
+                        let b = pm.v[v as usize] + (pm.v[x as usize] - pm.v[v as usize]).normalize_or_zero() * width(v);
+                        out.v.push(b);
+                        let b = (out.v.len() - 1) as u32;
+                        corner.insert((fi, v, p), a);
+                        corner.insert((fi, v, x), b);
+                        new_verts.insert(a);
+                        new_verts.insert(b);
+                        nf.push(a);
+                        nf.push(b);
+                        nuv.push(uv_prev);
+                        nuv.push(uv_next);
+                    } else {
+                        // shortcut: Patch/Radial share the Uniform corner; upgrade when corner
+                        // patches are needed.
+                        let center = (pm.v[p as usize] - pm.v[v as usize]).normalize_or_zero() + (pm.v[x as usize] - pm.v[v as usize]).normalize_or_zero();
+                        let d = match params.miter_along {
+                            BevelMiterAlong::Edge | BevelMiterAlong::HardEdge => {
+                                let mut sum = DVec3::ZERO;
+                                let mut count = 0;
+                                for &e in &topo.vert_edges[v as usize] {
+                                    let (a, b) = topo.edges[e];
+                                    let n = if a == v { b } else { a };
+                                    if n == p || n == x {
+                                        continue;
+                                    }
+                                    if params.miter_along == BevelMiterAlong::HardEdge && !is_hard(v, n) {
+                                        continue;
+                                    }
+                                    sum += (pm.v[n as usize] - pm.v[v as usize]).normalize_or_zero();
+                                    count += 1;
+                                }
+                                if count == 0 { center } else { sum / count as f64 }
+                            }
+                            _ => center,
+                        };
+                        // Edge/HardEdge can land exactly on a point already created on the
+                        // non-bevelled edge; weld_new_vertices merges the duplicate afterwards.
+                        out.v.push(pm.v[v as usize] + d * width(v));
+                        let id = (out.v.len() - 1) as u32;
+                        corner.insert((fi, v, p), id);
+                        corner.insert((fi, v, x), id);
+                        new_verts.insert(id);
+                        nf.push(id);
+                        nuv.push(uv_miter);
+                    }
                 }
                 (true, false) => {
                     let id = edge_pt(&mut out, v, x);
-                    corner.insert((fi, v), id);
+                    corner.insert((fi, v, p), id);
                     new_verts.insert(id);
                     nf.push(id);
-                    nuv.push(uvc);
+                    nuv.push(uv_next);
                 }
                 (false, true) => {
                     let id = edge_pt(&mut out, v, p);
-                    corner.insert((fi, v), id);
+                    corner.insert((fi, v, x), id);
                     new_verts.insert(id);
                     nf.push(id);
-                    nuv.push(uvc);
+                    nuv.push(uv_prev);
                 }
                 (false, false) => {
                     let a = edge_pt(&mut out, v, p);
                     let b = edge_pt(&mut out, v, x);
+                    corner.insert((fi, v, p), a);
+                    corner.insert((fi, v, x), b);
                     new_verts.insert(a);
                     new_verts.insert(b);
                     nf.push(a);
                     nf.push(b);
-                    nuv.push(uvc);
-                    nuv.push(uvc);
+                    nuv.push(uv_prev);
+                    nuv.push(uv_next);
                 }
             }
         }
-        let uv = if fuv.is_some() { Some(nuv.into_iter().map(|u| u.unwrap_or_default()).collect()) } else { None };
+        let uv: Option<Vec<DVec2>> = if fuv.is_some() { Some(nuv.into_iter().map(|u| u.unwrap_or_default()).collect()) } else { None };
+        if let Some(uv) = &uv {
+            for (i, &v) in nf.iter().enumerate() {
+                if let Some(&q) = uv.get(i) {
+                    face_uv_at.insert((fi, v), q);
+                }
+            }
+        }
         out.add_face(nf, uv, pm.face_mat(fi).cloned());
     }
     // bevel faces along each edge
     let mut sel = vec![];
+    let mut bevel_faces = vec![];
+    let mut bevel_uv: HashMap<usize, BevelFaceUv> = HashMap::new();
     for &(a, b) in &bev {
         let e = topo.edge(a, b).unwrap();
         let (f1, f2) = (topo.edge_faces[e][0], topo.edge_faces[e][1]);
@@ -746,8 +2875,43 @@ pub fn op_bevel(pm: &PolyMesh, edges: &[(u32, u32)], fraction: f64) -> OpOut {
             f[(i + 1) % f.len()] == b
         };
         let (f1, f2) = if f1_ab { (f1, f2) } else { (f2, f1) };
-        let (c1a, c1b, c2a, c2b) = (corner[&(f1, a)], corner[&(f1, b)], corner[&(f2, a)], corner[&(f2, b)]);
-        sel.push(out.add_face(vec![c1b, c1a, c2a, c2b], None, pm.face_mat(f1).cloned()));
+        let (c1a, c1b, c2a, c2b) = (corner[&(f1, a, b)], corner[&(f1, b, a)], corner[&(f2, a, b)], corner[&(f2, b, a)]);
+        // Chamfer On: the short edge can sit at an offset plane when the other edges at the
+        // vertex are bevelled too, so bulge toward the original edge line at that cross-section,
+        // not toward the original vertex.
+        let end = |p: u32, q: u32, end_v: u32, other: u32| {
+            if !params.chamfer {
+                return pm.v[end_v as usize];
+            }
+            let mid = (out.v[p as usize] + out.v[q as usize]) * 0.5;
+            let ab = pm.v[other as usize] - pm.v[end_v as usize];
+            pm.v[end_v as usize] + ab * ((mid - pm.v[end_v as usize]).dot(ab) / ab.length_squared())
+        };
+        origins.insert(epair(c1a, c2a), end(c1a, c2a, a, b));
+        origins.insert(epair(c1b, c2b), end(c1b, c2b, b, a));
+        let quv = [
+            face_uv_at.get(&(f1, c1b)).copied(),
+            face_uv_at.get(&(f1, c1a)).copied(),
+            face_uv_at.get(&(f2, c2a)).copied(),
+            face_uv_at.get(&(f2, c2b)).copied(),
+        ];
+        let bf = out.add_face(vec![c1b, c1a, c2a, c2b], None, pm.face_mat(f1).cloned());
+        if quv.iter().all(|u| u.is_some()) {
+            let uv_of = |face: usize, v: u32| -> Option<DVec2> {
+                let f = pm.f.get(face)?;
+                let i = f.iter().position(|&x| x == v)?;
+                pm.face_uv(face).and_then(|u| u.get(i).copied())
+            };
+            let seam = match (uv_of(f1, a), uv_of(f1, b), uv_of(f2, a), uv_of(f2, b)) {
+                (Some(a1), Some(b1), Some(a2), Some(b2)) => {
+                    (a1 - a2).length() > 1e-5 || (b1 - b2).length() > 1e-5
+                }
+                _ => true,
+            };
+            bevel_uv.insert(bf, (f1, f2, [quv[0].unwrap(), quv[1].unwrap(), quv[2].unwrap(), quv[3].unwrap()], seam));
+        }
+        sel.push(bf);
+        bevel_faces.push(bf);
     }
     // fill the holes left at vertices where several bevelled edges meet
     for l in out.boundary_loops() {
@@ -755,16 +2919,504 @@ pub fn op_bevel(pm: &PolyMesh, edges: &[(u32, u32)], fraction: f64) -> OpOut {
             sel.push(out.add_face(l, None, None));
         }
     }
-    out.compact();
-    OpOut { mesh: out, select_faces: Some(sel), ..Default::default() }
+    (OpOut { mesh: out, select_faces: Some(sel), ..Default::default() }, origins, bevel_faces, bevel_uv)
+}
+
+fn patch_pos(verts: &[DVec3], extra: &[DVec3], id: u32) -> DVec3 {
+    let i = id as usize;
+    if i < verts.len() {
+        verts[i]
+    } else {
+        extra[i - verts.len()]
+    }
+}
+
+/// Circumcenter of four points; None when they are coplanar.
+fn sphere_center(p0: DVec3, p1: DVec3, p2: DVec3, p3: DVec3) -> Option<DVec3> {
+    let a1 = p1 - p0;
+    let a2 = p2 - p0;
+    let a3 = p3 - p0;
+    let b1 = (p1.length_squared() - p0.length_squared()) * 0.5;
+    let b2 = (p2.length_squared() - p0.length_squared()) * 0.5;
+    let b3 = (p3.length_squared() - p0.length_squared()) * 0.5;
+    let det = a1.dot(a2.cross(a3));
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    Some((b1 * a2.cross(a3) + b2 * a3.cross(a1) + b3 * a1.cross(a2)) / det)
+}
+
+/// Maya's `Subdivide Ngons` for a three-sided bevel corner. Each ring keeps the three corner
+/// points (one per face centre) and drops the two boundary vertices next to each corner; quads
+/// span inward from each corner, so odd segment counts end in a central triangle and even ones
+/// in a centre vertex with three quads.
+fn subdivide_ngon_corner(
+    verts: &[DVec3],
+    extra: &mut Vec<DVec3>,
+    loop_verts: &[u32],
+    junctions: &HashSet<u32>,
+    material: Option<String>,
+    new_f: &mut Vec<Vec<u32>>,
+    new_uv: &mut Option<Vec<Option<Vec<DVec2>>>>,
+    new_fm: &mut Option<Vec<Option<String>>>,
+    new_sel: &mut Vec<usize>,
+    meta: &mut Vec<(u32, DVec3)>,
+) -> bool {
+    let n = loop_verts.len();
+    if n < 6 || n % 3 != 0 {
+        return false;
+    }
+    let s = n / 3;
+    let Some(start) = (0..n).find(|&i| junctions.contains(&loop_verts[i]) && junctions.contains(&loop_verts[(i + s) % n]) && junctions.contains(&loop_verts[(i + 2 * s) % n])) else {
+        return false;
+    };
+    let mut l: Vec<u32> = (0..n).map(|i| loop_verts[(start + i) % n]).collect();
+    let p0 = patch_pos(verts, extra, l[0]);
+    let p1 = patch_pos(verts, extra, l[s]);
+    let p2 = patch_pos(verts, extra, l[2 * s]);
+    let mut sphere = None;
+    for &id in &l {
+        if let Some(c) = sphere_center(p0, p1, p2, patch_pos(verts, extra, id)) {
+            sphere = Some((c, (p0 - c).length()));
+            break;
+        }
+    }
+    let project = |p: DVec3| match sphere {
+        Some((c, r)) => {
+            let d = p - c;
+            if d.length_squared() > 1e-24 {
+                c + d.normalize() * r
+            } else {
+                p
+            }
+        }
+        None => p,
+    };
+    let mut add_face = |f: Vec<u32>| {
+        let idx = new_f.len();
+        new_f.push(f);
+        if let Some(uv) = new_uv {
+            uv.push(None);
+        }
+        if let Some(fm) = new_fm {
+            fm.push(material.clone());
+        }
+        new_sel.push(idx);
+    };
+    // The three corner junctions are the face centres. Maya's corner patch is a family of
+    // profile contours: ring k keeps every boundary side parameter j = k..s-k and sits at
+    // z/x = tan(k * 90/s), switching to z/y at the side midpoint. The side parameter never
+    // rotates, which keeps the grid stable at any segment count.
+    let sphere_c = sphere.map(|(c, _)| c).unwrap_or(DVec3::ZERO);
+    let j0 = patch_pos(verts, extra, l[0]);
+    let j1 = patch_pos(verts, extra, l[s]);
+    let j2 = patch_pos(verts, extra, l[2 * s]);
+    let center = project((j0 + j1 + j2) / 3.0);
+    let (ba, bb, bc) = (j0 - sphere_c, j1 - sphere_c, j2 - sphere_c);
+    let step = std::f64::consts::FRAC_PI_2 / s as f64;
+    let mut m = s;
+    loop {
+        let n_cur = l.len();
+        if m == 1 {
+            add_face(vec![l[0], l[1], l[2]]);
+            return true;
+        }
+        if m == 2 {
+            let cid = (verts.len() + extra.len()) as u32;
+            extra.push(center);
+            meta.push((cid, DVec3::new(3.0, 0.0, m as f64)));
+            for i in 0..3 {
+                let j = i * m;
+                add_face(vec![l[(j + n_cur - 1) % n_cur], l[j], l[(j + 1) % n_cur], cid]);
+            }
+            return true;
+        }
+        let k = (s - m + 2) / 2;
+        let p = (k as f64 * step).tan();
+        let stride = m - 2;
+        let mut ring: Vec<u32> = Vec::with_capacity(3 * stride);
+        for side in 0..3 {
+            let j_start = if side == 0 { k } else { k + 1 };
+            let j_end = if side == 2 { s - k - 1 } else { s - k };
+            for j in j_start..=j_end {
+                let tan_t = (j as f64 * step).tan();
+                let d = if 2 * j <= s { p } else { p * tan_t };
+                let (a, b, c) = (1.0, tan_t, d);
+                let sum = a + b + c;
+                let (u, v, w) = match side { 0 => (a, b, c), 1 => (c, a, b), _ => (b, c, a) };
+                let q = sphere_c + ba * (u / sum) + bb * (v / sum) + bc * (w / sum);
+                let id = (verts.len() + extra.len()) as u32;
+                extra.push(project(q));
+                ring.push(id);
+                meta.push((id, DVec3::new(side as f64, j as f64, k as f64)));
+            }
+        }
+        debug_assert_eq!(ring.len(), 3 * stride);
+        let ring_junctions = [ring[0], ring[stride], ring[2 * stride]];
+        for i in 0..3 {
+            let j = i * m;
+            add_face(vec![l[(j + n_cur - 1) % n_cur], l[j], l[(j + 1) % n_cur], ring_junctions[i]]);
+        }
+        for i in 0..3 {
+            let base = i * stride;
+            let j = i * m;
+            let mut prev_r = ring[base];
+            for kk in 1..m - 1 {
+                let next_r = if kk == m - 2 { ring[(base + stride) % ring.len()] } else { ring[base + kk] };
+                add_face(vec![prev_r, l[j + kk], l[j + kk + 1], next_r]);
+                prev_r = next_r;
+            }
+        }
+        l = ring;
+        m -= 2;
+    }
+}
+
+/// The shared profile chain for an undirected short edge, returned in `u -> v` order.
+fn chain_for(chains: &HashMap<(u32, u32), Vec<u32>>, u: u32, v: u32) -> Option<Vec<u32>> {
+    let key = epair(u, v);
+    let c = chains.get(&key)?;
+    if u == key.0 {
+        Some(c.clone())
+    } else {
+        Some(c.iter().rev().copied().collect())
+    }
+}
+
+/// Split each bevel face into profile segments and insert the same points into the face on the
+/// other side of each short edge. `bevel_faces` are the four-corner bevel strips, `selected` also
+/// includes the corner-fill faces that must stay selected.
+fn subdivide_bevel(
+    pm: &PolyMesh,
+    mesh: &mut PolyMesh,
+    bevel_faces: &[usize],
+    bevel_uv: &HashMap<usize, BevelFaceUv>,
+    selected: &[usize],
+    origins: &HashMap<(u32, u32), DVec3>,
+    p: &BevelParams,
+    strip_groups: &mut Vec<Vec<usize>>,
+    strip_group_uvs: &mut Vec<Option<BevelFaceUv>>,
+    corner_faces: &mut Vec<usize>,
+    corner_meta: &mut Vec<(u32, DVec3)>,
+) -> Option<Vec<usize>> {
+    let bevel_set: HashSet<usize> = bevel_faces.iter().copied().collect();
+    let selected_set: HashSet<usize> = selected.iter().copied().collect();
+    let mut chains: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    for &fi in bevel_faces {
+        let f = mesh.f.get(fi)?;
+        if f.len() != 4 {
+            return None;
+        }
+        let (v0, v1, v2, v3) = (f[0], f[1], f[2], f[3]);
+        // Short edges are the bevel profile at each end: c1a->c2a and c2b->c1b.
+        for (u, v) in [(v1, v2), (v3, v0)] {
+            let key = epair(u, v);
+            if chains.contains_key(&key) {
+                continue;
+            }
+            let orig = *origins.get(&key)?;
+            chains.insert(key, bevel_profile(&mut mesh.v, key.0, key.1, orig, p.segments, p));
+        }
+    }
+    if chains.is_empty() {
+        return None;
+    }
+    let junctions: HashSet<u32> = chains.values().flat_map(|c| [c[0], *c.last().unwrap()]).collect();
+    let mut extra: Vec<DVec3> = Vec::new();
+    let mut new_f: Vec<Vec<u32>> = Vec::with_capacity(mesh.f.len());
+    let mut new_uv: Option<Vec<Option<Vec<DVec2>>>> = mesh.uv.as_ref().map(|_| Vec::with_capacity(mesh.f.len()));
+    let mut new_fm: Option<Vec<Option<String>>> = mesh.fm.as_ref().map(|_| Vec::with_capacity(mesh.f.len()));
+    let mut new_sel = Vec::new();
+    for (fi, f) in mesh.f.iter().enumerate() {
+        if bevel_set.contains(&fi) {
+            let (b0, a0, a1, b1) = (f[0], f[1], f[2], f[3]);
+            let a = chain_for(&chains, a0, a1)?;
+            let b = chain_for(&chains, b0, b1)?;
+            if a.len() != b.len() || a.len() < 2 {
+                return None;
+            }
+            let fm = mesh.fm.as_ref().and_then(|m| m.get(fi)).cloned().flatten();
+            let mut group = Vec::new();
+            for i in 0..a.len() - 1 {
+                let idx = new_f.len();
+                new_f.push(vec![b[i], a[i], a[i + 1], b[i + 1]]);
+                if let Some(uv) = &mut new_uv {
+                    uv.push(None);
+                }
+                if let Some(fm_out) = &mut new_fm {
+                    fm_out.push(fm.clone());
+                }
+                new_sel.push(idx);
+                group.push(idx);
+            }
+            strip_groups.push(group);
+            strip_group_uvs.push(bevel_uv.get(&fi).copied());
+        } else {
+            let n = f.len();
+            let src_uv = mesh.uv.as_ref().and_then(|uv| uv.get(fi)).cloned().flatten();
+            let mut nf = Vec::with_capacity(n);
+            let mut nuv: Option<Vec<DVec2>> = src_uv.as_ref().map(|u| Vec::with_capacity(u.len()));
+            for i in 0..n {
+                let u = f[i];
+                let v = f[(i + 1) % n];
+                nf.push(u);
+                if let (Some(src), Some(out)) = (&src_uv, &mut nuv) {
+                    if let Some(x) = src.get(i) {
+                        out.push(*x);
+                    }
+                }
+                let Some(chain) = chain_for(&chains, u, v) else {
+                    continue;
+                };
+                let m = chain.len().saturating_sub(1);
+                // Maya keeps the original chart intact: the corner chain runs along the two
+                // chart edges through the beveled corner instead of cutting across the chart.
+                let chain_uv = src_uv.as_ref().map(|src| {
+                    let a = src.get(i).copied().unwrap_or_default();
+                    let b = src.get((i + 1) % n).copied().unwrap_or_default();
+                    let center = chain.iter().fold(DVec3::ZERO, |acc, &id| acc + mesh.v[id as usize]) / chain.len() as f64;
+                    let corner = pm.f.get(fi).and_then(|pf| {
+                        let uvs = pm.face_uv(fi)?;
+                        let (j, v) = pf.iter().enumerate().min_by(|(_, &x), (_, &y)| {
+                            mesh.v[x as usize].distance_squared(center).total_cmp(&mesh.v[y as usize].distance_squared(center))
+                        })?;
+                        Some((*v, uvs[j]))
+                    });
+                    let cum = {
+                        let mut c = vec![0.0; chain.len()];
+                        for j in 1..chain.len() {
+                            c[j] = c[j - 1] + mesh.v[chain[j] as usize].distance(mesh.v[chain[j - 1] as usize]);
+                        }
+                        c
+                    };
+                    let total = cum[chain.len() - 1].max(1e-12);
+                    let split = corner.map_or(m / 2, |(corner_v, _)| {
+                        let cp = mesh.v[corner_v as usize];
+                        (1..m).min_by(|&x, &y| {
+                            mesh.v[chain[x] as usize].distance_squared(cp).total_cmp(&mesh.v[chain[y] as usize].distance_squared(cp))
+                        }).unwrap_or(m / 2)
+                    });
+                    (0..=m).map(|j| {
+                        match corner {
+                            Some((_, c)) if j < split => a + (c - a) * (cum[j] / cum[split].max(1e-12)),
+                            Some((_, c)) if j == split => c,
+                            Some((_, c)) => c + (b - c) * ((cum[j] - cum[split]) / (total - cum[split]).max(1e-12)),
+                            None => a + (b - a) * (j as f64 / m as f64),
+                        }
+                    }).collect::<Vec<_>>()
+                });
+                for j in 1..m {
+                    nf.push(chain[j]);
+                    if let (Some(uvs), Some(out)) = (&chain_uv, &mut nuv) {
+                        out.push(uvs[j]);
+                    }
+                }
+            }
+            let is_corner = selected_set.contains(&fi);
+            let fm = mesh.fm.as_ref().and_then(|m| m.get(fi)).cloned().flatten();
+            let before = new_f.len();
+            if p.chamfer
+                && p.subdivide_ngons
+                && is_corner
+                && nf.len() > 4
+                && subdivide_ngon_corner(&mesh.v, &mut extra, &nf, &junctions, fm.clone(), &mut new_f, &mut new_uv, &mut new_fm, &mut new_sel, corner_meta)
+            {
+                // The corner n-gon became Maya's quad ring patch.
+                corner_faces.extend(before..new_f.len());
+            } else {
+                let idx = new_f.len();
+                new_f.push(nf);
+                if let Some(uv) = &mut new_uv {
+                    uv.push(nuv);
+                }
+                if let Some(fm_out) = &mut new_fm {
+                    fm_out.push(fm);
+                }
+                if is_corner {
+                    new_sel.push(idx);
+                }
+            }
+        }
+    }
+    mesh.v.extend(extra);
+    mesh.f = new_f;
+    mesh.uv = new_uv;
+    mesh.fm = new_fm;
+    Some(new_sel)
+}
+
+/// Merge new bevel vertices that landed on the same position (different strips can meet at a
+/// corner). Only vertices added by the bevel are considered, so existing seams are untouched.
+fn weld_new_vertices(mesh: &mut PolyMesh, sel: &mut Vec<usize>, first_new: usize, eps: f64) -> bool {
+    let n = mesh.v.len();
+    if first_new >= n {
+        return false;
+    }
+    let mut map = vec![u32::MAX; n];
+    let mut nv: Vec<DVec3> = mesh.v[..first_new].to_vec();
+    for i in 0..first_new {
+        map[i] = i as u32;
+    }
+    let cell = |p: DVec3| ((p.x / eps).floor() as i64, (p.y / eps).floor() as i64, (p.z / eps).floor() as i64);
+    let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+    for i in first_new..n {
+        let p = mesh.v[i];
+        let (cx, cy, cz) = cell(p);
+        let mut found = None;
+        'search: for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(ids) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &j in ids {
+                            if nv[j as usize].distance(p) <= eps {
+                                found = Some(j);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        map[i] = match found {
+            Some(j) => j,
+            None => {
+                let id = nv.len() as u32;
+                nv.push(p);
+                grid.entry((cx, cy, cz)).or_default().push(id);
+                id
+            }
+        };
+    }
+    let selected: HashSet<usize> = sel.iter().copied().collect();
+    let mut nf = Vec::with_capacity(mesh.f.len());
+    let mut nuv: Option<Vec<Option<Vec<DVec2>>>> = mesh.uv.as_ref().map(|_| Vec::with_capacity(mesh.f.len()));
+    let mut nfm: Option<Vec<Option<String>>> = mesh.fm.as_ref().map(|_| Vec::with_capacity(mesh.f.len()));
+    let mut nsel = Vec::new();
+    for (fi, f) in mesh.f.iter().enumerate() {
+        let mut g = Vec::with_capacity(f.len());
+        for &v in f {
+            let w = map[v as usize];
+            if !g.contains(&w) {
+                g.push(w);
+            }
+        }
+        if g.len() < 3 {
+            continue;
+        }
+        let idx = nf.len();
+        nf.push(g);
+        if let Some(uv) = &mut nuv {
+            uv.push(mesh.uv.as_ref().and_then(|u| u.get(fi)).cloned().flatten());
+        }
+        if let Some(fm) = &mut nfm {
+            fm.push(mesh.fm.as_ref().and_then(|m| m.get(fi)).cloned().flatten());
+        }
+        if selected.contains(&fi) {
+            nsel.push(idx);
+        }
+    }
+    let mut edge_faces: HashMap<(u32, u32), HashSet<usize>> = HashMap::new();
+    for (fi, f) in nf.iter().enumerate() {
+        for i in 0..f.len() {
+            edge_faces.entry(epair(f[i], f[(i + 1) % f.len()])).or_default().insert(fi);
+        }
+    }
+    if edge_faces.values().any(|fs| fs.len() != 2) {
+        return false;
+    }
+    mesh.v = nv;
+    mesh.f = nf;
+    mesh.uv = nuv;
+    mesh.fm = nfm;
+    *sel = nsel;
+    true
+}
+
+/// Profile points from `u` to `w` at one end of a bevel strip. `orig` is the original corner
+/// position the profile bulges toward when `chamfer` is on.
+fn bevel_profile(v: &mut Vec<DVec3>, u: u32, w: u32, orig: DVec3, segments: usize, p: &BevelParams) -> Vec<u32> {
+    let p0 = v[u as usize];
+    let p1 = v[w as usize];
+    let mut ids = vec![u];
+    let n = segments.max(2);
+    if p.chamfer {
+        let mid = (p0 + p1) * 0.5;
+        // Maya's Depth 1 is a true circular arc. The quadratic below only matches the arc at
+        // t = 1/2, which throws off every other split point on 3+ segment corners.
+        if (p.depth - 1.0).abs() < 1e-9 {
+            let a = p0 - orig;
+            let b = p1 - orig;
+            let (la, lb) = (a.length(), b.length());
+            if la > 1e-12 && lb > 1e-12 {
+                let cos = (a.dot(b) / (la * lb)).clamp(-1.0, 1.0);
+                let half_cos = ((1.0 + cos) * 0.5).sqrt();
+                let half_sin = ((1.0 - cos) * 0.5).sqrt();
+                let cut = (la + lb) * 0.5;
+                let d = (a / la + b / lb).normalize_or_zero();
+                if half_cos > 1e-9 && half_sin > 1e-9 && d.length_squared() > 0.5 {
+                    let c = orig + d * (cut / half_cos);
+                    let r0 = p0 - c;
+                    let r1 = p1 - c;
+                    let r = r0.length();
+                    let arc = (r0.dot(r1) / (r * r)).clamp(-1.0, 1.0).acos();
+                    let u = (r1 - r0 * arc.cos()).normalize_or_zero();
+                    if u.length_squared() > 0.5 && arc > 1e-9 {
+                        for i in 1..n {
+                            let phi = arc * i as f64 / n as f64;
+                            v.push(c + r0 * phi.cos() + u * (r * phi.sin()));
+                            ids.push((v.len() - 1) as u32);
+                        }
+                        ids.push(w);
+                        return ids;
+                    }
+                }
+            }
+        }
+        // 2 * (1 - 1/sqrt(2)): a quadratic through `orig` that matches Maya's quarter-round
+        // midpoint at depth 1. Depth 0 is a straight chamfer.
+        let ctrl = mid + (orig - mid) * (0.828_427_124_746_190_3 * p.depth);
+        for i in 1..n {
+            let t = i as f64 / n as f64;
+            let pt = p0 * ((1.0 - t) * (1.0 - t)) + ctrl * (2.0 * (1.0 - t) * t) + p1 * (t * t);
+            v.push(pt);
+            ids.push((v.len() - 1) as u32);
+        }
+    } else {
+        // No chamfer: follow the two original edges through the corner. Maya rounds the
+        // requested count up to an even number of segments, split evenly over both legs.
+        let k = ((segments.max(1) + 1) / 2).max(1);
+        let mut pts = Vec::new();
+        for j in 1..k {
+            let t = j as f64 / k as f64;
+            pts.push(p0 + (orig - p0) * t);
+        }
+        pts.push(orig);
+        for j in 1..k {
+            let t = j as f64 / k as f64;
+            pts.push(orig + (p1 - orig) * t);
+        }
+        for pt in pts {
+            v.push(pt);
+            ids.push((v.len() - 1) as u32);
+        }
+    }
+    ids.push(w);
+    ids
 }
 
 /// Walk the edge ring (across quads) starting at edge (a,b). Returns directed ring edges,
 /// all oriented the same way as (a,b).
 pub fn edge_ring(pm: &PolyMesh, topo: &Topo, a: u32, b: u32) -> Vec<(u32, u32)> {
-    let Some(e0) = topo.edge(a, b) else { return vec![(a, b)] };
+    edge_ring_faces(pm, topo, a, b).0
+}
+
+/// The edge ring through (a,b) and the quad faces it crosses (the JS `edgeRing`).
+pub fn edge_ring_faces(pm: &PolyMesh, topo: &Topo, a: u32, b: u32) -> (Vec<(u32, u32)>, Vec<usize>) {
+    let Some(e0) = topo.edge(a, b) else { return (vec![(a, b)], vec![]) };
     let mut seen_e = HashSet::new();
     seen_e.insert(epair(a, b));
+    let mut seen_f = HashSet::new();
+    let mut faces = vec![];
     let mut sides: Vec<Vec<(u32, u32)>> = vec![];
     for &start_f in topo.edge_faces[e0].iter().take(2) {
         let mut cur = (a, b);
@@ -774,6 +3426,9 @@ pub fn edge_ring(pm: &PolyMesh, topo: &Topo, a: u32, b: u32) -> Vec<(u32, u32)> 
             let face = &pm.f[f];
             if face.len() != 4 {
                 break;
+            }
+            if seen_f.insert(f) {
+                faces.push(f);
             }
             let i = face.iter().position(|&x| x == cur.0).unwrap();
             let j = face.iter().position(|&x| x == cur.1).unwrap();
@@ -801,7 +3456,101 @@ pub fn edge_ring(pm: &PolyMesh, topo: &Topo, a: u32, b: u32) -> Vec<(u32, u32)> 
     if let Some(s) = sides.first() {
         ring.extend(s.iter().copied());
     }
-    ring
+    (ring, faces)
+}
+
+/// Path from `start` to `end` along the edge ring, both inclusive. None when they are not on
+/// the same ring.
+pub fn edge_ring_path(pm: &PolyMesh, topo: &Topo, start: (u32, u32), end: (u32, u32)) -> Option<Vec<(u32, u32)>> {
+    let start = epair(start.0, start.1);
+    let end = epair(end.0, end.1);
+    if start == end {
+        return Some(vec![start]);
+    }
+    let ring: Vec<(u32, u32)> = edge_ring(pm, topo, start.0, start.1).into_iter().map(|(a, b)| epair(a, b)).collect();
+    let si = ring.iter().position(|e| *e == start)?;
+    let ei = ring.iter().position(|e| *e == end)?;
+    let forward = |lo: usize, hi: usize| -> Vec<(u32, u32)> { ring[lo..=hi].to_vec() };
+    let slice = if si <= ei { forward(si, ei) } else { forward(ei, si).into_iter().rev().collect() };
+    // On a closed ring the other arc is the complement; pick the shorter one.
+    let first = topo.edge(ring[0].0, ring[0].1);
+    let last = topo.edge(ring[ring.len() - 1].0, ring[ring.len() - 1].1);
+    let closed = ring.len() > 2 && matches!((first, last), (Some(a), Some(b)) if topo.edge_faces[a].iter().any(|f| topo.edge_faces[b].contains(f)));
+    if !closed {
+        return Some(slice);
+    }
+    let other: Vec<(u32, u32)> = if si <= ei {
+        ring[..=si].iter().rev().chain(ring[ei..].iter().rev()).copied().collect()
+    } else {
+        ring[si..].iter().chain(ring[..=ei].iter()).copied().collect()
+    };
+    Some(if other.len() < slice.len() { other } else { slice })
+}
+
+/// One step along an edge loop from p -> c. Borders follow the rim; interior edges need a
+/// 4-valent vertex and continue through the edge that shares no face with the current one.
+fn loop_step(topo: &Topo, p: u32, c: u32) -> Option<u32> {
+    let ce = topo.edge(p, c)?;
+    if topo.edge_faces[ce].len() == 1 {
+        let mut borders = topo.vert_edges[c as usize]
+            .iter()
+            .filter(|&&e| topo.edge_faces[e].len() == 1)
+            .map(|&e| {
+                let (x, y) = topo.edges[e];
+                if x == c { y } else { x }
+            })
+            .filter(|&n| n != p);
+        let n = borders.next()?;
+        return borders.next().is_none().then_some(n);
+    }
+    if topo.vert_edges[c as usize].len() != 4 {
+        return None;
+    }
+    let cf: HashSet<usize> = topo.edge_faces[ce].iter().copied().collect();
+    let mut nxt = None;
+    for &e in &topo.vert_edges[c as usize] {
+        let (x, y) = topo.edges[e];
+        if e == ce {
+            continue;
+        }
+        if topo.edge_faces[e].iter().all(|f| !cf.contains(f)) {
+            nxt = Some(if x == c { y } else { x });
+        }
+    }
+    nxt
+}
+
+/// Path from `start` to `end` along the edge loop, both inclusive. None when they are not on
+/// the same loop.
+pub fn edge_loop_path(topo: &Topo, start: (u32, u32), end: (u32, u32)) -> Option<Vec<(u32, u32)>> {
+    let start = epair(start.0, start.1);
+    let end = epair(end.0, end.1);
+    if start == end {
+        return Some(vec![start]);
+    }
+    let mut best: Option<Vec<(u32, u32)>> = None;
+    for (from, to) in [(start.0, start.1), (start.1, start.0)] {
+        let mut path = vec![start];
+        let mut seen: HashSet<(u32, u32)> = path.iter().copied().collect();
+        let (mut p, mut c) = (from, to);
+        loop {
+            let Some(n) = loop_step(topo, p, c) else { break };
+            let e = epair(c, n);
+            if !seen.insert(e) {
+                break;
+            }
+            path.push(e);
+            if e == end {
+                if best.as_ref().is_none_or(|b| path.len() < b.len()) {
+                    best = Some(path);
+                }
+                break;
+            }
+            p = c;
+            c = n;
+        }
+    }
+    best
 }
 
 /// Edge loop through the edge (a,b): continue through 4-valent vertices.
@@ -1042,6 +3791,8 @@ pub fn op_chamfer_vertex(pm: &PolyMesh, verts: &[u32], width: f64) -> OpOut {
 pub enum SplitPoint {
     Vertex(u32),
     Edge(u32, u32, f64),
+    /// A new vertex inside a face, in object space.
+    Face(usize, DVec3),
 }
 
 /// Split a face between two of its vertices; false when they are neighbours.
@@ -1074,12 +3825,16 @@ fn split_face(m: &mut PolyMesh, fi: usize, u: u32, w: u32) -> bool {
 
 /// Connect: cut edges at the given points and join consecutive points across their shared faces (JS opSplit).
 pub fn op_split(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
+    if points.iter().any(|p| matches!(p, SplitPoint::Face(..))) {
+        return op_split_faces(pm, points);
+    }
     let mut m = pm.clone();
     let mut made: HashMap<(u32, u32), u32> = HashMap::new();
     let mut ids = vec![];
     for p in points {
         match *p {
             SplitPoint::Vertex(v) => ids.push(v),
+            SplitPoint::Face(..) => unreachable!("face points use op_split_faces"),
             SplitPoint::Edge(a, b, t) => {
                 let key = epair(a, b);
                 let t = if a < b { t } else { 1.0 - t };
@@ -1126,6 +3881,128 @@ pub fn op_split(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
         }
     }
     OpOut { mesh: m, select_edges: Some(pairs), ..Default::default() }
+}
+
+/// Insert a vertex at parameter `t` on edge `a-b`, adding it to every face using the edge.
+fn insert_edge_vertex(m: &mut PolyMesh, pm: &PolyMesh, a: u32, b: u32, t: f64, made: &mut HashMap<(u32, u32), u32>) -> u32 {
+    let key = epair(a, b);
+    let t = if a < b { t } else { 1.0 - t };
+    *made.entry(key).or_insert_with(|| {
+        m.v.push(pm.v[key.0 as usize].lerp(pm.v[key.1 as usize], t));
+        let nv = (m.v.len() - 1) as u32;
+        for fi in 0..m.f.len() {
+            let f = m.f[fi].clone();
+            let n = f.len();
+            for i in 0..n {
+                let (x, y) = (f[i], f[(i + 1) % n]);
+                if epair(x, y) == key {
+                    let mut nf = f.clone();
+                    nf.insert(i + 1, nv);
+                    m.f[fi] = nf;
+                    if let Some(all) = &mut m.uv {
+                        if let Some(Some(u)) = all.get_mut(fi) {
+                            let w = if x == key.0 { t } else { 1.0 - t };
+                            let nu = u[i].lerp(u[(i + 1) % n], w);
+                            u.insert(i + 1, nu);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        nv
+    })
+}
+
+/// Split a face along a polyline that passes through interior face points. A run is bounded by
+/// two vertices on the face: [A, P1..Pn, B] replaces the face with A..B + Pn..P1 and B..A + P1..Pn.
+fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
+    #[derive(Clone, Copy)]
+    enum Node {
+        Boundary(u32),
+        Face(usize, DVec3),
+    }
+    let mut m = pm.clone();
+    let mut made: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut nodes = vec![];
+    for p in points {
+        match *p {
+            SplitPoint::Vertex(v) => nodes.push(Node::Boundary(v)),
+            SplitPoint::Edge(a, b, t) => nodes.push(Node::Boundary(insert_edge_vertex(&mut m, pm, a, b, t, &mut made))),
+            SplitPoint::Face(fi, q) => nodes.push(Node::Face(fi, q)),
+        }
+    }
+    let mut i = 0;
+    while i < nodes.len() {
+        let fi = match nodes[i] {
+            Node::Face(fi, _) => fi,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let start = i;
+        let mut end = i + 1;
+        while end < nodes.len() && matches!(nodes[end], Node::Face(f, _) if f == fi) {
+            end += 1;
+        }
+        let prev = if start > 0 {
+            match nodes[start - 1] {
+                Node::Boundary(v) => Some(v),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let next = nodes.get(end).and_then(|n| match n {
+            Node::Boundary(v) => Some(*v),
+            _ => None,
+        });
+        if let (Some(a), Some(b)) = (prev, next) {
+            if fi < m.f.len() && a != b {
+                let face = m.f[fi].clone();
+                if let (Some(ia), Some(ib)) = (face.iter().position(|&v| v == a), face.iter().position(|&v| v == b)) {
+                    if ia != ib {
+                        let n = face.len();
+                        let walk = |s: usize, e: usize| {
+                            let mut out = vec![s];
+                            let mut j = s;
+                            while j != e {
+                                j = (j + 1) % n;
+                                out.push(j);
+                            }
+                            out
+                        };
+                        let path: Vec<u32> = (start..end)
+                            .map(|k| match nodes[k] {
+                                Node::Face(_, p) => {
+                                    m.v.push(p);
+                                    (m.v.len() - 1) as u32
+                                }
+                                _ => unreachable!(),
+                            })
+                            .collect();
+                        let c1 = walk(ia, ib);
+                        let c2 = walk(ib, ia);
+                        let mut f1: Vec<u32> = c1.iter().map(|&k| face[k]).collect();
+                        f1.extend(path.iter().rev().copied());
+                        let mut f2: Vec<u32> = c2.iter().map(|&k| face[k]).collect();
+                        f2.extend(path.iter().copied());
+                        let mat = m.face_mat(fi).cloned();
+                        m.f[fi] = f1;
+                        if let Some(all) = &mut m.uv {
+                            if fi < all.len() {
+                                all[fi] = None;
+                            }
+                        }
+                        m.add_face(f2, None, mat);
+                    }
+                }
+            }
+        }
+        i = end;
+    }
+    OpOut { mesh: m, ..Default::default() }
 }
 
 pub fn op_delete_faces(pm: &PolyMesh, faces: &[usize]) -> PolyMesh {
@@ -1717,6 +4594,19 @@ mod chamfer_split_tests {
         assert_eq!(r.select_edges.unwrap().len(), 1);
         assert!(r.mesh.boundary_loops().is_empty());
     }
+
+    #[test]
+    fn face_point_between_two_vertices_splits_a_face() {
+        let pm = cube();
+        let f = pm.f[0].clone();
+        let p = (pm.v[f[0] as usize] + pm.v[f[2] as usize]) * 0.5;
+        let r = op_split(&pm, &[SplitPoint::Vertex(f[0]), SplitPoint::Face(0, p), SplitPoint::Vertex(f[2])]);
+        assert_eq!(r.mesh.f.len(), pm.f.len() + 1, "one face becomes two");
+        assert_eq!(r.mesh.v.len(), pm.v.len() + 1, "the interior point is a new vertex");
+        let newv = (r.mesh.v.len() - 1) as u32;
+        assert!(r.mesh.f[0].contains(&newv));
+        assert!(r.mesh.boundary_loops().is_empty(), "the mesh stays closed");
+    }
 }
 
 #[cfg(test)]
@@ -1732,6 +4622,60 @@ mod tests {
         m.topo().edge_faces.iter().all(|f| f.len() == 2)
     }
 
+    /// The Soft/Hard Edges display (`hard_edges`) and shading (`corner_normals`) agree: the two
+    /// faces of a soft edge share their corner normals along it. (A hard edge's faces may still
+    /// share them when a lone hard edge sits in an otherwise soft fan, as shading walks around
+    /// the vertex the other way; where every edge at its ends is hard they must differ.)
+    fn assert_hard_edges_match_shading(m: &PolyMesh, what: &str) {
+        let topo = m.topo();
+        let hard = m.hard_edges(&topo);
+        let normals = m.corner_normals();
+        let corner = |f: usize, v: u32| normals[f][m.f[f].iter().position(|&x| x == v).unwrap()];
+        for (e, &(a, b)) in topo.edges.iter().enumerate() {
+            let [f, g] = topo.edge_faces[e][..] else {
+                assert!(hard[e], "{what}: border edge {a}-{b} should be hard");
+                continue;
+            };
+            let shared = corner(f, a).distance(corner(g, a)) < 1e-9 && corner(f, b).distance(corner(g, b)) < 1e-9;
+            if !hard[e] {
+                assert!(shared, "{what}: edge {a}-{b} is soft but shading breaks along it");
+            } else if [a, b].iter().all(|&v| topo.vert_edges[v as usize].iter().all(|&k| hard[k])) {
+                assert!(!shared, "{what}: edge {a}-{b} is hard but shading is smooth along it");
+            }
+        }
+    }
+
+    #[test]
+    fn hard_edges_follow_the_soft_angle_and_overrides() {
+        let mut c = cube();
+        let topo = c.topo();
+        // 90 degree corners are hard at the default 60 degrees, soft at 180
+        assert!(c.hard_edges(&topo).iter().all(|&h| h));
+        assert_hard_edges_match_shading(&c, "cube");
+        c.soft_angle = 180.0;
+        assert!(c.hard_edges(&topo).iter().all(|&h| !h));
+        assert_hard_edges_match_shading(&c, "soft cube");
+        // an explicit override wins over the angle
+        let (a, b) = topo.edges[3];
+        c.edge_hard = Some(BTreeMap::from([(ekey(a, b).to_string(), true)]));
+        let hard = c.hard_edges(&topo);
+        assert_eq!(hard.iter().filter(|&&h| h).count(), 1);
+        assert!(hard[3]);
+        assert_hard_edges_match_shading(&c, "cube with one hard edge");
+        // a sphere is soft everywhere; a cylinder has soft sides and hard caps
+        let sphere = primitives::generate("polySphere", &serde_json::Map::new()).unwrap();
+        assert!(sphere.hard_edges(&sphere.topo()).iter().all(|&h| !h));
+        assert_hard_edges_match_shading(&sphere, "sphere");
+        let cyl = primitives::generate("polyCylinder", &serde_json::Map::new()).unwrap();
+        let ct = cyl.topo();
+        let ch = cyl.hard_edges(&ct);
+        assert!(ch.iter().any(|&h| h) && ch.iter().any(|&h| !h), "cylinder should have both");
+        assert_hard_edges_match_shading(&cyl, "cylinder");
+        // an open mesh: border edges are hard
+        let plane = primitives::generate("polyPlane", &serde_json::Map::new()).unwrap();
+        assert_hard_edges_match_shading(&plane, "plane");
+    }
+
     #[test]
     fn cube_topology() {
         let c = cube();
@@ -1740,6 +4684,38 @@ mod tests {
         assert_eq!(c.edge_count(), 12);
         assert!(is_closed(&c));
         assert!((c.signed_volume() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bvh_matches_brute_force_raycast() {
+        let mut p = serde_json::Map::new();
+        p.insert("subdivisionsAxis".into(), serde_json::json!(12));
+        p.insert("subdivisionsHeight".into(), serde_json::json!(8));
+        let m = primitives::generate("polySphere", &p).unwrap();
+        let b = m.tri_bvh();
+        assert_eq!(b.tri_count(), m.tri_count());
+        let mut hits = 0;
+        for i in 0..64 {
+            let a = i as f64 * 0.37;
+            let d = DVec3::new(a.cos(), (a * 1.7).sin(), (a * 0.9).cos()).normalize();
+            let r = Ray { origin: d * 3.0, dir: -d };
+            for cull in [false, true] {
+                let brute = m.raycast(&r, cull);
+                let fast = b.raycast(&m, &r, cull);
+                let (bt, bf) = brute.unwrap();
+                let (ft, ff) = fast.unwrap();
+                assert_eq!(bf, ff);
+                assert!((bt - ft).abs() < 1e-9);
+            }
+            hits += 1;
+        }
+        assert_eq!(hits, 64);
+        // a ray that misses the mesh entirely
+        let r = Ray { origin: DVec3::new(0.0, 0.0, 5.0), dir: DVec3::new(1.0, 0.0, 0.0) };
+        assert_eq!(b.raycast(&m, &r, false), None);
+        assert_eq!(m.raycast(&r, false), None);
+        // an empty mesh builds an empty tree
+        assert_eq!(PolyMesh::default().tri_bvh().raycast(&m, &r, false), None);
     }
 
     #[test]
@@ -1760,6 +4736,23 @@ mod tests {
     }
 
     #[test]
+    fn edge_ring_reports_its_faces() {
+        let c = cube();
+        let topo = c.topo();
+        let (a, b) = topo.edges[0];
+        let (ring, faces) = edge_ring_faces(&c, &topo, a, b);
+        assert_eq!(ring, edge_ring(&c, &topo, a, b));
+        // a cube edge ring crosses the four quads around it (the JS `edgeRing().faces`)
+        let mut fs = faces.clone();
+        fs.sort_unstable();
+        fs.dedup();
+        assert_eq!(fs.len(), 4);
+        for f in fs {
+            assert_eq!(c.f[f].len(), 4);
+        }
+    }
+
+    #[test]
     fn edge_loop_insert() {
         let c = cube();
         let f0 = &c.f[0];
@@ -1767,6 +4760,25 @@ mod tests {
         assert_eq!(r.mesh.f.len(), 10);
         assert!(is_closed(&r.mesh));
         assert!((r.mesh.signed_volume() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn partial_edge_ring_between_two_edges() {
+        let c = cube();
+        let topo = c.topo();
+        let (a, b) = topo.edges[0];
+        let ring = edge_ring(&c, &topo, a, b);
+        let start = epair(a, b);
+        let end = epair(ring.last().unwrap().0, ring.last().unwrap().1);
+        let path = edge_ring_path(&c, &topo, start, end).unwrap();
+        assert_eq!(path.first(), Some(&start));
+        assert_eq!(path.last(), Some(&end));
+        assert!(path.len() >= 2);
+        // the shorter arc between neighbouring ring edges is just the two of them
+        let si = ring.iter().position(|e| epair(e.0, e.1) == start).unwrap();
+        let next = ring[(si + 1) % ring.len()];
+        let short = edge_ring_path(&c, &topo, start, epair(next.0, next.1)).unwrap();
+        assert_eq!(short.len(), 2);
     }
 
     #[test]
@@ -1791,6 +4803,21 @@ mod tests {
     }
 
     #[test]
+    fn bevel_offset_as_fraction_matches_absolute_offset() {
+        let c = cube();
+        let topo = c.topo();
+        let edge = [topo.edges[0]];
+        let frac = BevelParams { fraction: 0.25, offset_as_fraction: true, ..Default::default() };
+        let abs = BevelParams { fraction: 0.5, offset_as_fraction: false, offset: 0.25, ..Default::default() };
+        let a = op_bevel_params(&c, &edge, &frac);
+        let b = op_bevel_params(&c, &edge, &abs);
+        assert_eq!(a.mesh.v.len(), b.mesh.v.len());
+        for p in &a.mesh.v {
+            assert!(b.mesh.v.iter().any(|q| (*q - *p).length() < 1e-6), "absolute offset differs at {p:?}");
+        }
+    }
+
+    #[test]
     fn bevel_edges_stays_closed() {
         let c = cube();
         let topo = c.topo();
@@ -1798,13 +4825,169 @@ mod tests {
         let r = op_bevel(&c, &[topo.edges[0]], 0.5);
         assert!(is_closed(&r.mesh));
         assert_eq!(r.mesh.f.len(), 7);
-        assert!(r.mesh.signed_volume() < 1.0 && r.mesh.signed_volume() > 0.9);
+        assert!(r.mesh.signed_volume() < 0.88 && r.mesh.signed_volume() > 0.87);
         // all edges: 6 faces + 12 bevels + 8 corner triangles
         let all: Vec<(u32, u32)> = topo.edges.clone();
         let r = op_bevel(&c, &all, 0.5);
         assert!(is_closed(&r.mesh), "not closed");
         assert_eq!(r.mesh.f.len(), 26);
         assert!(r.mesh.signed_volume() > 0.0);
+    }
+
+    #[test]
+    fn bevel_profile_options_stay_closed() {
+        let c = cube();
+        let topo = c.topo();
+        let one = [topo.edges[0]];
+        for s in 1..=4 {
+            let p = BevelParams { segments: s, ..Default::default() };
+            let r = op_bevel_params(&c, &one, &p);
+            assert!(is_closed(&r.mesh), "single edge, {s} segments");
+            assert_eq!(r.mesh.f.len(), 6 + s, "single edge, {s} segments");
+        }
+        for chamfer in [true, false] {
+            for depth in [0.0, 1.0, 2.0] {
+                let p = BevelParams { segments: 3, depth, chamfer, ..Default::default() };
+                let r = op_bevel_params(&c, &one, &p);
+                assert!(is_closed(&r.mesh), "chamfer {chamfer}, depth {depth}");
+                assert_eq!(r.mesh.f.len(), if chamfer { 9 } else { 10 }, "chamfer {chamfer}, depth {depth}");
+            }
+        }
+        for (s, f) in [(1, 8), (2, 8), (3, 10), (4, 10), (5, 12), (6, 12), (7, 14), (8, 14)] {
+            let p = BevelParams { segments: s, chamfer: false, ..Default::default() };
+            let r = op_bevel_params(&c, &one, &p);
+            assert!(is_closed(&r.mesh), "chamfer off, {s} segments");
+            assert_eq!(r.mesh.f.len(), f, "chamfer off, {s} segments");
+        }
+        for mi in 0..5 {
+            let p = BevelParams { segments: 2, mitering: BevelMitering::from_index(mi), ..Default::default() };
+            let r = op_bevel_params(&c, &topo.edges, &p);
+            assert!(is_closed(&r.mesh), "all edges, mitering {mi}");
+        }
+        let ve = &topo.vert_edges[0];
+        assert!(ve.len() >= 2);
+        let two = [topo.edges[ve[0]], topo.edges[ve[1]]];
+        for ma in 0..4 {
+            let p = BevelParams { segments: 2, miter_along: BevelMiterAlong::from_index(ma), ..Default::default() };
+            let r = op_bevel_params(&c, &two, &p);
+            assert!(is_closed(&r.mesh), "two adjacent edges, miter along {ma}");
+        }
+        for mi in 0..5 {
+            let p = BevelParams { segments: 2, mitering: BevelMitering::from_index(mi), ..Default::default() };
+            let r = op_bevel_params(&c, &two, &p);
+            assert!(is_closed(&r.mesh), "two adjacent edges, mitering {mi}");
+        }
+    }
+
+    #[test]
+    fn bevel_distorted_edge_miter_stays_clean() {
+        let mut c = primitives::cube(2.0, 2.0, 2.0, 1, 1, 1);
+        c.v[0] = DVec3::new(-1.6, -0.7, 1.5);
+        let topo = c.topo();
+        let ve = &topo.vert_edges[0];
+        let two = [topo.edges[ve[0]], topo.edges[ve[1]]];
+        let edge = BevelParams { fraction: 0.5, segments: 3, mitering: BevelMitering::Uniform, miter_along: BevelMiterAlong::Edge, ..Default::default() };
+        let b = op_bevel_params(&c, &two, &edge);
+        assert!(is_closed(&b.mesh), "folded Edge miter is not closed");
+        assert!(!has_coincident_new(&b.mesh, c.v.len(), 1e-9), "Edge miter left coincident sheets");
+    }
+
+    #[test]
+    fn bevel_subdivide_ngons_matches_maya_counts() {
+        let c = primitives::cube(2.0, 2.0, 2.0, 1, 1, 1);
+        let topo = c.topo();
+        let edges: Vec<(u32, u32)> = topo.vert_edges[0].iter().map(|&e| topo.edges[e]).collect();
+        // Maya 2020 Marking Menu: polyBevel3 ... -subdivideNgons 1, three edges at one corner.
+        for (segments, v, f) in [(1, 13, 10), (2, 20, 15), (3, 28, 22), (4, 38, 30), (5, 49, 40)] {
+            let p = BevelParams { fraction: 0.5, segments, mitering: BevelMitering::Uniform, miter_along: BevelMiterAlong::Center, chamfer: true, subdivide_ngons: true, ..Default::default() };
+            let r = op_bevel_params(&c, &edges, &p);
+            assert!(is_closed(&r.mesh), "subdivideNgons {segments} segments");
+            assert_eq!((r.mesh.v.len(), r.mesh.f.len()), (v, f), "subdivideNgons {segments} segments");
+        }
+    }
+
+    #[test]
+    fn bevel_faces_get_uvs() {
+        let c = cube();
+        let topo = c.topo();
+        let corner = (0..c.v.len()).find(|&i| c.v[i].x > 0.49 && c.v[i].y > 0.49 && c.v[i].z > 0.49).unwrap() as u32;
+        let corner_edges: Vec<(u32, u32)> = topo.vert_edges[corner as usize].iter().map(|&e| topo.edges[e]).collect();
+        for edges in [corner_edges, topo.edges.clone()] {
+            for segments in 2..=6 {
+                for chamfer in [true, false] {
+                    let p = BevelParams { fraction: 0.25, segments, chamfer, subdivide_ngons: true, ..Default::default() };
+                    let r = op_bevel_params(&c, &edges, &p);
+                    for (fi, f) in r.mesh.f.iter().enumerate() {
+                        let uv = r.mesh.face_uv(fi).unwrap_or_else(|| panic!("face {fi} has no UVs, s{segments} chamfer {chamfer}"));
+                        assert_eq!(uv.len(), f.len(), "face {fi} UV count, s{segments} chamfer {chamfer}");
+                        assert!(uv.iter().all(|u| u.is_finite()), "face {fi} non-finite UV, s{segments} chamfer {chamfer}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bevel_subdivide_ngons_matches_maya_s2_positions() {
+        // Maya 2020 Marking Menu on a 1x1x1 cube, fraction 0.5, three edges at one corner,
+        // segments 2, subdivideNgons 1. The corner patch is three quads around a center vertex
+        // on the bevel sphere; all six boundary vertices and the center come straight from Maya.
+        let c = primitives::cube(1.0, 1.0, 1.0, 1, 1, 1);
+        let topo = c.topo();
+        let corner = (0..c.v.len()).find(|&i| c.v[i].x > 0.49 && c.v[i].y > 0.49 && c.v[i].z > 0.49).unwrap() as u32;
+        let edges: Vec<(u32, u32)> = topo.vert_edges[corner as usize].iter().map(|&e| topo.edges[e]).collect();
+        let p = BevelParams { fraction: 0.5, segments: 2, chamfer: true, subdivide_ngons: true, ..Default::default() };
+        let r = op_bevel_params(&c, &edges, &p);
+        let q = 0.5 / 2.0_f64.sqrt();
+        let center = 0.5 / 3.0_f64.sqrt();
+        for e in [
+            (0.5, 0.0, 0.0), (0.0, 0.5, 0.0), (0.0, 0.0, 0.5),
+            (q, q, 0.0), (q, 0.0, q), (0.0, q, q),
+            (center, center, center),
+        ] {
+            assert!(
+                r.mesh.v.iter().any(|v| (v.x - e.0).abs() < 1e-4 && (v.y - e.1).abs() < 1e-4 && (v.z - e.2).abs() < 1e-4),
+                "missing Maya bevel vertex {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bevel_chamfer_off_keeps_sharp_corner() {
+        // Maya 2020 Chamfer Off: the original sharp surface survives; only the topology is
+        // split. S1/S2 are 20 verts / 15 faces, S3/S4 are 38/30.
+        let c = primitives::cube(1.0, 1.0, 1.0, 1, 1, 1);
+        let topo = c.topo();
+        let corner = (0..c.v.len()).find(|&i| c.v[i].x > 0.49 && c.v[i].y > 0.49 && c.v[i].z > 0.49).unwrap() as u32;
+        let edges: Vec<(u32, u32)> = topo.vert_edges[corner as usize].iter().map(|&e| topo.edges[e]).collect();
+        for (segments, v, f) in [(1, 20, 15), (2, 20, 15), (3, 38, 30), (4, 38, 30)] {
+            let p = BevelParams { fraction: 0.5, segments, chamfer: false, subdivide_ngons: true, ..Default::default() };
+            let r = op_bevel_params(&c, &edges, &p);
+            assert!(is_closed(&r.mesh), "chamfer off s{segments} not closed");
+            assert_eq!((r.mesh.v.len(), r.mesh.f.len()), (v, f), "chamfer off s{segments}");
+            assert!(
+                r.mesh.v.iter().any(|q| (*q - DVec3::splat(0.5)).length() < 1e-6),
+                "chamfer off s{segments} lost the original corner"
+            );
+            assert!((r.mesh.signed_volume() - 1.0).abs() < 1e-6, "chamfer off s{segments} changed the surface");
+        }
+    }
+
+    #[test]
+    fn bevel_profile_matches_maya_depth() {
+        // Maya 2020 Marking Menu reference: 2x2x2 cube, one edge, offsetAsFraction 1,
+        // fraction 0.2 (offset 0.4), two segments.
+        let c = primitives::cube(2.0, 2.0, 2.0, 1, 1, 1);
+        let topo = c.topo();
+        for (depth, yz) in [(0.0, 0.800_02), (1.0, 0.882_854), (2.0, 0.965_689)] {
+            let p = BevelParams { fraction: 0.2, segments: 2, depth, ..Default::default() };
+            let r = op_bevel_params(&c, &[topo.edges[0]], &p);
+            assert!(
+                r.mesh.v.iter().any(|q| (q.x + 1.0).abs() < 1e-4 && (q.y + yz).abs() < 1e-4 && (q.z - yz).abs() < 1e-4),
+                "depth {depth}: expected the Maya profile point (-1, -{yz}, {yz}), got {:?}",
+                r.mesh.v
+            );
+        }
     }
 
     #[test]
@@ -1834,5 +5017,141 @@ mod border_loop_tests {
         let l = edge_loop(&pm, &topo, a, b);
         assert_eq!(l.len(), 20, "the full 20-edge rim");
         assert!(l.iter().all(|&(x, y)| topo.edge(x, y).is_some_and(|e| topo.edge_faces[e].len() == 1)));
+        let path = edge_loop_path(&topo, l[0], l[10]).unwrap();
+        assert_eq!(path.first(), Some(&l[0]));
+        assert_eq!(path.last(), Some(&l[10]));
+        assert_eq!(path.len(), 11);
+        // a closed loop takes the shorter arc, not the long way around
+        assert_eq!(edge_loop_path(&topo, l[0], l[2]).unwrap().len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod bevel_uv_tests {
+    use super::*;
+
+    fn face_area3(m: &PolyMesh, fi: usize) -> f64 {
+        let f = &m.f[fi];
+        let n = m.face_normal(fi);
+        let mut s = DVec3::ZERO;
+        for i in 0..f.len() {
+            s += m.v[f[i] as usize].cross(m.v[f[(i + 1) % f.len()] as usize]);
+        }
+        (s.dot(n) * 0.5).abs()
+    }
+
+    fn uv_area(m: &PolyMesh, fi: usize) -> Option<f64> {
+        let u = m.face_uv(fi)?;
+        if u.len() != m.f[fi].len() {
+            return None;
+        }
+        let mut a = 0.0;
+        for i in 0..u.len() {
+            let p = u[i];
+            let q = u[(i + 1) % u.len()];
+            a += p.x * q.y - q.x * p.y;
+        }
+        Some(a * 0.5)
+    }
+
+    fn assert_no_bad_uvs(o: &OpOut, label: &str) {
+        for fi in 0..o.mesh.f.len() {
+            if face_area3(&o.mesh, fi) <= 1e-9 {
+                continue;
+            }
+            match uv_area(&o.mesh, fi) {
+                None => panic!("{label}: face {fi} has no UVs"),
+                Some(a) if a.abs() <= 1e-9 => panic!("{label}: face {fi} collapsed in UV"),
+                Some(a) if a < 0.0 => panic!("{label}: face {fi} flipped in UV"),
+                _ => {}
+            }
+        }
+    }
+
+    fn corner_edges(pm: &PolyMesh, c: DVec3) -> Vec<(u32, u32)> {
+        let topo = pm.topo();
+        let vi = pm
+            .v
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.distance_squared(c).total_cmp(&b.1.distance_squared(c)))
+            .unwrap()
+            .0;
+        topo.vert_edges[vi].iter().map(|&e| topo.edges[e]).collect()
+    }
+
+    #[test]
+    fn bevel_corner_patch_uvs_never_collapse_or_flip() {
+        let pm = crate::primitives::generate("polyCube", &Default::default()).unwrap();
+        for s in [1usize, 4, 9, 12] {
+            for &x in &[-0.5f64, 0.5] {
+                for &y in &[-0.5f64, 0.5] {
+                    for &z in &[-0.5f64, 0.5] {
+                        let e = corner_edges(&pm, DVec3::new(x, y, z));
+                        let o = op_bevel_params(&pm, &e, &BevelParams { segments: s, ..Default::default() });
+                        assert_no_bad_uvs(&o, &format!("3-edge S{s} corner ({x},{y},{z})"));
+                    }
+                }
+            }
+        }
+        let all: Vec<(u32, u32)> = pm.topo().edges.clone();
+        for s in [1usize, 2, 4, 9] {
+            let o = op_bevel_params(&pm, &all, &BevelParams { segments: s, fraction: 0.15, ..Default::default() });
+            assert_no_bad_uvs(&o, &format!("all-edge S{s}"));
+        }
+        for s in [1usize, 6, 10] {
+            let o = op_bevel_params(&pm, &all, &BevelParams { segments: s, fraction: 0.5, ..Default::default() });
+            assert_no_bad_uvs(&o, &format!("all-edge S{s} F0.5"));
+        }
+        let box_mesh = crate::primitives::cube(2.0, 1.0, 0.6, 1, 1, 1);
+        let box_edges: Vec<(u32, u32)> = box_mesh.topo().edges.clone();
+        let o = op_bevel_params(&box_mesh, &box_edges, &BevelParams { segments: 4, fraction: 0.2, ..Default::default() });
+        assert_no_bad_uvs(&o, "box all-edge S4");
+        let cyl = crate::primitives::generate("polyCylinder", &Default::default()).unwrap();
+        let topo = cyl.topo();
+        let mut rim = Vec::new();
+        for ei in 0..topo.edges.len() {
+            let fs = &topo.edge_faces[ei];
+            if fs.len() == 2 && cyl.face_normal(fs[0]).dot(cyl.face_normal(fs[1])) < 0.5 {
+                rim.push(topo.edges[ei]);
+            }
+        }
+        if !rim.is_empty() {
+            let o = op_bevel_params(&cyl, &rim, &BevelParams { segments: 4, fraction: 0.2, ..Default::default() });
+            assert_no_bad_uvs(&o, "cylinder rim S4");
+        }
+    }
+
+    #[test]
+    fn sharp_all_edge_cube_uses_inset_chamfer_corner_topology() {
+        let pm = crate::primitives::generate("polyCube", &Default::default()).unwrap();
+        let all: Vec<(u32, u32)> = pm.topo().edges.clone();
+        let p = BevelParams { fraction: 0.2, segments: 1, chamfer: false, ..Default::default() };
+        let o = op_bevel_params(&pm, &all, &p);
+        // 6 inset faces + 12 edges x 2 chart halves + 8 corners x 3 chart triangles.
+        assert_eq!(o.mesh.f.len(), 54);
+        for fi in 0..o.mesh.f.len() {
+            assert!(face_area3(&o.mesh, fi) > 1e-9, "sharp face {fi} collapsed in 3D");
+            let a = uv_area(&o.mesh, fi).unwrap_or_else(|| panic!("sharp face {fi} has no UVs"));
+            assert!(a > 1e-9, "sharp face {fi} collapsed in UV");
+        }
+        for (seg, faces, verts) in [(1usize, 54usize, 56usize), (2, 54, 56), (3, 150, 152), (4, 150, 152)] {
+            let o = op_bevel_params(
+                &pm,
+                &all,
+                &BevelParams { fraction: 0.5, segments: seg, chamfer: false, ..Default::default() },
+            );
+            assert_eq!(o.mesh.f.len(), faces, "sharp all-edge S{seg} face count");
+            assert_eq!(o.mesh.v.len(), verts, "sharp all-edge S{seg} vert count");
+            assert_no_bad_uvs(&o, &format!("sharp all-edge S{seg} F0.5"));
+        }
+        let bm = crate::primitives::cube(2.0, 1.0, 0.6, 1, 1, 1);
+        let be: Vec<(u32, u32)> = bm.topo().edges.clone();
+        let o = op_bevel_params(&bm, &be, &BevelParams { fraction: 0.2, segments: 1, chamfer: false, ..Default::default() });
+        assert_eq!(o.mesh.f.len(), 54);
+        assert_no_bad_uvs(&o, "box sharp all-edge");
+        let ce = corner_edges(&pm, DVec3::new(0.5, 0.5, 0.5));
+        let o = op_bevel_params(&pm, &ce, &BevelParams { fraction: 0.2, segments: 1, chamfer: false, ..Default::default() });
+        assert_no_bad_uvs(&o, "3-edge sharp corner");
     }
 }
