@@ -1561,10 +1561,25 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>, sh
                 u: DrawUniform::new(Mat4::IDENTITY),
             }));
         }
-        if p.display_mode == 0 || p.ty > 1 {
+        if p.display_mode == 0 || p.ty > 2 {
             continue;
         }
-        let (key, [img_w, img_h]) = if p.ty == 1 {
+        let (key, [img_w, img_h]) = if p.ty == 2 {
+            let file = p.image_name.trim();
+            if file.is_empty() {
+                continue;
+            }
+            let resolved = inca_core::sky::resolve_path(s.project.as_deref(), file).to_string_lossy().replace('\\', "/");
+            let frame = p.movie_frame();
+            let key = format!("movie:{resolved}:{frame}");
+            if let Some(dims) = g.image_plane_texture_dims(&key) {
+                (key, dims)
+            } else {
+                let Ok(movie) = inca_core::movie::decode_frame(&resolved, frame) else { continue };
+                let Some((_, _, dims)) = g.image_plane_texture_rgba(&key, movie.width, movie.height, &movie.pixels) else { continue };
+                (key, dims)
+            }
+        } else if p.ty == 1 {
             let Some(t) = s.texture(&p.source_texture).or_else(|| s.textures().into_iter().find(|t| t.name == p.source_texture)) else { continue };
             if t.ty == "file" {
                 let file = t.attrs.get("fileTextureName").and_then(|v| v.as_str()).unwrap_or("");

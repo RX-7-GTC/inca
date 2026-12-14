@@ -469,6 +469,38 @@ pub(crate) fn replace_image_plane_image(app: &mut IncaApp, node: String) {
     }, false);
 }
 
+/// Replace the movie on an existing imagePlane node (Attribute Editor button).
+pub(crate) fn replace_image_plane_movie(app: &mut IncaApp, node: String) {
+    app.windows_state.file_dialog.request_with_options(crate::file_dialog::FileSpec {
+        title: "Replace Image Plane Movie",
+        confirm: "Replace",
+        mode: crate::file_dialog::FileMode::Open,
+        filters: vec![crate::file_dialog::FileFilter {
+            label: "Movies",
+            exts: &["mp4", "mov", "m4v", "avi", "mkv", "webm", "mpg", "mpeg"],
+        }],
+        start_dir: crate::project::default_dir(app, ""),
+        file_name: String::new(),
+        on_pick: Box::new(move |app, path| {
+            let file = path.display().to_string();
+            if let Err(e) = inca_core::movie::movie_size(&file) {
+                app.warn(format!("Could not read image plane movie: {} ({e})", path.display()));
+                return;
+            }
+            app.s.checkpoint("image plane movie");
+            if let Some(n) = app.s.nodes.get_mut(&node) {
+                if let Shape::ImagePlane(p) = &mut n.shape {
+                    p.image_name = file;
+                    p.ty = 2;
+                    p.use_frame_extension = true;
+                    p.frame_extension = p.frame_extension.max(1);
+                }
+            }
+            app.s.touch();
+        }),
+    }, false);
+}
+
 fn create_image_plane_from_file(app: &mut IncaApp, cam: &str, path: &std::path::Path) {
     let Ok((w, h)) = image::image_dimensions(path) else {
         app.warn(format!("Could not read image plane image: {}", path.display()));

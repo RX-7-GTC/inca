@@ -293,6 +293,10 @@ pub struct ImagePlaneShape {
     pub frame_extension: i32,
     /// Offsets the keyed frame extension.
     pub frame_offset: i32,
+    /// First movie frame to use (`-1` = from the start).
+    pub frame_in: i32,
+    /// Last movie frame to use (`-1` = to the end).
+    pub frame_out: i32,
     pub frame_cache: i32,
     /// Distance from the camera along its view axis (Maya default 100 cm).
     pub depth: f64,
@@ -344,6 +348,8 @@ impl Default for ImagePlaneShape {
             use_frame_extension: false,
             frame_extension: 1,
             frame_offset: 0,
+            frame_in: -1,
+            frame_out: -1,
             frame_cache: crate::sys::default_frame_cache(),
             depth: 100.0,
             size_x: 1.41732,
@@ -402,6 +408,19 @@ impl ImagePlaneShape {
             None => new_stem,
         };
         path.with_file_name(file).to_string_lossy().replace('\\', "/")
+    }
+
+    /// Movie frame used by the image plane (1-based). Maya clamps `Frame
+    /// Extension` to `frameIn`/`frameOut` first, then applies `frameOffset`.
+    pub fn movie_frame(&self) -> i32 {
+        let mut frame = self.frame_extension;
+        if self.frame_in >= 0 {
+            frame = frame.max(self.frame_in);
+        }
+        if self.frame_out >= 0 {
+            frame = frame.min(self.frame_out);
+        }
+        (frame + self.frame_offset).max(1)
     }
 }
 
@@ -2883,7 +2902,7 @@ impl Scene {
         match &n.shape {
             Shape::Light(l) => l.attrs.iter().filter(|(_, v)| v.is_number() || v.is_boolean()).map(|(k, _)| k.clone()).collect(),
             Shape::Camera(_) => ["focalLength", "near", "far", "orthoWidth", "coi"].iter().map(|s| s.to_string()).collect(),
-            Shape::ImagePlane(_) => ["imageName", "type", "sourceTexture", "lookThroughCamera", "useFrameExtension", "frameExtension", "frameOffset", "frameCache", "depth", "sizeX", "sizeY", "offsetX", "offsetY", "rotate", "displayMode", "fit", "maintainRatio", "lockedToCamera", "width", "height", "imageCenterX", "imageCenterY", "imageCenterZ", "alphaGain", "colorGain", "colorOffset", "coverage", "coverageOrigin", "squeezeCorrection", "textureFilter", "frameVisibility"].iter().map(|s| s.to_string()).collect(),
+            Shape::ImagePlane(_) => ["imageName", "type", "sourceTexture", "lookThroughCamera", "useFrameExtension", "frameExtension", "frameOffset", "frameIn", "frameOut", "frameCache", "depth", "sizeX", "sizeY", "offsetX", "offsetY", "rotate", "displayMode", "fit", "maintainRatio", "lockedToCamera", "width", "height", "imageCenterX", "imageCenterY", "imageCenterZ", "alphaGain", "colorGain", "colorOffset", "coverage", "coverageOrigin", "squeezeCorrection", "textureFilter", "frameVisibility"].iter().map(|s| s.to_string()).collect(),
             Shape::Mesh(_) => vec!["smoothLevel".into()],
             Shape::Locator if n.kind == "emitter" || n.kind == "field" => n.extra.as_object().map(|e| e.iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect()).unwrap_or_default(),
             _ => vec![],
@@ -7267,10 +7286,25 @@ mod tests {
     }
 
     #[test]
+    fn image_plane_movie_frames_clamp_then_offset() {
+        let mut p = ImagePlaneShape { frame_extension: 10, frame_offset: 2, ..Default::default() };
+        assert_eq!(p.movie_frame(), 12);
+        p.frame_in = 5;
+        p.frame_out = 8;
+        assert_eq!(p.movie_frame(), 10);
+        p.frame_extension = 1;
+        assert_eq!(p.movie_frame(), 7);
+        p.frame_offset = -10;
+        assert_eq!(p.movie_frame(), 1);
+    }
+
+    #[test]
     fn image_plane_missing_fields_use_maya_defaults() {
         let p: ImagePlaneShape = serde_json::from_value(json!({})).unwrap();
         assert_eq!(p.ty, 0);
         assert_eq!(p.frame_extension, 1);
+        assert_eq!(p.frame_in, -1);
+        assert_eq!(p.frame_out, -1);
         assert_eq!(p.frame_cache, crate::sys::default_frame_cache());
         assert_eq!(p.color_gain, [1.0; 3]);
         assert_eq!(p.coverage, [1, 1]);

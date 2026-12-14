@@ -8727,7 +8727,14 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
                         ui.label(RichText::new("No texture selected").color(theme::TEXT_DIM));
                     }
                 } else {
-                    ui.label(RichText::new("Movie image planes are not implemented yet.").color(theme::TEXT_DIM));
+                    ui.label(if plane.image_name.is_empty() { "No movie".to_string() } else { plane.image_name.clone() });
+                    if ui.button("Import / Replace Movie...").clicked() {
+                        crate::vp_ui::replace_image_plane_movie(app, id.to_string());
+                        return;
+                    }
+                    if let Err(e) = inca_core::movie::ffmpeg_status() {
+                        ui.label(RichText::new(e).color(theme::KEY));
+                    }
                 }
                 if ui.button("Remove Image Plane").clicked() {
                     remove = true;
@@ -8795,15 +8802,25 @@ fn shape_tab(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) {
                     ui.add(egui::DragValue::new(&mut plane.image_center_y).speed(0.1));
                     ui.add(egui::DragValue::new(&mut plane.image_center_z).speed(0.1));
                 });
-                if plane.ty == 0 {
-                    ui.checkbox(&mut plane.use_frame_extension, "Use Frame Extension");
-                    if plane.use_frame_extension {
+                if plane.ty == 0 || plane.ty == 2 {
+                    if plane.ty == 0 {
+                        ui.checkbox(&mut plane.use_frame_extension, "Use Frame Extension");
+                    }
+                    if plane.ty == 2 || plane.use_frame_extension {
                         ui.horizontal(|ui| {
-                            ui.label("Frame Extension");
+                            ui.label(if plane.ty == 2 { "Frame Number" } else { "Frame Extension" });
                             ui.add(egui::DragValue::new(&mut plane.frame_extension).speed(1.0));
                             ui.label("Offset");
                             ui.add(egui::DragValue::new(&mut plane.frame_offset).speed(1.0));
                         });
+                        if plane.ty == 2 {
+                            ui.horizontal(|ui| {
+                                ui.label("Frame In");
+                                ui.add(egui::DragValue::new(&mut plane.frame_in).range(-1..=i32::MAX));
+                                ui.label("Out");
+                                ui.add(egui::DragValue::new(&mut plane.frame_out).range(-1..=i32::MAX));
+                            });
+                        }
                         ui.horizontal(|ui| {
                             ui.label("Frame Cache");
                             ui.add(egui::DragValue::new(&mut plane.frame_cache).range(1..=9999));

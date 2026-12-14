@@ -18,6 +18,7 @@ pub mod materials;
 pub mod sky;
 pub mod sys;
 pub mod scene;
+pub mod movie;
 pub mod io;
 pub mod commands;
 pub mod mel;

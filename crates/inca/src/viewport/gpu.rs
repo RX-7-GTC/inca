@@ -953,6 +953,11 @@ impl Gpu {
         Some((key.to_string(), w as f32 / h.max(1) as f32, [w, h]))
     }
 
+    /// Dimensions of a cached image-plane texture without decoding or uploading.
+    pub fn image_plane_texture_dims(&self, key: &str) -> Option<[u32; 2]> {
+        self.image_texs.get(key).map(|tex| tex.2)
+    }
+
     fn store_image_plane_texture(&mut self, key: String, w: u32, h: u32, px: &[u8]) -> Option<()> {
         if w == 0 || h == 0 || px.len() != (w * h * 4) as usize {
             return None;
