@@ -15,6 +15,16 @@ pub struct MovieFrame {
     pub pixels: Vec<u8>,
 }
 
+/// Movie containers offered by the image plane pickers.
+pub const MOVIE_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "avi", "mkv", "webm", "mpg", "mpeg"];
+
+/// Whether `path` has a movie extension the image plane can offer to FFmpeg.
+pub fn is_movie_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| MOVIE_EXTENSIONS.iter().any(|known| known.eq_ignore_ascii_case(ext)))
+}
+
 /// Whether both FFmpeg tools are available. The result is cached after the
 /// first call.
 pub fn ffmpeg_status() -> Result<(), String> {
@@ -157,5 +167,13 @@ mod tests {
         assert!(parse_size("").is_err());
         assert!(parse_size("1920").is_err());
         assert!(parse_size("0x1080").is_err());
+    }
+
+    #[test]
+    fn recognizes_movie_extensions() {
+        assert!(is_movie_path(std::path::Path::new("shot.MP4")));
+        assert!(is_movie_path(std::path::Path::new("C:/clips/ref.mov")));
+        assert!(!is_movie_path(std::path::Path::new("shot.png")));
+        assert!(!is_movie_path(std::path::Path::new("movie")));
     }
 }

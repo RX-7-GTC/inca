@@ -422,6 +422,15 @@ impl ImagePlaneShape {
         }
         (frame + self.frame_offset).max(1)
     }
+
+    /// Apply Maya's Import Movie timeline sync: at `anim_start` the movie shows
+    /// frame 1, and Frame Extension follows `current`.
+    pub fn sync_movie_timeline(&mut self, anim_start: f64, current: f64) {
+        let start = anim_start as i32;
+        self.frame_in = start.min(0);
+        self.frame_offset = 1 - start;
+        self.frame_extension = current.round() as i32;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -5432,6 +5441,11 @@ fn set_compound(m: &mut Map<String, Value>, attr: &str, v: Value) -> bool {
         let old = &m[attr];
         let v = match (old, &v) {
             (Value::Bool(_), Value::Number(n)) => Value::Bool(n.as_f64().unwrap_or(0.0) != 0.0),
+            // Expressions and keys arrive as floats; integer channels keep their type.
+            (Value::Number(o), Value::Number(n)) if o.is_i64() || o.is_u64() => match n.as_i64() {
+                Some(i) => Value::from(i),
+                None => Value::from(n.as_f64().unwrap_or(0.0).round() as i64),
+            },
             _ => v,
         };
         m.insert(attr.into(), v);
@@ -7296,6 +7310,33 @@ mod tests {
         assert_eq!(p.movie_frame(), 7);
         p.frame_offset = -10;
         assert_eq!(p.movie_frame(), 1);
+    }
+
+    #[test]
+    fn movie_import_syncs_to_the_timeline() {
+        let mut p = ImagePlaneShape::default();
+        p.sync_movie_timeline(10.0, 10.0);
+        assert_eq!((p.frame_in, p.frame_offset, p.frame_extension), (0, -9, 10));
+        assert_eq!(p.movie_frame(), 1);
+        p.frame_extension = 30;
+        assert_eq!(p.movie_frame(), 21);
+        p.sync_movie_timeline(1.0, 1.0);
+        assert_eq!((p.frame_in, p.frame_offset, p.frame_extension), (0, 0, 1));
+        assert_eq!(p.movie_frame(), 1);
+        p.sync_movie_timeline(-5.0, -5.0);
+        assert_eq!(p.movie_frame(), 1);
+    }
+
+    #[test]
+    fn expressions_drive_image_plane_frame() {
+        let mut s = Scene::new();
+        let cam = s.create_camera("cam", CamShape::default(), false);
+        let id = s.create_image_plane(&cam, "imagePlane1", ImagePlaneShape::default());
+        s.nodes.get_mut(&id).unwrap().expressions.insert("frameExtension".into(), "frame".into());
+        s.time.current = 30.0;
+        s.apply_expressions();
+        let Shape::ImagePlane(p) = &s.node(&id).unwrap().shape else { panic!("imagePlane shape") };
+        assert_eq!(p.frame_extension, 30);
     }
 
     #[test]

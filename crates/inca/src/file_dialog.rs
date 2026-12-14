@@ -147,6 +147,11 @@ impl FileDialog {
         self.open && self.spec.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn spec_filter_labels(&self) -> Vec<&'static str> {
+        self.spec.as_ref().map(|s| s.filters.iter().map(|f| f.label).collect()).unwrap_or_default()
+    }
+
     pub fn request(&mut self, spec: FileSpec) {
         self.request_with_options(spec, true);
     }
@@ -558,7 +563,8 @@ impl FileDialog {
             }
             return false;
         };
-        if !is_image_path(&path) {
+        let movie = inca_core::movie::is_movie_path(&path);
+        if !movie && !is_image_path(&path) {
             self.preview = None;
             if !self.show_options {
                 ui.label(RichText::new("Preview").strong());
@@ -567,15 +573,28 @@ impl FileDialog {
             return false;
         }
         if !self.preview.as_ref().is_some_and(|(p, _)| p == &path) {
-            let Ok(img) = image::open(&path) else {
-                self.preview = None;
-                ui.label(RichText::new("Preview").strong());
-                ui.label(RichText::new("Cannot preview this image.").color(theme::TEXT_DIM));
-                return false;
+            let (w, h, rgba) = if movie {
+                match inca_core::movie::decode_frame(&path.display().to_string(), 1) {
+                    Ok(f) => (f.width as usize, f.height as usize, f.pixels),
+                    Err(e) => {
+                        self.preview = None;
+                        ui.label(RichText::new("Preview").strong());
+                        ui.label(RichText::new(format!("Cannot preview this movie: {e}")).color(theme::TEXT_DIM));
+                        return false;
+                    }
+                }
+            } else {
+                let Ok(img) = image::open(&path) else {
+                    self.preview = None;
+                    ui.label(RichText::new("Preview").strong());
+                    ui.label(RichText::new("Cannot preview this image.").color(theme::TEXT_DIM));
+                    return false;
+                };
+                let img = img.to_rgba8();
+                let (w, h) = img.dimensions();
+                (w as usize, h as usize, img.into_raw())
             };
-            let img = img.to_rgba8();
-            let (w, h) = img.dimensions();
-            let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+            let color = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
             let tex = ui.ctx().load_texture(format!("fd-preview:{}", path.display()), color, egui::TextureOptions::LINEAR);
             self.preview = Some((path, tex));
         }

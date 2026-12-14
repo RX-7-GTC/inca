@@ -388,10 +388,17 @@ fn active_camera_id(app: &IncaApp, idx: usize) -> Option<String> {
     viewport::camera_id(&app.s, &app.vps[idx].camera)
 }
 
-/// Open the file picker for a camera image plane.
+/// Open the file picker for a camera image plane (still image).
 pub(crate) fn import_image_plane(app: &mut IncaApp, idx: usize) {
     if let Some(cam) = active_camera_id(app, idx) {
         import_image_plane_for_camera(app, cam);
+    }
+}
+
+/// Open the file picker for a camera image plane movie.
+pub(crate) fn import_movie_plane(app: &mut IncaApp, idx: usize) {
+    if let Some(cam) = active_camera_id(app, idx) {
+        import_movie_plane_for_camera(app, cam);
     }
 }
 
@@ -440,7 +447,19 @@ pub(crate) fn import_image_plane_for_camera(app: &mut IncaApp, cam: String) {
         filters: vec![crate::file_dialog::FileFilter { label: "Images", exts: &["png", "jpg", "jpeg", "tga", "bmp", "tif", "tiff"] }],
         start_dir: crate::project::default_dir(app, ""),
         file_name: String::new(),
-        on_pick: Box::new(move |app, path| create_image_plane_from_file(app, &cam, &path)),
+        on_pick: Box::new(move |app, path| create_image_plane_from_file(app, &cam, &path, false)),
+    }, false);
+}
+
+pub(crate) fn import_movie_plane_for_camera(app: &mut IncaApp, cam: String) {
+    app.windows_state.file_dialog.request_with_options(crate::file_dialog::FileSpec {
+        title: "Import Movie Plane",
+        confirm: "Import",
+        mode: crate::file_dialog::FileMode::Open,
+        filters: vec![crate::file_dialog::FileFilter { label: "Movies", exts: inca_core::movie::MOVIE_EXTENSIONS }],
+        start_dir: crate::project::default_dir(app, "movies"),
+        file_name: String::new(),
+        on_pick: Box::new(move |app, path| create_image_plane_from_file(app, &cam, &path, true)),
     }, false);
 }
 
@@ -462,6 +481,7 @@ pub(crate) fn replace_image_plane_image(app: &mut IncaApp, node: String) {
             if let Some(n) = app.s.nodes.get_mut(&node) {
                 if let Shape::ImagePlane(p) = &mut n.shape {
                     p.image_name = path.display().to_string();
+                    p.ty = 0;
                 }
             }
             app.s.touch();
@@ -477,9 +497,9 @@ pub(crate) fn replace_image_plane_movie(app: &mut IncaApp, node: String) {
         mode: crate::file_dialog::FileMode::Open,
         filters: vec![crate::file_dialog::FileFilter {
             label: "Movies",
-            exts: &["mp4", "mov", "m4v", "avi", "mkv", "webm", "mpg", "mpeg"],
+            exts: inca_core::movie::MOVIE_EXTENSIONS,
         }],
-        start_dir: crate::project::default_dir(app, ""),
+        start_dir: crate::project::default_dir(app, "movies"),
         file_name: String::new(),
         on_pick: Box::new(move |app, path| {
             let file = path.display().to_string();
@@ -487,51 +507,56 @@ pub(crate) fn replace_image_plane_movie(app: &mut IncaApp, node: String) {
                 app.warn(format!("Could not read image plane movie: {} ({e})", path.display()));
                 return;
             }
+            let (anim_start, current) = (app.s.time.anim_start, app.s.time.current);
             app.s.checkpoint("image plane movie");
             if let Some(n) = app.s.nodes.get_mut(&node) {
+                n.expressions.entry("frameExtension".into()).or_insert_with(|| "frame".into());
                 if let Shape::ImagePlane(p) = &mut n.shape {
                     p.image_name = file;
                     p.ty = 2;
                     p.use_frame_extension = true;
-                    p.frame_extension = p.frame_extension.max(1);
+                    p.sync_movie_timeline(anim_start, current);
                 }
             }
+            app.s.apply_expressions();
             app.s.touch();
         }),
     }, false);
 }
 
-fn create_image_plane_from_file(app: &mut IncaApp, cam: &str, path: &std::path::Path) {
-    let Ok((w, h)) = image::image_dimensions(path) else {
+fn create_image_plane_from_file(app: &mut IncaApp, cam: &str, path: &std::path::Path, movie: bool) {
+    if movie {
+        if let Err(e) = inca_core::movie::movie_size(&path.display().to_string()) {
+            app.warn(format!("Could not read image plane movie: {} ({e})", path.display()));
+            return;
+        }
+    } else if image::image_dimensions(path).is_err() {
         app.warn(format!("Could not read image plane image: {}", path.display()));
         return;
-    };
-    let _ = (w, h);
+    }
     let Some(cam_node) = app.s.node(cam) else { return };
     let Shape::Camera(shape) = &cam_node.shape else { return };
+    let (size_x, size_y) = (shape.horizontal_film_aperture, shape.vertical_film_aperture);
     let mut plane = inca_core::scene::ImagePlaneShape::default();
     plane.image_name = path.display().to_string();
-    plane.size_x = shape.horizontal_film_aperture;
-    plane.size_y = shape.vertical_film_aperture;
-    app.s.checkpoint("image plane");
+    plane.size_x = size_x;
+    plane.size_y = size_y;
+    if movie {
+        plane.ty = 2;
+        plane.use_frame_extension = true;
+        plane.sync_movie_timeline(app.s.time.anim_start, app.s.time.current);
+    }
+    app.s.checkpoint(if movie { "image plane movie" } else { "image plane" });
     let id = app.s.create_image_plane(cam, "imagePlane1", plane);
+    if movie {
+        if let Some(n) = app.s.nodes.get_mut(&id) {
+            n.expressions.insert("frameExtension".into(), "frame".into());
+        }
+        app.s.apply_expressions();
+    }
     app.s.select(std::slice::from_ref(&id), SelMode::Replace);
     app.s.touch();
-    app.help = format!("Image plane: {}", path.display());
-}
-
-/// Delete the active camera's image planes.
-fn remove_image_planes(app: &mut IncaApp, idx: usize) {
-    let Some(cam) = active_camera_id(app, idx) else { return };
-    let ids: Vec<String> = app.s.nodes.values().filter(|n| n.parent.as_deref() == Some(cam.as_str()) && matches!(n.shape, Shape::ImagePlane(_))).map(|n| n.id.clone()).collect();
-    if ids.is_empty() {
-        return;
-    }
-    app.s.checkpoint("remove image plane");
-    for id in ids {
-        app.s.delete_node(&id);
-    }
-    app.s.touch();
+    app.help = format!("{}: {}", if movie { "Movie image plane" } else { "Image plane" }, path.display());
 }
 
 fn panel_menus(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize) {
@@ -575,12 +600,36 @@ fn panel_menus(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize) {
             app.action("frameSelected");
         }
         ui.separator();
-        if menu_item(app, ui, "Import Image Plane...") {
+        if menu_item(app, ui, "Import Image...") {
             import_image_plane(app, idx);
         }
-        let has_image_plane = active_camera_id(app, idx).is_some_and(|cam| app.s.nodes.values().any(|n| n.parent.as_deref() == Some(cam.as_str()) && matches!(n.shape, Shape::ImagePlane(_))));
-        if has_image_plane && menu_item(app, ui, "Remove Image Plane") {
-            remove_image_planes(app, idx);
+        if menu_item(app, ui, "Import Movie...") {
+            import_movie_plane(app, idx);
+        }
+        // Maya lists the image planes attached to the panel camera here; a free plane
+        // detached from the camera still belongs to its look-through camera.
+        let plane_list: Vec<(String, String)> = active_camera_id(app, idx)
+            .map(|cam| {
+                let cam_name = app.s.name_of(&cam);
+                app.s.nodes.values().filter_map(|n| {
+                    let Shape::ImagePlane(p) = &n.shape else { return None };
+                    let attached = n.parent.as_deref() == Some(cam.as_str());
+                    let free_for_cam = n.parent.is_none() && p.look_through_camera == cam_name;
+                    (attached || free_for_cam).then(|| (n.id.clone(), n.name.clone()))
+                }).collect()
+            })
+            .unwrap_or_default();
+        if plane_list.is_empty() {
+            crate::menus::menu_disabled(ui, "Image Plane Attributes");
+        } else {
+            menu_submenu(ui, "Image Plane Attributes", |ui| {
+                for (id, name) in &plane_list {
+                    if menu_item(app, ui, name) {
+                        app.select_names(std::slice::from_ref(id), SelMode::Replace);
+                        app.action("attributeEditor");
+                    }
+                }
+            });
         }
         ui.separator();
         menu_submenu(ui, "Camera Settings", |ui| {
@@ -6262,6 +6311,19 @@ mod tests {
         assert_eq!(app.s.get_attr(&hr, "mitering"), Some(serde_json::json!(0.0)));
         assert_eq!(app.s.get_attr(&hr, "miterAlong"), Some(serde_json::json!(0.0)));
         assert_eq!(app.s.get_attr(&hr, "chamfer"), Some(serde_json::json!(true)));
+    }
+
+    #[test]
+    fn image_plane_import_dialogs_use_separate_filters() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        let cam = app.s.create_camera("cam", inca_core::scene::CamShape::default(), false);
+        import_image_plane_for_camera(&mut app, cam.clone());
+        assert_eq!(app.windows_state.file_dialog.spec_filter_labels(), vec!["Images"]);
+        import_movie_plane_for_camera(&mut app, cam);
+        assert_eq!(app.windows_state.file_dialog.spec_filter_labels(), vec!["Movies"]);
     }
 
     #[test]
