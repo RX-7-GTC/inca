@@ -96,5 +96,5 @@ registry, menus, UI modules and a 0.1.12 screenshot.
 | #26 manipulator guides preference | Preferences ▸ Manipulators ▸ Show manipulator guides |
 | #28 border edge loop | done (see #27) |
 | #29 Maya .ma / .mb | `.ma` open / import / export; `.mb` explains how to resave as `.ma` |
-| #31 HumanIK, FBX rigs, skin and weights | FBX import / export with skeletons, skin weights, bind pose and animation; HumanIK skeleton, definitions, control rig, retargeting and baking |
+| #31 HumanIK, FBX rigs, skin and weights | FBX import / export with skeletons, skin weights, bind pose, animation and constraints; HumanIK skeleton, definitions, control rig, retargeting and baking |
 | #30 Hacker News ideas | not started (the issue asks not to implement yet) |
