@@ -560,12 +560,14 @@ fn transform_cmd(s: &mut Scene, name: &str, a: &Args) -> Result<Val, String> {
     Ok(Val::None)
 }
 
-/// Run a core command (after giving the host a chance to claim it).
-pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<Val, String> {
-    if let Some(r) = h.ui(s, name, raw) {
-        return r;
-    }
-    let arity: &[(&str, usize)] = match name {
+/// The flag table of a command: `"short|long|alias"` names and how many values each flag takes.
+///
+/// MEL's argument parser and Python's `maya.cmds` both read it, so `-w 2`, `-width 2` and
+/// `cmds.polyCube(width=2)` agree. Flags missing from a command's table take one value unless
+/// the next word is another flag. Primitive creators (`polyCube`, `nurbsSphere`, ...) list their
+/// flags in [`primitives::GenInfo`]; see [`flag_arity`].
+pub fn flag_table(name: &str) -> &'static [(&'static str, usize)] {
+    match name {
         "move" | "rotate" | "scale" => &[("r|relative|by", 0), ("a|absolute", 0), ("ws|worldSpace", 0), ("os|objectSpace", 0), ("ls|localSpace", 0), ("x", 0), ("y", 0), ("z", 0), ("p|pivot", 3), ("cs", 0)],
         "xform" => &[("q|query", 0), ("ws|worldSpace", 0), ("os|objectSpace", 0), ("r|relative", 0), ("a|absolute", 0), ("t|translation", 3), ("ro|rotation", 3), ("s|scale", 3), ("piv|pivots", 3), ("rp|rotatePivot", 3), ("sp|scalePivot", 3), ("cp|centerPivots", 0), ("bb|boundingBox", 0), ("m|matrix", 16)],
         "select" => &[("r|replace", 0), ("add", 0), ("af|addFirst", 0), ("tgl|toggle", 0), ("d|deselect", 0), ("cl|clear", 0), ("all", 0), ("hi|hierarchy", 0), ("ne|noExpand", 0)],
@@ -636,8 +638,26 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
         "skinCluster" => &[("tsb|toSelectedBones", 0), ("mi|maximumInfluences", 1), ("dr|dropoffRate", 1), ("e|edit", 0), ("ub|unbind", 0), ("bm|bindMethod", 1), ("sm|skinMethod", 1), ("nw|normalizeWeights", 1), ("wd|weightDistribution", 1)],
         "nurbsToPoly" => &[("f|format", 1), ("pt|polygonType", 1), ("ch", 1)],
         _ => &[("ch|constructionHistory", 1), ("n|name", 1)],
-    };
-    let a = Args::parse(raw, arity);
+    }
+}
+
+/// How many values `flag` (short or long name, without the dash) takes for `cmd`, or None when
+/// the command's flag table does not list it.
+pub fn flag_arity(cmd: &str, flag: &str) -> Option<usize> {
+    if let Some(n) = flag_table(cmd).iter().find(|(k, _)| k.split('|').any(|x| x == flag)).map(|x| x.1) {
+        return Some(n);
+    }
+    let g = primitives::gen_info(cmd)?;
+    let known = g.short.iter().any(|(k, l)| *k == flag || *l == flag) || g.params.iter().any(|(k, _)| *k == flag) || (cmd == "polyType" && matches!(flag, "t" | "text"));
+    known.then_some(1)
+}
+
+/// Run a core command (after giving the host a chance to claim it).
+pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<Val, String> {
+    if let Some(r) = h.ui(s, name, raw) {
+        return r;
+    }
+    let a = Args::parse(raw, flag_table(name));
     if primitives::gen_info(name).is_some() {
         return Ok(create_primitive(s, name, &a));
     }
