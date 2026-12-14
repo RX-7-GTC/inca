@@ -362,6 +362,21 @@ pub struct PublishedAttr {
     pub attr: String,
 }
 
+/// The blended world rotation of an orient constraint's targets (running slerp, equal weights).
+/// Shared by evaluation and the maintain-offset measurement so the two always agree.
+fn average_rotation(tw: &[DMat4]) -> DQuat {
+    let mut q = tw.first().map_or(DQuat::IDENTITY, |m| m.to_scale_rotation_translation().1);
+    for (i, m) in tw.iter().enumerate().skip(1) {
+        q = q.slerp(m.to_scale_rotation_translation().1, 1.0 / (i as f64 + 1.0));
+    }
+    q
+}
+
+/// The mean world scale of a scale constraint's targets (see [`average_rotation`]).
+fn average_scale(tw: &[DMat4]) -> DVec3 {
+    tw.iter().map(|m| m.to_scale_rotation_translation().0).sum::<DVec3>() / tw.len().max(1) as f64
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -4181,17 +4196,10 @@ impl Scene {
                     DMat4::from_scale_rotation_translation(cs, cq, avg_pos + off.w_axis.truncate() - pivot_off)
                 }
                 "orient" => {
-                    let mut q = tw[0].to_scale_rotation_translation().1;
-                    for (i, m) in tw.iter().enumerate().skip(1) {
-                        q = q.slerp(m.to_scale_rotation_translation().1, 1.0 / (i as f64 + 1.0));
-                    }
                     let oq = DQuat::from_mat4(&off);
-                    DMat4::from_scale_rotation_translation(cs, q * oq, ct)
+                    DMat4::from_scale_rotation_translation(cs, average_rotation(&tw) * oq, ct)
                 }
-                "scale" => {
-                    let s = tw.iter().map(|m| m.to_scale_rotation_translation().0).sum::<DVec3>() / n;
-                    DMat4::from_scale_rotation_translation(s * off.to_scale_rotation_translation().0, cq, ct)
-                }
+                "scale" => DMat4::from_scale_rotation_translation(average_scale(&tw) * off.to_scale_rotation_translation().0, cq, ct),
                 "aim" => {
                     let aim = DVec3::from_array(c.aim).normalize_or(DVec3::X);
                     let up = DVec3::from_array(c.up).normalize_or(DVec3::Y);
@@ -4238,15 +4246,17 @@ impl Scene {
                     let avg = targets.iter().map(|t| self.world_pivot(t)).sum::<DVec3>() / targets.len().max(1) as f64;
                     Some(DMat4::from_translation(self.world_pivot(driven) - avg).to_cols_array())
                 }
-                "orient" => {
-                    let tq = self.world_matrix(&targets[0]).to_scale_rotation_translation().1;
+                // measured against the same blend of all targets that eval_constraints applies
+                // the offset to, so that creating the constraint does not move the driven object
+                "orient" if !targets.is_empty() => {
+                    let tw: Vec<DMat4> = targets.iter().map(|t| self.world_matrix(t)).collect();
                     let dq = dw.to_scale_rotation_translation().1;
-                    Some(DMat4::from_quat(tq.inverse() * dq).to_cols_array())
+                    Some(DMat4::from_quat(average_rotation(&tw).inverse() * dq).to_cols_array())
                 }
-                "scale" => {
-                    let ts = self.world_matrix(&targets[0]).to_scale_rotation_translation().0;
+                "scale" if !targets.is_empty() => {
+                    let tw: Vec<DMat4> = targets.iter().map(|t| self.world_matrix(t)).collect();
                     let ds = dw.to_scale_rotation_translation().0;
-                    Some(DMat4::from_scale(ds / ts.max(DVec3::splat(1e-9))).to_cols_array())
+                    Some(DMat4::from_scale(ds / average_scale(&tw).max(DVec3::splat(1e-9))).to_cols_array())
                 }
                 "parent" => Some((self.world_matrix(&targets[0]).inverse() * dw).to_cols_array()),
                 _ => None,
