@@ -600,37 +600,39 @@ fn panel_menus(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize) {
             app.action("frameSelected");
         }
         ui.separator();
-        if menu_item(app, ui, "Import Image...") {
-            import_image_plane(app, idx);
-        }
-        if menu_item(app, ui, "Import Movie...") {
-            import_movie_plane(app, idx);
-        }
-        // Maya lists the image planes attached to the panel camera here; a free plane
-        // detached from the camera still belongs to its look-through camera.
-        let plane_list: Vec<(String, String)> = active_camera_id(app, idx)
-            .map(|cam| {
-                let cam_name = app.s.name_of(&cam);
-                app.s.nodes.values().filter_map(|n| {
-                    let Shape::ImagePlane(p) = &n.shape else { return None };
-                    let attached = n.parent.as_deref() == Some(cam.as_str());
-                    let free_for_cam = n.parent.is_none() && p.look_through_camera == cam_name;
-                    (attached || free_for_cam).then(|| (n.id.clone(), n.name.clone()))
-                }).collect()
-            })
-            .unwrap_or_default();
-        if plane_list.is_empty() {
-            crate::menus::menu_disabled(ui, "Image Plane Attributes");
-        } else {
-            menu_submenu(ui, "Image Plane Attributes", |ui| {
-                for (id, name) in &plane_list {
-                    if menu_item(app, ui, name) {
-                        app.select_names(std::slice::from_ref(id), SelMode::Replace);
-                        app.action("attributeEditor");
+        menu_submenu(ui, "Image Plane", |ui| {
+            if menu_item(app, ui, "Import Image...") {
+                import_image_plane(app, idx);
+            }
+            if menu_item(app, ui, "Import Movie...") {
+                import_movie_plane(app, idx);
+            }
+            // Maya lists the image planes attached to the panel camera here; a free plane
+            // detached from the camera still belongs to its look-through camera.
+            let plane_list: Vec<(String, String)> = active_camera_id(app, idx)
+                .map(|cam| {
+                    let cam_name = app.s.name_of(&cam);
+                    app.s.nodes.values().filter_map(|n| {
+                        let Shape::ImagePlane(p) = &n.shape else { return None };
+                        let attached = n.parent.as_deref() == Some(cam.as_str());
+                        let free_for_cam = n.parent.is_none() && p.look_through_camera == cam_name;
+                        (attached || free_for_cam).then(|| (n.id.clone(), n.name.clone()))
+                    }).collect()
+                })
+                .unwrap_or_default();
+            if plane_list.is_empty() {
+                crate::menus::menu_disabled(ui, "Image Plane Attributes");
+            } else {
+                menu_submenu(ui, "Image Plane Attributes", |ui| {
+                    for (id, name) in &plane_list {
+                        if menu_item(app, ui, name) {
+                            app.select_names(std::slice::from_ref(id), SelMode::Replace);
+                            app.action("attributeEditor");
+                        }
                     }
-                }
-            });
-        }
+                });
+            }
+        });
         ui.separator();
         menu_submenu(ui, "Camera Settings", |ui| {
             if menu_check(app, ui, app.vps[idx].res_gate, "Resolution Gate") {
