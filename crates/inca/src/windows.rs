@@ -23,19 +23,20 @@ pub(crate) enum SaveAnswer {
     Cancel,
 }
 
-/// Centered Maya-style save prompt shared by Quit, New/Open and the Content Browser.
-/// Returns `None` while it is still open.
-pub(crate) fn save_changes_prompt(
+/// Centered Maya-style prompt with a title bar, message, optional detail line and a row of
+/// equal-width buttons. Returns the clicked button's index, or `None` while still open.
+pub(crate) fn prompt_window(
     ctx: &egui::Context,
     id: &str,
     title: &str,
     message: &str,
     detail: Option<&str>,
-) -> Option<SaveAnswer> {
+    buttons: &[&str],
+) -> Option<usize> {
     const BTN_W: f32 = 86.0;
     const GAP: f32 = 10.0;
     const CONTENT_W: f32 = 300.0;
-    let mut decided = None;
+    let mut clicked = None;
     egui::Window::new(title)
         .id(egui::Id::new(id))
         .collapsible(false)
@@ -53,25 +54,36 @@ pub(crate) fn save_changes_prompt(
                     ui.label(RichText::new(detail).color(theme::TEXT_DIM));
                 }
                 ui.add_space(12.0);
-                let row_w = BTN_W * 3.0 + GAP * 2.0;
+                let n = buttons.len() as f32;
+                let row_w = BTN_W * n + GAP * (n - 1.0).max(0.0);
                 ui.horizontal(|ui| {
                     ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
                     ui.spacing_mut().item_spacing.x = GAP;
-                    let size = [BTN_W, 24.0];
-                    if ui.add_sized(size, egui::Button::new("Save")).clicked() {
-                        decided = Some(SaveAnswer::Save);
-                    }
-                    if ui.add_sized(size, egui::Button::new("Don't Save")).clicked() {
-                        decided = Some(SaveAnswer::DontSave);
-                    }
-                    if ui.add_sized(size, egui::Button::new("Cancel")).clicked() {
-                        decided = Some(SaveAnswer::Cancel);
+                    for (i, label) in buttons.iter().enumerate() {
+                        if ui.add_sized([BTN_W, 24.0], egui::Button::new(*label)).clicked() {
+                            clicked = Some(i);
+                        }
                     }
                 });
             });
             ui.add_space(8.0);
         });
-    decided
+    clicked
+}
+
+/// Save-changes prompt shared by Quit, New/Open and the Content Browser.
+pub(crate) fn save_changes_prompt(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    message: &str,
+    detail: Option<&str>,
+) -> Option<SaveAnswer> {
+    prompt_window(ctx, id, title, message, detail, &["Save", "Don't Save", "Cancel"]).map(|i| match i {
+        0 => SaveAnswer::Save,
+        1 => SaveAnswer::DontSave,
+        _ => SaveAnswer::Cancel,
+    })
 }
 
 /// Modal rename prompt: it stays above every window and blocks input to the rest of the UI,
@@ -590,23 +602,9 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
         }
     }
     if let Some(path) = app.panels.confirm_revert.clone() {
-        let mut decided = None;
-        egui::Modal::new(egui::Id::new("revert_confirm")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.label(RichText::new("Revert to Saved").strong());
-            ui.label(format!("Discard changes and reload {}?", path));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Revert").clicked() {
-                    decided = Some(1);
-                }
-                if ui.button("Cancel").clicked() {
-                    decided = Some(0);
-                }
-            });
-        });
-        match decided {
-            Some(1) => {
+        let msg = format!("Discard changes and reload {}?", path);
+        match prompt_window(ctx, "revert_confirm", "Revert to Saved", &msg, None, &["Revert", "Cancel"]) {
+            Some(0) => {
                 app.panels.confirm_revert = None;
                 app.open_path(std::path::Path::new(&path));
             }

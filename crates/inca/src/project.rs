@@ -56,8 +56,16 @@ pub fn increment_and_save(app: &mut IncaApp) {
     }
 }
 
+/// Revert to Saved needs a scene that has been saved or loaded and still exists on disk.
+pub fn can_revert(app: &IncaApp) -> bool {
+    app.s.file.as_ref().is_some_and(|f| f.is_file())
+}
+
 pub fn revert(app: &mut IncaApp) {
     let Some(f) = app.s.file.clone() else { return };
+    if !can_revert(app) {
+        return;
+    }
     if app.test.is_some() {
         app.open_path(&f);
     } else {
@@ -247,6 +255,21 @@ mod tests {
         assert_eq!(increment_path(Path::new("/a/scene.inca")), PathBuf::from("/a/scene.0001.inca"));
         assert_eq!(increment_path(Path::new("/a/scene.0009.inca")), PathBuf::from("/a/scene.0010.inca"));
         assert_eq!(increment_path(Path::new("/a/shot_12.inca")), PathBuf::from("/a/shot.0013.inca"));
+    }
+
+    #[test]
+    fn revert_needs_a_saved_file_on_disk() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        assert!(!can_revert(&app), "unsaved scene should not revert");
+        let path = std::env::temp_dir().join(format!("inca_revert_{}.inca", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        app.s.file = Some(path.clone());
+        assert!(!can_revert(&app), "missing file should not revert");
+        std::fs::write(&path, "x").unwrap();
+        assert!(can_revert(&app), "saved or loaded scene should revert");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

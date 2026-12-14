@@ -356,6 +356,11 @@ fn items(app: &mut IncaApp, ui: &mut egui::Ui, list: &[M]) {
                 } else {
                     egui::Button::new(text).shortcut_text(keys)
                 };
+                if *id == "revertScene" && !crate::project::can_revert(app) {
+                    let r = ui.add_enabled(false, b);
+                    menu_row_band(ui, r.rect);
+                    continue;
+                }
                 if has_box {
                     // the option box opens the command's options dialog
                     let mut opened = false;
