@@ -513,18 +513,26 @@ pub fn show(app: &mut IncaApp, ctx: &egui::Context, _frame: &mut eframe::Frame) 
     if app.panels.quit_confirm {
         let mut decided = None;
         egui::Window::new("Quit Inca").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.label("Save changes to the scene before quitting?");
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
-                    decided = Some(1);
-                }
-                if ui.button("Don't Save").clicked() {
-                    decided = Some(2);
-                }
-                if ui.button("Cancel").clicked() {
-                    decided = Some(0);
-                }
+            ui.set_width(300.0);
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| {
+                ui.label("Save changes to the scene before quitting?");
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let btn = [86.0, 24.0];
+                    if ui.add_sized(btn, egui::Button::new("Save")).clicked() {
+                        decided = Some(1);
+                    }
+                    if ui.add_sized(btn, egui::Button::new("Don't Save")).clicked() {
+                        decided = Some(2);
+                    }
+                    if ui.add_sized(btn, egui::Button::new("Cancel")).clicked() {
+                        decided = Some(0);
+                    }
+                });
             });
+            ui.add_space(8.0);
         });
         match decided {
             Some(1) => {
