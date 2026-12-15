@@ -563,7 +563,7 @@ fn canvas(app: &mut IncaApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Respons
                 };
                 // fan fill (faces are near-convex)
                 for i in 1..pts.len().saturating_sub(1) {
-                    p.add(egui::Shape::convex_polygon(vec![pts[0], pts[i], pts[i + 1]], col, Stroke::NONE));
+                    crate::viewport::draw_polygon(&p, &[pts[0], pts[i], pts[i + 1]], col, None);
                 }
             }
             let mut l = pts.clone();

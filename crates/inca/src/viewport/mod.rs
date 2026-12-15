@@ -2952,6 +2952,34 @@ pub fn falloff_color(w: f64) -> Color32 {
     Color32::from_rgb(ch(target[0]), ch(target[1]), ch(target[2]))
 }
 
+/// Fill a projected convex polygon with an optional outline without epaint's unbounded miter
+/// joins: `Shape::convex_polygon`/`closed_line` divide by the squared bisector length, so a
+/// projected sharp corner (cone apex, near edge-on cube face) spikes across the viewport.
+pub fn draw_polygon(painter: &egui::Painter, pts: &[Pos2], fill: Color32, stroke: Option<Stroke>) {
+    if pts.len() < 3 {
+        return;
+    }
+    if fill != Color32::TRANSPARENT {
+        let mut mesh = egui::Mesh::default();
+        for p in pts {
+            mesh.colored_vertex(*p, fill);
+        }
+        for i in 1..pts.len() as u32 - 1 {
+            mesh.add_triangle(0, i, i + 1);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
+    if let Some(stroke) = stroke {
+        if stroke.width > 0.0 && stroke.color.a() > 0 {
+            // Open polyline with the first point repeated: epaint bevels sharp joins there.
+            let mut loop_pts = Vec::with_capacity(pts.len() + 1);
+            loop_pts.extend_from_slice(pts);
+            loop_pts.push(pts[0]);
+            painter.add(egui::Shape::line(loop_pts, stroke));
+        }
+    }
+}
+
 /// Component dots are drawn by the GPU (`build_draws`); this adds only the preselection
 /// highlight, which is at most one component.
 pub fn draw_component_overlay(s: &Scene, vp: &Viewport, cv: &CamView, painter: &egui::Painter, hover: Option<(&str, &Comp, bool)>) {
@@ -2987,7 +3015,7 @@ pub fn draw_component_overlay(s: &Scene, vp: &Viewport, cv: &CamView, painter: &
             let pts: Vec<Pos2> = pm.f[*f].iter().filter_map(|&v| pr(v)).collect();
             if pts.len() >= 3 {
                 let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 89);
-                painter.add(egui::Shape::convex_polygon(pts, fill, egui::Stroke::new(2.0, color)));
+                draw_polygon(painter, &pts, fill, Some(egui::Stroke::new(2.0, color)));
             }
         }
     }
@@ -4085,6 +4113,38 @@ mod tests {
         p.look_through_camera = "front".into();
         assert!(!image_plane_visible(&p, None, "d3", "persp"));
         assert!(image_plane_visible(&p, None, "d4", "front"));
+    }
+
+    #[test]
+    fn sharp_projected_polygon_stays_within_its_bounds() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(screen);
+        // ~0.6 degree apex, like a cone side face seen from the side.
+        let pts = [pos2(200.0, 50.0), pos2(199.0, 250.0), pos2(201.0, 250.0)];
+        let mut out = ctx.run_ui(raw, |ui| {
+            draw_polygon(
+                ui.painter(),
+                &pts,
+                Color32::from_rgba_unmultiplied(255, 42, 42, 89),
+                Some(Stroke::new(2.0, Color32::from_rgb(255, 42, 42))),
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(out.shapes.len(), 2, "one fill mesh and one outline");
+        let limit = Rect::from_min_max(pos2(199.0, 50.0), pos2(201.0, 250.0)).expand(4.0);
+        let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let mut verts = 0;
+        for prim in &prims {
+            if let egui::epaint::Primitive::Mesh(mesh) = &prim.primitive {
+                for v in &mesh.vertices {
+                    verts += 1;
+                    assert!(limit.contains(v.pos), "polygon vertex spiked outside {limit:?}: {:?}", v.pos);
+                }
+            }
+        }
+        assert!(verts >= 6, "filled triangle and its outline were tessellated");
     }
 
     #[test]

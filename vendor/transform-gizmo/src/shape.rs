@@ -150,11 +150,36 @@ impl ShapeBuilder {
             .filter_map(|pos| world_to_screen(self.viewport, self.mvp, *pos))
             .collect::<Vec<_>>();
 
-        self.tessellate_shape(if points.len() > 2 {
-            Shape::convex_polygon(points, fill, stroke)
-        } else {
-            Shape::Noop
-        })
+        if points.len() <= 2 {
+            return Mesh::default();
+        }
+
+        // A raw triangle fan, not `Shape::convex_polygon`: epaint's feathering uses unbounded
+        // miter joins, so a sharp projected corner (a scale cube face seen nearly edge-on)
+        // spikes across the viewport.
+        let fill = fill.into();
+        let stroke = stroke.into();
+        let mut mesh = Mesh::default();
+        if fill != Color32::TRANSPARENT {
+            for p in &points {
+                mesh.colored_vertex(*p, fill);
+            }
+            for i in 1..points.len() as u32 - 1 {
+                mesh.indices.extend([0, i, i + 1]);
+            }
+        }
+        if !stroke.is_empty() {
+            // Repeat the first point so epaint treats the outline as an open polyline and
+            // bevels sharp joins.
+            let mut loop_pts = points;
+            loop_pts.push(loop_pts[0]);
+            let outline = self.tessellate_shape(Shape::line(loop_pts, stroke));
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices.extend(outline.vertices);
+            mesh.indices.extend(outline.indices.into_iter().map(|i| i + base));
+        }
+        mesh.texture_id = TextureId::default();
+        mesh
     }
 
     #[allow(dead_code)]
@@ -228,4 +253,27 @@ impl ShapeBuilder {
 
 fn steps(angle: f64) -> usize {
     (STEPS_PER_RAD * angle.abs()).ceil().max(1.0) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharp_projected_polygon_does_not_spike() {
+        let viewport = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(400.0, 300.0));
+        let builder = ShapeBuilder::new(DMat4::IDENTITY, viewport, 1.0);
+        let world = |x: f32, y: f32| DVec3::new(((x - 200.0) / 200.0) as f64, (-(y - 150.0) / 150.0) as f64, 0.0);
+        let pts = [world(200.0, 50.0), world(199.0, 250.0), world(201.0, 250.0)];
+        let mesh = builder.polygon(
+            &pts,
+            Color32::from_rgba_unmultiplied(255, 42, 42, 89),
+            (2.0, Color32::from_rgb(255, 42, 42)),
+        );
+        assert!(mesh.vertices.len() >= 6, "filled triangle and its outline");
+        let limit = Rect::from_min_max(Pos2::new(199.0, 50.0), Pos2::new(201.0, 250.0)).expand(4.0);
+        for v in &mesh.vertices {
+            assert!(limit.contains(v.pos), "polygon vertex spiked outside {limit:?}: {:?}", v.pos);
+        }
+    }
 }

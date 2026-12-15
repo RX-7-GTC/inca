@@ -1393,7 +1393,7 @@ fn quad_draw(app: &mut IncaApp, resp: &egui::Response, cv: &CamView, rect: Rect,
     if let Some(r) = &region {
         let pts: Vec<Pos2> = r.iter().filter_map(|x| cv.project(x.1, rect)).collect();
         if pts.len() >= 3 {
-            painter.add(egui::Shape::convex_polygon(pts.clone(), Color32::from_rgba_unmultiplied(92, 255, 92, 70), Stroke::new(1.5, GREEN)));
+            viewport::draw_polygon(painter, &pts, Color32::from_rgba_unmultiplied(92, 255, 92, 70), Some(Stroke::new(1.5, GREEN)));
         }
     }
     // drag a dot / vertex along the surface

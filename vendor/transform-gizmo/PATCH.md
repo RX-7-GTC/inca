@@ -17,8 +17,9 @@ behaviour:
 - Scale axis tips are drawn as small 3D cubes using the gizmo’s own projection, with the shaft
   ending at the cube centre. The cubes use the solid axis colour (not the inactive-alpha blend)
   and draw only front faces, so they match the shaft brightness.
-- Scale cube faces seen edge-on (projected area under 2 px²) are skipped. epaint’s feathering turns
-  such a degenerate quad into a thin line across the whole viewport.
+- Shape polygons (scale cube faces, plane handles) are filled as raw triangle fans, not epaint’s
+  `convex_polygon`: its unbounded miter feathering turns a sharp projected corner (a cube face
+  seen nearly edge-on) into a long spike across the viewport (#71).
 - Scale axis drags use a signed screen projection, so dragging past the gizmo centre inverts the
   scale like Maya instead of stopping at zero. A 2 px deadband keeps the sign from flickering at
   the crossing.

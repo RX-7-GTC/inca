@@ -313,14 +313,12 @@ pub(crate) fn draw_gizmo_cube(
         DVec3::new(-1.0, 1.0, 1.0),
     ];
     let world: Vec<DVec3> = corners.iter().map(|c| center + rot * (*c * half)).collect();
-    let mut projected = Vec::with_capacity(8);
     let mut min = (f32::MAX, f32::MAX);
     let mut max = (f32::MIN, f32::MIN);
     for p in &world {
         let Some(q) = world_to_screen(config.viewport, config.view_projection, *p) else { return GizmoDrawData::default() };
         min = (min.0.min(q.x), min.1.min(q.y));
         max = (max.0.max(q.x), max.1.max(q.y));
-        projected.push(q);
     }
     if max.0 - min.0 > 80.0 || max.1 - min.1 > 80.0 {
         return GizmoDrawData::default();
@@ -342,20 +340,6 @@ pub(crate) fn draw_gizmo_cube(
     for (normal, idx) in faces {
         let n = rot * normal;
         if n.dot(config.eye_to_model_dir) <= 0.0 {
-            continue;
-        }
-        // A face seen edge-on projects to a zero-area quad, and epaint's feathering on that
-        // degenerate input produces a sliver across the whole viewport.
-        let area = 0.5
-            * idx
-                .iter()
-                .zip(idx.iter().cycle().skip(1))
-                .map(|(&a, &b)| {
-                    let (a, b) = (projected[a], projected[b]);
-                    a.x * b.y - b.x * a.y
-                })
-                .sum::<f32>();
-        if area.abs() < 2.0 {
             continue;
         }
         let pts = idx.map(|i| world[i]);

@@ -2258,7 +2258,7 @@ fn draw_rotate_pie(painter: &egui::Painter, d: &GizmoDrag, cv: &CamView, rect: R
             }
         }
         if pts.len() > 2 {
-            painter.add(egui::Shape::convex_polygon(pts, Color32::from_rgba_unmultiplied(240, 225, 80, 46), Stroke::NONE));
+            viewport::draw_polygon(painter, &pts, Color32::from_rgba_unmultiplied(240, 225, 80, 46), None);
         }
     }
 }
@@ -2317,7 +2317,7 @@ fn draw_cube_at(painter: &egui::Painter, center: DVec3, rot: DQuat, cv: &CamView
         }
         let poly: Vec<Pos2> = idx.iter().filter_map(|&i| pts[i]).collect();
         if poly.len() == 4 {
-            painter.add(egui::Shape::convex_polygon(poly, shade(n.dot(light)), Stroke::NONE));
+            viewport::draw_polygon(painter, &poly, shade(n.dot(light)), None);
         }
     }
 }
@@ -2523,7 +2523,7 @@ fn draw_center_square(painter: &egui::Painter, pivot: DVec3, rot: DQuat, cv: &Ca
         let v = rot * b * half;
         let pts: Vec<Pos2> = [pivot + u + v, pivot - u + v, pivot - u - v, pivot + u - v].into_iter().filter_map(|p| cv.project(p, rect)).collect();
         if pts.len() == 4 {
-            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.0, color)));
+            viewport::draw_polygon(painter, &pts, Color32::TRANSPARENT, Some(Stroke::new(1.0, color)));
         }
     } else if let Some(p) = cv.project(pivot, rect) {
         // Maya: a thin square with a one-pixel point at the pivot
@@ -2856,11 +2856,12 @@ fn draw_pivot_snap_target(painter: &egui::Painter, cv: &CamView, rect: Rect, t: 
             painter.line_segment([pts[0], pts[1]], Stroke::new(2.0, RED));
         }
         Comp::F(_) => {
-            painter.add(egui::Shape::convex_polygon(
-                pts,
+            viewport::draw_polygon(
+                painter,
+                &pts,
                 Color32::from_rgba_unmultiplied(255, 0, 0, 70),
-                Stroke::new(2.0, RED),
-            ));
+                Some(Stroke::new(2.0, RED)),
+            );
         }
     }
 }
