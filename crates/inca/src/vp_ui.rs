@@ -1457,6 +1457,12 @@ fn click_select(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2, mode: SelM
     if app.lock_selection {
         return;
     }
+    // After creating a primitive in component mode Maya is in the hybrid state: Components on
+    // but no component hilite. Clicking an object there switches back to Object mode instead of
+    // hiliting that mesh for component editing.
+    if app.s.comp_mode.is_some() && !app.s.comp_editing() {
+        app.set_comp_mode(None);
+    }
     let vp = app.vps[idx].clone();
     if let Some(cm) = app.s.comp_mode {
         let hil = app.s.hilite();
