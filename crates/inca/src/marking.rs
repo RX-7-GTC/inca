@@ -341,9 +341,6 @@ fn run(app: &mut IncaApp, act: Act) {
     // menus opened over an object act on it
     if let Some(t) = app.marking_target.take() {
         if matches!(act, Act::Mode(_) | Act::Action(_) | Act::AssignExisting(_)) && !app.s.sel.contains(&t) && !app.s.hilite().contains(&t) {
-            if app.s.comp_mode.is_some() {
-                app.set_comp_mode(None);
-            }
             app.select_names(std::slice::from_ref(&t), SelMode::Replace);
         }
     }
@@ -355,11 +352,7 @@ fn run(app: &mut IncaApp, act: Act) {
         Act::Action(_) => {}
         Act::Mode(m) => app.set_comp_mode(m),
         Act::Select(o) => {
-            if app.s.comp_mode.is_some() {
-                app.set_comp_mode(None);
-            } else {
-                app.s.checkpoint_selection("select");
-            }
+            app.s.checkpoint_selection("select");
             app.select_names(&[o], SelMode::Replace);
         }
         Act::AttrEditor(o) => {

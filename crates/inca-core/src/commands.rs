@@ -257,7 +257,7 @@ fn op_faces(s: &Scene, a: &Args, id: &str, all_if_none: bool) -> Vec<usize> {
             }
         }
     }
-    if v.is_empty() && s.comp_mode == Some(CompMode::Face) {
+    if v.is_empty() && s.comp_editing() && s.comp_mode == Some(CompMode::Face) {
         v = s.comp_sel(id).f.iter().copied().collect();
     }
     if v.is_empty() && all_if_none {
@@ -275,7 +275,7 @@ fn op_edges(s: &Scene, a: &Args, id: &str) -> Vec<(u32, u32)> {
             }
         }
     }
-    if v.is_empty() && s.comp_mode == Some(CompMode::Edge) {
+    if v.is_empty() && s.comp_editing() && s.comp_mode == Some(CompMode::Edge) {
         v = s.comp_sel(id).e.iter().copied().collect();
     }
     v
@@ -289,7 +289,7 @@ fn op_verts(s: &Scene, a: &Args, id: &str) -> Vec<u32> {
             }
         }
     }
-    if v.is_empty() {
+    if v.is_empty() && s.comp_editing() {
         v = s.comp_verts(id);
     }
     v
@@ -453,7 +453,7 @@ fn transform_cmd(s: &mut Scene, name: &str, a: &Args) -> Result<Val, String> {
                 Some((id.clone(), verts.into_iter().collect()))
             })
             .collect()
-    } else if s.comp_mode.is_some() && a.strings().is_empty() {
+    } else if s.comp_editing() && a.strings().is_empty() {
         s.hilite().iter().map(|id| (id.clone(), s.comp_verts(id))).filter(|(_, v)| !v.is_empty()).collect()
     } else {
         vec![]
@@ -1144,7 +1144,7 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
             }
             // component deletion
             let comps: Vec<(Id, CompMode, Vec<usize>)> = a.strings().iter().filter_map(|t| parse_component(s, t)).collect();
-            if !comps.is_empty() || (s.comp_mode.is_some() && a.strings().is_empty()) {
+            if !comps.is_empty() || (s.comp_editing() && a.strings().is_empty()) {
                 delete_components(s, &a);
                 return Ok(Val::None);
             }
@@ -1509,7 +1509,7 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
             let mut c = DVec3::ZERO;
             let mut n = 0.0f64;
             for m in &meshes {
-                let comps = s.comp_mode.is_some() || a.strings().iter().any(|t| t.contains('['));
+                let comps = s.comp_editing() || a.strings().iter().any(|t| t.contains('['));
                 let vs: Vec<u32> = if comps { op_verts(s, &a, m) } else { (0..s.node(m).unwrap().mesh().unwrap().mesh.v.len() as u32).collect() };
                 let wm = s.world_matrix(m);
                 let pm = &s.node(m).unwrap().mesh().unwrap().mesh;
@@ -2163,7 +2163,7 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
         "polyChamferVtx" => {
             let mut out = vec![];
             for id in mesh_targets(s, &a) {
-                let v: Vec<u32> = if s.comp_mode == Some(CompMode::Vertex) || a.strings().iter().any(|t| t.contains(".vtx[")) { op_verts(s, &a, &id) } else { vec![] };
+                let v: Vec<u32> = if (s.comp_editing() && s.comp_mode == Some(CompMode::Vertex)) || a.strings().iter().any(|t| t.contains(".vtx[")) { op_verts(s, &a, &id) } else { vec![] };
                 if v.is_empty() {
                     continue;
                 }
@@ -2186,7 +2186,7 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
             for id in mesh_targets(s, &a) {
                 let pm = s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()).unwrap_or_default();
                 let cs = s.comp_sel(&id);
-                let pts: Vec<serde_json::Value> = if s.comp_mode == Some(CompMode::Vertex) && cs.v.len() >= 2 {
+                let pts: Vec<serde_json::Value> = if s.comp_editing() && s.comp_mode == Some(CompMode::Vertex) && cs.v.len() >= 2 {
                     cs.v.iter().map(|v| json!({ "vertex": v })).collect()
                 } else {
                     let es = op_edges(s, &a, &id);
@@ -2657,7 +2657,7 @@ fn delete_components(s: &mut Scene, a: &Args) {
 fn assign_to_selection(s: &mut Scene, mid: &str) {
     let ids = s.sel.clone();
     for id in ids {
-        if s.comp_mode == Some(CompMode::Face) && !s.comp_sel(&id).f.is_empty() {
+        if s.comp_editing() && s.comp_mode == Some(CompMode::Face) && !s.comp_sel(&id).f.is_empty() {
             let f: Vec<usize> = s.comp_sel(&id).f.iter().copied().collect();
             s.assign_material(&id, mid, Some(&f));
         } else {
@@ -2740,7 +2740,7 @@ fn select(s: &mut Scene, a: &Args) -> Result<Val, String> {
     };
     if a.has(&["all"]) {
         // JS `selectAll` selects every component of the hilited objects in component mode
-        if s.comp_mode.is_some() {
+        if s.comp_editing() {
             crate::selection::all_components(s, false);
             return Ok(Val::None);
         }
@@ -2832,8 +2832,10 @@ fn select(s: &mut Scene, a: &Args) -> Result<Val, String> {
                 }
             }
         }
-        if !owners.iter().all(|o| s.sel.contains(o)) {
-            s.select(&owners, SelMode::Add);
+        for o in owners {
+            if !s.sel.contains(&o) {
+                s.sel.push(o);
+            }
         }
         s.rev += 1;
         return Ok(Val::None);
@@ -2846,13 +2848,17 @@ fn select(s: &mut Scene, a: &Args) -> Result<Val, String> {
 fn ls(s: &Scene, a: &Args) -> Result<Val, String> {
     let long = a.has(&["l", "long"]);
     let nm = |id: &Id| if long { s.full_path(id) } else { s.name_of(id) };
+    if a.has(&["hl", "hilite"]) {
+        return Ok(strs(s.hilite().into_iter().map(|id| nm(&id)).collect()));
+    }
     if a.has(&["mat", "materials"]) {
         return Ok(strs(s.materials().into_iter().map(|m| m.name).collect()));
     }
     if a.has(&["sl", "selection"]) {
         let mut out = vec![];
+        let hilite = s.hilite();
         for id in &s.sel {
-            if s.comp_mode.is_some() && !s.comp_sel_active(id).is_empty() {
+            if hilite.contains(id) && !s.comp_sel_active(id).is_empty() {
                 out.extend(component_names(s, id));
             } else {
                 out.push(nm(id));
@@ -3037,6 +3043,24 @@ mod tests {
 
     fn mel(s: &mut Scene, src: &str) -> Result<Val, String> {
         Interp::new().run(s, &mut NoHost, src)
+    }
+
+    #[test]
+    fn creating_a_primitive_in_component_mode_keeps_the_mode_and_clears_hilite() {
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube -n base; select -r base; select base.f[0];").unwrap();
+        let base = s.find("base").unwrap();
+        assert_eq!(s.comp_mode, Some(CompMode::Face));
+        assert_eq!(s.hilite(), vec![base.clone()]);
+        assert!(s.comp_editing());
+        mel(&mut s, "polyCube -n made;").unwrap();
+        let made = s.find("made").unwrap();
+        assert_eq!(s.comp_mode, Some(CompMode::Face), "Maya keeps the Components indicator on");
+        assert!(s.hilite().is_empty(), "selecting the new object clears the old component hilite");
+        assert_eq!(s.sel, vec![made]);
+        assert!(!s.comp_editing());
+        assert_eq!(mel(&mut s, "ls -sl;").unwrap().str(), "made");
+        assert!(mel(&mut s, "ls -hl;").unwrap().list().is_empty());
     }
 
     #[test]

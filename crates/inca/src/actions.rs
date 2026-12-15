@@ -964,7 +964,7 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
         }
         "selectAll" => {
             app.s.checkpoint_selection("select");
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 selection::all_components(&mut app.s, false);
             } else {
                 let _ = app.exec_mel("select -all;", true);
@@ -972,7 +972,7 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
         }
         "deselectAll" => {
             // JS `deselectAll` in component mode clears the active component type, not the others
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 if app.s.hilite().iter().any(|id| !app.s.comp_sel_active(id).is_empty()) {
                     app.s.checkpoint_selection("select");
                     for id in app.s.hilite() {
@@ -994,7 +994,7 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
         }
         "invertSelection" => {
             app.s.checkpoint_selection("select");
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 selection::all_components(&mut app.s, true);
             } else {
                 let inv: Vec<String> = app.s.roots.iter().filter(|r| !app.s.sel.contains(r) && !app.s.node(r).unwrap().startup()).cloned().collect();
@@ -1022,56 +1022,56 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
             app.echo("selectType -puv 1;");
         }
         "growSelection" => {
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 app.s.checkpoint_selection("select");
                 selection::grow(&mut app.s, false);
             }
             app.echo("GrowPolygonSelectionRegion;");
         }
         "shrinkSelection" => {
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 app.s.checkpoint_selection("select");
                 selection::grow(&mut app.s, true);
             }
             app.echo("ShrinkPolygonSelectionRegion;");
         }
         "selectEdgeLoop" => {
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 app.s.checkpoint_selection("select");
                 selection::loops(&mut app.s, false);
             }
             app.echo("SelectEdgeLoopSp;");
         }
         "selectEdgeRing" => {
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 app.s.checkpoint_selection("select");
                 selection::loops(&mut app.s, true);
             }
             app.echo("SelectEdgeRingSp;");
         }
         "selectBorder" => {
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 app.s.checkpoint_selection("select");
                 selection::border(&mut app.s);
             }
             app.echo("SelectPolygonSelectionBoundary;");
         }
         "toVertices" => {
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 app.s.checkpoint_selection("select");
                 selection::convert(&mut app.s, CompMode::Vertex);
             }
             app.echo("ConvertSelectionToVertices;");
         }
         "toEdges" => {
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 app.s.checkpoint_selection("select");
                 selection::convert(&mut app.s, CompMode::Edge);
             }
             app.echo("ConvertSelectionToEdges;");
         }
         "toFaces" => {
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 app.s.checkpoint_selection("select");
                 selection::convert(&mut app.s, CompMode::Face);
             }

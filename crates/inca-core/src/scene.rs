@@ -4501,6 +4501,11 @@ impl Scene {
             SelMode::Remove => self.sel.retain(|s| !ids.contains(s)),
         }
         self.sel.retain(|s| self.nodes.contains_key(s));
+        if !ids.is_empty() {
+            // Selecting objects replaces component editing while Maya keeps component mode
+            // active (the status stays on Components, but the component hilite clears).
+            self.hilite.clear();
+        }
         if self.anim_layer_current.is_some() {
             let ids = self.sel.clone();
             self.remember_anim_static(&ids);
@@ -4509,6 +4514,13 @@ impl Scene {
     }
     pub fn lead(&self) -> Option<&Id> {
         self.sel.last()
+    }
+
+    /// True while component mode has active component targets. In Maya component mode can
+    /// stay on with an empty hilite and an object selected (green wireframe, Outliner, AE);
+    /// that hybrid state behaves as an object selection in the UI.
+    pub fn comp_editing(&self) -> bool {
+        self.comp_mode.is_some() && !self.hilite().is_empty()
     }
 
     /// Objects whose components are being edited (the JS `App.hilite` list).
@@ -6857,15 +6869,20 @@ mod tests {
         s.select(std::slice::from_ref(&a), SelMode::Replace);
         s.set_comp_mode(Some(CompMode::Vertex));
         assert_eq!(s.hilite(), vec![a.clone()]);
-        // selecting another object (outliner / MEL) does not change the hilite, as in the JS
+        assert!(s.comp_editing());
+        // Maya keeps component mode on when selecting an object, but clears the component
+        // hilite: the selected object shows object-level selection while Components stays active.
         s.select(std::slice::from_ref(&l), SelMode::Replace);
         assert_eq!(s.sel, vec![l.clone()]);
-        assert_eq!(s.hilite(), vec![a.clone()]);
+        assert_eq!(s.comp_mode, Some(CompMode::Vertex));
+        assert!(s.hilite().is_empty());
+        assert!(!s.comp_editing());
         // adding another mesh to the hilite keeps both; non-mesh kinds are filtered
         s.set_hilite(&[b.clone(), l.clone()]);
         assert_eq!(s.hilite(), vec![b.clone()]);
         // leaving component mode keeps the hilited objects selected, at the end of the list
         s.select(&[l.clone(), a.clone()], SelMode::Replace);
+        s.set_hilite(std::slice::from_ref(&b));
         s.set_comp_mode(None);
         assert!(s.hilite().is_empty());
         assert_eq!(s.sel, vec![l, a, b]);

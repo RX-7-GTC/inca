@@ -1170,7 +1170,7 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
         app.face_loop_click = None;
     }
     if resp.clicked_by(egui::PointerButton::Primary) {
-        let face = app.s.comp_mode == Some(CompMode::Face) && !app.pivot_mode && !app.lock_selection;
+        let face = app.s.comp_editing() && app.s.comp_mode == Some(CompMode::Face) && !app.pivot_mode && !app.lock_selection;
         let remove = ctrl && !mods.shift;
         let mut loop_click = false;
         if face && (mods.shift || remove) {
@@ -1228,7 +1228,7 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
     }
     if resp.drag_started_by(egui::PointerButton::Primary) && tab_down && !app.lock_selection {
         app.s.checkpoint_selection("select");
-        if app.s.comp_mode.is_some() {
+        if app.s.comp_editing() {
             app.disarm_manip();
         }
         app.vp_state.tab_drag = Some((HashSet::new(), resp.interact_pointer_pos().map(|p| p - resp.drag_delta())));
@@ -1270,7 +1270,7 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
         if let Some(p) = resp.interact_pointer_pos() {
             if let Some(n) = pick_name(app, idx, cv, p) {
                 app.s.checkpoint_selection("select");
-                if app.s.comp_mode.is_some() {
+                if app.s.comp_editing() {
                     app.disarm_manip();
                 }
                 let verb = if item_selected(app, &n) { "-d" } else { "-add" };
@@ -1343,7 +1343,7 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
     // Shift+double-click a face beside a selected one takes the face loop through both and
     // skips the normal edge-ring behaviour.
     if resp.double_clicked() {
-        if app.s.comp_mode.is_some() {
+        if app.s.comp_editing() {
             app.disarm_manip();
         }
         if let Some(p) = resp.interact_pointer_pos() {
@@ -1358,6 +1358,9 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
 /// Preselection under the cursor, cached: re-picking every frame is what made component
 /// mode crawl on heavy meshes (the JS app also picks on pointer events only).
 fn hover_pick(app: &mut IncaApp, ctx: &egui::Context, idx: usize, cv: &CamView, h: Pos2) -> Option<(String, Comp)> {
+    if !app.s.comp_editing() {
+        return None;
+    }
     let mode = app.s.comp_mode?;
     if !app.vps[idx].rect.contains(h) {
         return None;
@@ -1411,6 +1414,9 @@ fn hover_pick(app: &mut IncaApp, ctx: &egui::Context, idx: usize, cv: &CamView, 
 /// Maya's Delete key deletes the highlighted edge or face when no component is selected.
 /// Vertices are not hover-deleted. Returns true when it deleted something.
 pub fn delete_hovered_component(app: &mut IncaApp, ctx: &egui::Context) -> bool {
+    if !app.s.comp_editing() {
+        return false;
+    }
     let Some(mode) = app.s.comp_mode else { return false };
     if !matches!(mode, CompMode::Edge | CompMode::Face) {
         return false;
@@ -1445,7 +1451,7 @@ fn click_select(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2, mode: SelM
     // In component mode any viewport click drops the Extrude tool: gizmo, panel and Channel Box
     // entry. T cannot recall it afterwards. In Object mode the show stays armed (it is only
     // hidden by the component-only rule), so T/Channel Box can recall it.
-    if app.s.comp_mode.is_some() {
+    if app.s.comp_editing() {
         app.disarm_manip();
     }
     if app.lock_selection {
@@ -1664,7 +1670,7 @@ fn pick_face(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2) -> Option<(St
 /// before the manipulator: the gizmo's handles sit over neighbouring faces, but a double-click
 /// is a selection gesture, not a manipulator drag. Returns true when it owns the click.
 fn face_loop_double_click(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2, mods: egui::Modifiers) -> bool {
-    if app.lock_selection || app.pivot_mode || app.s.comp_mode != Some(CompMode::Face) {
+    if app.lock_selection || app.pivot_mode || app.s.comp_mode != Some(CompMode::Face) || !app.s.comp_editing() {
         return false;
     }
     let ctrl = mods.ctrl || mods.command;
@@ -1672,7 +1678,7 @@ fn face_loop_double_click(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2, 
     if !mods.shift && !remove {
         return false;
     }
-    if app.s.comp_mode.is_some() {
+    if app.s.comp_editing() {
         app.disarm_manip();
     }
     let Some((id, f)) = pick_face(app, idx, cv, p) else { return remove };
@@ -1698,7 +1704,7 @@ fn double_click(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2, shift: boo
         return;
     }
     let vp = app.vps[idx].clone();
-    let Some(mode) = app.s.comp_mode else {
+    let Some(mode) = app.s.comp_mode.filter(|_| app.s.comp_editing()) else {
         if let Some(id) = pick_masked(app, &vp, cv, p) {
             if app.s.node(&id).is_some_and(|n| n.kind != "camera") {
                 app.action("toolSettings");
@@ -1781,8 +1787,9 @@ fn filter_picks(app: &IncaApp, ids: Vec<String>) -> Vec<String> {
 /// The component (in component mode) or object under `p`, as a MEL name.
 fn pick_name(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2) -> Option<String> {
     let vp = app.vps[idx].clone();
-    match app.s.comp_mode {
-        Some(cm) => app.s.hilite().into_iter().find_map(|id| {
+    if app.s.comp_editing() {
+        let cm = app.s.comp_mode?;
+        app.s.hilite().into_iter().find_map(|id| {
             let c = viewport::pick_component_hit(&app.s, &vp, cv, &id, cm, p, &mut app.mesh_cache)?.comp;
             let name = app.s.name_of(&id);
             let is_curve = app.s.node(&id).is_some_and(|n| n.curve().is_some());
@@ -1791,8 +1798,9 @@ fn pick_name(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2) -> Option<Str
                 Comp::E(a, b) => format!("{name}.e[{}]", app.s.node(&id)?.mesh()?.mesh.topo().edge(a, b)?),
                 Comp::F(f) => format!("{name}.f[{f}]"),
             })
-        }),
-        None => pick_masked(app, &vp, cv, p).and_then(|h| filter_picks(app, vec![h]).pop()).map(|id| app.s.name_of(&id)),
+        })
+    } else {
+        pick_masked(app, &vp, cv, p).and_then(|h| filter_picks(app, vec![h]).pop()).map(|id| app.s.name_of(&id))
     }
 }
 
@@ -1832,7 +1840,7 @@ fn region_select(app: &mut IncaApp, idx: usize, cv: &CamView, region: &dyn Fn(Po
         return;
     }
     let vp = app.vps[idx].clone();
-    if let Some(cm) = app.s.comp_mode {
+    if let Some(cm) = app.s.comp_mode.filter(|_| app.s.comp_editing()) {
         let mut parts = vec![];
         for id in app.s.hilite() {
             if !app.s.is_visible(&id) {
@@ -1898,7 +1906,7 @@ fn channel_manip_is_history(app: &IncaApp) -> bool {
 }
 
 fn channel_modes(app: &IncaApp) -> Option<(Tool, EnumSet<GizmoMode>)> {
-    if !app.panels.cb_armed || app.panels.cb_manips.unwrap_or(2).min(2) < 2 || app.panels.cb_sel.is_empty() || app.s.comp_mode.is_some() {
+    if !app.panels.cb_armed || app.panels.cb_manips.unwrap_or(2).min(2) < 2 || app.panels.cb_sel.is_empty() || app.s.comp_editing() {
         return None;
     }
     // Maya draws these single-axis manipulators only for the object's transform channels. A
@@ -2542,7 +2550,7 @@ impl Default for PivotEdit {
 
 /// The custom pivot orientation in effect: set on the current selection, or pinned.
 pub(crate) fn custom_pivot_orientation(app: &IncaApp) -> Option<DQuat> {
-    if app.s.comp_mode.is_some() {
+    if app.s.comp_editing() {
         return None;
     }
     let (sel, q) = app.s.pivot_orientation.as_ref()?;
@@ -2553,7 +2561,7 @@ pub(crate) fn custom_pivot_orientation(app: &IncaApp) -> Option<DQuat> {
 }
 
 pub(crate) fn has_custom_pivot(app: &IncaApp) -> bool {
-    if app.s.comp_mode.is_some() {
+    if app.s.comp_editing() {
         app.s.comp_pivot.is_some()
     } else {
         custom_pivot_orientation(app).is_some()
@@ -2643,7 +2651,7 @@ pub(crate) fn set_pivot_pinned(app: &mut IncaApp, pinned: bool) {
 
 /// The Pivot Reset button: back to the selection's centre and the object's axes.
 pub(crate) fn reset_pivot(app: &mut IncaApp) {
-    if app.s.comp_mode.is_some() {
+    if app.s.comp_editing() {
         if app.s.comp_pivot.is_some() {
             app.s.checkpoint("pivot");
             app.s.comp_pivot = None;
@@ -2677,7 +2685,7 @@ pub(crate) fn pivot_menu_action(app: &mut IncaApp, act: crate::marking::PivotAct
         }
         P::Exit => app.set_pivot_mode(false),
         P::ResetOrientation => {
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 if app.s.comp_pivot.is_some_and(|c| c.ori.is_some()) {
                     app.s.checkpoint("pivot");
                     if let Some(cp) = app.s.comp_pivot.as_mut() {
@@ -2690,7 +2698,7 @@ pub(crate) fn pivot_menu_action(app: &mut IncaApp, act: crate::marking::PivotAct
         }
         // Maya resets an object pivot to its bounding-box centre
         P::ResetPosition => {
-            if app.s.comp_mode.is_some() {
+            if app.s.comp_editing() {
                 if app.s.comp_pivot.is_some() {
                     app.s.checkpoint("pivot");
                     app.s.comp_pivot = None;
@@ -2963,7 +2971,7 @@ fn extrude_node(app: &IncaApp) -> Option<(String, usize)> {
     }
     // Automatic component shows are component-only; an explicit Channel Box/T recall works in
     // Object mode too.
-    if !app.extrude_forced && app.s.comp_mode.is_none() {
+    if !app.extrude_forced && !app.s.comp_editing() {
         return None;
     }
     let (mesh, idx) = app.extrude_manip.clone()?;
@@ -3056,8 +3064,9 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         }
     }
     // target frame: pivot + orientation
-    let comp_targets: Vec<(String, Vec<u32>)> = if app.s.comp_mode.is_some() { app.s.hilite().into_iter().map(|id| { let v = app.s.comp_verts(&id); (id, v) }).filter(|(_, v)| !v.is_empty()).collect() } else { vec![] };
-    let objects: Vec<String> = if app.s.comp_mode.is_some() { vec![] } else { app.s.sel.iter().filter(|i| app.s.node(i).is_some_and(|n| !n.startup())).cloned().collect() };
+    let comp_editing = app.s.comp_editing();
+    let comp_targets: Vec<(String, Vec<u32>)> = if comp_editing { app.s.hilite().into_iter().map(|id| { let v = app.s.comp_verts(&id); (id, v) }).filter(|(_, v)| !v.is_empty()).collect() } else { vec![] };
+    let objects: Vec<String> = if comp_editing { vec![] } else { app.s.sel.iter().filter(|i| app.s.node(i).is_some_and(|n| !n.startup())).cloned().collect() };
     if comp_targets.is_empty() && objects.is_empty() && app.vp_state.drag.is_none() && !extrude_active {
         return false;
     }
@@ -3229,7 +3238,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         projection_matrix: cv.proj.into(),
         viewport: resp.rect,
         modes,
-        orientation: if space_world && tool != Tool::Scale && app.s.comp_mode.is_none() { GizmoOrientation::Global } else { GizmoOrientation::Local },
+        orientation: if space_world && tool != Tool::Scale && !app.s.comp_editing() { GizmoOrientation::Global } else { GizmoOrientation::Local },
         // MMB: drag the active handle from anywhere in the view; Ctrl+LMB / auto-axis force a handle
         mode_override: app.vp_state.force_handle.filter(|f| f.0 == idx).map(|f| f.1).or(if app.vp_state.mmb == Some(idx) { active } else { None }),
         // Chosen below from the handle being picked/dragged; the initial values only need to be
@@ -3423,7 +3432,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     // Tab and Lock Selection keep their usual meaning.
     let selection_edit = ui.input(|i| i.key_down(egui::Key::Tab)) || app.lock_selection;
     let snaps = app.pivot_edit.snap_position || app.pivot_edit.snap_orientation;
-    let snap_objects: Vec<String> = if app.s.comp_mode.is_some() { app.s.hilite() } else { objects.clone() };
+    let snap_objects: Vec<String> = if app.s.comp_editing() { app.s.hilite() } else { objects.clone() };
     if pivot_mode && snaps && interact && resp.hovered() && hover_handle.is_none() && app.vp_state.drag.is_none() && !interaction.dragging {
         let clicked = resp.clicked_by(egui::PointerButton::Primary);
         let key = {
@@ -3458,7 +3467,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 let frame = custom_pivot_orientation(app).or_else(|| app.s.comp_pivot.and_then(|c| c.ori)).unwrap_or(DQuat::IDENTITY);
                 // In component mode the pivot is tool state, not an object channel: snapping
                 // only moves the component pivot, never the mesh or the object's pivot.
-                if app.s.comp_mode.is_some() {
+                if app.s.comp_editing() {
                     let before = app.s.comp_pivot;
                     let axes: Vec<usize> = match mode {
                         C::PosX => vec![0],
@@ -3868,7 +3877,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 };
                 // Edit Pivot in component mode edits tool state, which the scene snapshot keeps
                 // with the rest of the undo data (`compPivot`).
-                let comp_pivot = (pivot_mode && app.s.comp_mode.is_some()).then_some(pivot);
+                let comp_pivot = (pivot_mode && app.s.comp_editing()).then_some(pivot);
                 // A drag is one undo step; pivot orientation is scene tool state now, so it is
                 // captured by the same snapshot.
                 let undo_len = app.s.undo_stack.len();
@@ -3965,7 +3974,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             // handle with grid snap slides on the ground grid (persp) or the view plane's grid (ortho)
             if d.handle.is_some_and(|m| m.is_translate()) {
                 let point_on = app.snap_point || ui.input(|i| i.key_down(egui::Key::V));
-                let comp = app.s.comp_mode.is_some();
+                let comp = app.s.comp_editing();
                 let pivot = d.pivots.is_some();
                 if point_on {
                     // object mode never snaps to a selected object (moved or not); a pivot may snap
@@ -4704,7 +4713,7 @@ fn inview_editor(app: &mut IncaApp, ui: &mut egui::Ui, rect: Rect) {
         // Automatic Extrude shows are component-only; an explicit Channel Box/T recall also
         // works in Object mode. A viewport click disarms it, so a random polygon cannot re-arm.
         if !app.show_manips_tool
-            || (!app.extrude_forced && app.s.comp_mode.is_none())
+            || (!app.extrude_forced && !app.s.comp_editing())
             || !manip_object_selected(app, &id)
         {
             return;

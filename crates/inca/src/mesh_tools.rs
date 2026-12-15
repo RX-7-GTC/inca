@@ -353,7 +353,7 @@ fn edge_loop(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     if let (true, Some(h)) = (press, at_press) {
         app.s.checkpoint("insert edge loop");
         app.mesh_tool.loop_ring = Some(ring_of(app, &h));
-        if app.s.comp_mode.is_none() && !app.s.sel.contains(&h.id) {
+        if !app.s.comp_editing() && !app.s.sel.contains(&h.id) {
             app.select_names(std::slice::from_ref(&h.id), SelMode::Replace);
         }
         let mut p = Params::new();

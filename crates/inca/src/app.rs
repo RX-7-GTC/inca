@@ -454,7 +454,7 @@ impl IncaApp {
     /// Edit Pivot needs a transform tool and something to transform: selected objects, or in
     /// component mode selected components on the hilited meshes.
     pub fn has_pivot_selection(&self) -> bool {
-        if let Some(mode) = self.s.comp_mode {
+        if let Some(mode) = self.s.comp_mode.filter(|_| self.s.comp_editing()) {
             self.s.hilite.iter().any(|id| {
                 self.s.node(id).is_some_and(|n| n.mesh().is_some() || n.curve().is_some())
                     && self.s.comp.get(id).is_some_and(|c| match mode {
@@ -1207,7 +1207,11 @@ impl IncaApp {
     pub fn set_tool(&mut self, t: Tool) {
         // Maya's Multi-Cut switches into component mode; without a dedicated Multi selection
         // mode, use the last component mode and let the tool highlight the closest edge itself.
-        if t == Tool::MultiCut && self.s.comp_mode.is_none() {
+        if t == Tool::MultiCut && !self.s.comp_editing() {
+            if self.s.comp_mode.is_some() {
+                let sel = self.s.sel.clone();
+                self.s.set_hilite(&sel);
+            }
             self.set_comp_mode(Some(self.last_comp_mode));
         }
         // Choosing any tool leaves Show Manipulator: close its editor and extrude session.
@@ -1280,11 +1284,19 @@ impl IncaApp {
         }
         self.uv_mode = false;
         if self.s.comp_mode == m {
+            // In Maya's hybrid state component mode stays on with an empty hilite and an
+            // object selected; choosing the component mode again resumes editing that object.
+            if m.is_some() && !self.s.comp_editing() && !self.s.sel.is_empty() {
+                let sel = self.s.sel.clone();
+                self.s.set_hilite(&sel);
+                self.s.rev += 1;
+                self.panels.ae_tab = 0;
+            }
             return;
         }
         self.face_loop_click = None;
         self.s.checkpoint("selection mode");
-        if m.is_some() && self.s.comp_mode.is_none() {
+        if m.is_some() && !self.s.comp_editing() {
             // The transform tab is hidden in component mode; start on the shape tab.
             self.panels.ae_tab = 0;
         }
@@ -2070,6 +2082,29 @@ mod tests {
         assert_eq!(app.s.comp_mode, None);
         app.action("objectMode");
         assert_eq!(app.s.comp_mode, Some(CompMode::Face), "F8 must restore Face, not Vertex");
+    }
+
+    #[test]
+    fn creating_a_primitive_in_component_mode_is_object_selection_until_f8() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        app.run_mel("make", "polyCube -n base; select -r base;").unwrap();
+        app.action("faceMode");
+        let base = app.s.find("base").unwrap();
+        assert_eq!(app.s.comp_mode, Some(CompMode::Face));
+        assert!(app.s.hilite().contains(&base));
+        app.action("polyCube");
+        let made = app.s.lead().expect("new cube selected").clone();
+        assert_ne!(made, base);
+        assert_eq!(app.s.comp_mode, Some(CompMode::Face), "Components mode stays on");
+        assert!(app.s.hilite().is_empty(), "component hilite clears for the new object");
+        assert_eq!(app.s.sel, vec![made.clone()]);
+        // F8 leaves component mode and keeps the new cube selected.
+        app.action("objectMode");
+        assert_eq!(app.s.comp_mode, None);
+        assert_eq!(app.s.sel, vec![made.clone()]);
     }
 
     #[test]
