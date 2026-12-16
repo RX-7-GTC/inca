@@ -78,8 +78,11 @@ struct SliceDraft {
     rect: Rect,
     /// Button that is still dragging the line out: 0 = LMB (Shift drag), 1 = MMB.
     creating: Option<u8>,
+    /// MMB drag quick-slices as soon as the button is released instead of staying editable.
+    quick: bool,
     /// 0 = start end, 1 = far end, 2 = whole line.
     grab: Option<u8>,
+    grab_mmb: bool,
     grab_cursor: Pos2,
     grab_start: Pos2,
     grab_cur: Pos2,
@@ -104,6 +107,8 @@ pub struct MeshToolState {
     mid_cut: Option<(usize, String, CutPt)>,
     /// Multi-Cut Slice Tool plane preview / drag.
     slice: Option<SliceDraft>,
+    /// First MMB click of a two-click slice line: (viewport, screen point).
+    slice_click: Option<(usize, Pos2)>,
     /// Pointer is over (or dragging) a slice line end/body: show the move-point cursor.
     pub slice_move_cursor: bool,
     /// Insert Edge Loop drag: mesh, history index, screen ends of the clicked edge
@@ -129,6 +134,7 @@ impl MeshToolState {
         self.cut_cams.clear();
         self.mid_cut = None;
         self.slice = None;
+        self.slice_click = None;
         self.slice_move_cursor = false;
         self.cut_drag = None;
         self.hover_point = None;
@@ -137,11 +143,11 @@ impl MeshToolState {
 
     /// True while a Multi-Cut point list or slice plane preview is active (RMB commits it).
     pub fn has_cut_session(&self) -> bool {
-        !self.cut.is_empty() || self.slice.is_some()
+        !self.cut.is_empty() || self.slice.is_some() || self.slice_click.is_some()
     }
 
     pub fn slice_active(&self) -> bool {
-        self.slice.is_some()
+        self.slice.is_some() || self.slice_click.is_some()
     }
 }
 
@@ -980,6 +986,7 @@ fn commit_slice(app: &mut IncaApp, draft: &SliceDraft) -> bool {
 }
 
 pub fn multi_cut_complete(app: &mut IncaApp) {
+    app.mesh_tool.slice_click = None;
     if let Some(draft) = app.mesh_tool.slice.take() {
         commit_slice(app, &draft);
         return;
@@ -1069,13 +1076,15 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     if app.mesh_tool.slice.as_ref().is_none_or(|s| s.vp == idx) {
         app.mesh_tool.slice_move_cursor = false;
     }
-    // Slice tool: Shift+LMB drag over faces or an MMB drag defines an editable slice line
-    // (MMB click without dragging still drops the edge-midpoint cut point).
+    if lmb_pressed {
+        app.mesh_tool.slice_click = None;
+    }
+    // Slice tool: Shift+LMB drag keeps an editable line; MMB drag quick-slices on release.
     if app.mesh_tool.slice.is_none() && app.mesh_tool.cut.is_empty() && app.mesh_tool.cut_drag.is_none() && app.mesh_tool.move_drag.is_none() {
         let shift_only = mods.shift && !ctrl;
         let start = if shift_only && (lmb_down || lmb_released) && !mid_down {
             Some(false)
-        } else if (mid_down || mid_released) && !lmb_down {
+        } else if !ctrl && (mid_down || mid_released) && !lmb_down {
             Some(true)
         } else {
             None
@@ -1092,79 +1101,104 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
                         cam: *cv,
                         rect,
                         creating: Some(if from_mmb { 1 } else { 0 }),
+                        quick: from_mmb,
                         grab: None,
+                        grab_mmb: false,
                         grab_cursor: origin,
                         grab_start: origin,
                         grab_cur: cur,
                     });
                     app.mesh_tool.mid_cut = None;
+                    app.mesh_tool.slice_click = None;
                     app.mesh_tool.hover_point = None;
                 }
             }
         }
     }
     if let Some(mut draft) = app.mesh_tool.slice.filter(|s| s.vp == idx) {
-        // Keep extending the line while its creating drag is still held.
-        if let Some(btn) = draft.creating {
-            let held = if btn == 0 { lmb_down } else { mid_down };
-            if held {
+        if draft.quick {
+            // MMB drag previews the full line while held and cuts as soon as it is released.
+            if draft.creating.is_some() {
                 if let Some(cur) = cursor {
                     draft.cur = cur;
                 }
-            } else {
-                draft.creating = None;
-            }
-        }
-        let near_line = |p: Pos2| -> Option<u8> {
-            if p.distance(draft.start) <= 10.0 {
-                Some(0)
-            } else if p.distance(draft.cur) <= 10.0 {
-                Some(1)
-            } else {
-                let ab = draft.cur - draft.start;
-                let len2 = ab.length_sq().max(1e-6);
-                let t = ((p - draft.start).dot(ab) / len2).clamp(0.0, 1.0);
-                ((draft.start + ab * t).distance(p) <= 6.0).then_some(2)
-            }
-        };
-        // Drag either end handle or the line body to reposition the slice plane before commit.
-        if draft.creating.is_none() && draft.grab.is_none() && lmb_pressed && resp.hovered() {
-            if let Some(p) = resp.hover_pos() {
-                if let Some(g) = near_line(p) {
-                    draft.grab = Some(g);
-                    if g == 2 {
-                        draft.grab_cursor = p;
-                        draft.grab_start = draft.start;
-                        draft.grab_cur = draft.cur;
-                    }
+                if !mid_down {
+                    draft.creating = None;
+                    app.mesh_tool.slice = None;
+                    commit_slice(app, &draft);
+                    return;
                 }
             }
-        }
-        if draft.grab.is_none() && draft.creating.is_none() && resp.hovered() {
-            if let Some(p) = resp.hover_pos() {
-                app.mesh_tool.slice_move_cursor = near_line(p).is_some();
-            }
-        }
-        if draft.grab.is_some() {
-            app.mesh_tool.slice_move_cursor = true;
-        }
-        if let Some(g) = draft.grab {
-            if lmb_down {
-                if g == 2 {
+        } else {
+            // Shift-drag keeps extending the line while its button is held.
+            if draft.creating == Some(0) {
+                if lmb_down {
                     if let Some(cur) = cursor {
-                        let d = cur - draft.grab_cursor;
-                        draft.start = draft.grab_start + d;
-                        draft.cur = draft.grab_cur + d;
-                    }
-                } else if let Some(cur) = cursor {
-                    if g == 0 {
-                        draft.start = cur;
-                    } else {
                         draft.cur = cur;
                     }
+                } else {
+                    draft.creating = None;
                 }
-            } else {
-                draft.grab = None;
+            }
+            let near_line = |p: Pos2| -> Option<u8> {
+                if p.distance(draft.start) <= 10.0 {
+                    Some(0)
+                } else if p.distance(draft.cur) <= 10.0 {
+                    Some(1)
+                } else {
+                    let ab = draft.cur - draft.start;
+                    let len2 = ab.length_sq().max(1e-6);
+                    let t = ((p - draft.start).dot(ab) / len2).clamp(0.0, 1.0);
+                    ((draft.start + ab * t).distance(p) <= 6.0).then_some(2)
+                }
+            };
+            // Holding MMB moves the whole placed line.
+            if draft.creating.is_none() && draft.grab.is_none() && mid_pressed && resp.hovered() {
+                let p = pointer.press_origin().or(cursor).unwrap_or(draft.start);
+                draft.grab = Some(2);
+                draft.grab_mmb = true;
+                draft.grab_cursor = p;
+                draft.grab_start = draft.start;
+                draft.grab_cur = draft.cur;
+            }
+            // Drag either end handle or the line body with LMB to reposition the plane.
+            if draft.creating.is_none() && draft.grab.is_none() && lmb_pressed && resp.hovered() {
+                if let Some(p) = resp.hover_pos() {
+                    if let Some(g) = near_line(p) {
+                        draft.grab = Some(g);
+                        draft.grab_mmb = false;
+                        if g == 2 {
+                            draft.grab_cursor = p;
+                            draft.grab_start = draft.start;
+                            draft.grab_cur = draft.cur;
+                        }
+                    }
+                }
+            }
+            if draft.grab.is_none() && draft.creating.is_none() && resp.hovered() {
+                if let Some(p) = resp.hover_pos() {
+                    app.mesh_tool.slice_move_cursor = near_line(p).is_some();
+                }
+            }
+            if draft.grab.is_some() {
+                app.mesh_tool.slice_move_cursor = true;
+                let held = if draft.grab_mmb { mid_down } else { lmb_down };
+                if held {
+                    if let (Some(g), Some(cur)) = (draft.grab, cursor) {
+                        if g == 2 {
+                            let d = cur - draft.grab_cursor;
+                            draft.start = draft.grab_start + d;
+                            draft.cur = draft.grab_cur + d;
+                        } else if g == 0 {
+                            draft.start = cur;
+                        } else {
+                            draft.cur = cur;
+                        }
+                    }
+                } else {
+                    draft.grab = None;
+                    draft.grab_mmb = false;
+                }
             }
         }
         app.mesh_tool.slice = Some(draft);
@@ -1172,11 +1206,48 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         for p in [draft.start, draft.cur] {
             painter.rect_filled(Rect::from_center_size(p, vec2(7.0, 7.0)), 0.0, ORANGE);
         }
-        if resp.clicked_by(egui::PointerButton::Secondary) {
+        if !draft.quick && resp.clicked_by(egui::PointerButton::Secondary) {
             app.mesh_tool.slice = None;
             commit_slice(app, &draft);
         }
         return;
+    }
+    // Two plain MMB clicks define an editable slice line; an MMB click on an edge with no
+    // pending slice point still drops the edge-midpoint cut point.
+    if mid_released && !ctrl && app.mesh_tool.cut.is_empty() {
+        if let Some(pos) = pointer.press_origin().or(cursor) {
+            let first = app.mesh_tool.slice_click.filter(|&(v, _)| v == idx);
+            let edge_click = first.is_none() && cut_pick(app, idx, cv, rect, pos, false, true).is_some_and(|(_, c)| c.edge.is_some());
+            if !edge_click {
+                app.mesh_tool.mid_cut = None;
+                if let Some((_, start)) = first {
+                    if start.distance(pos) >= 4.0 {
+                        app.mesh_tool.slice = Some(SliceDraft {
+                            vp: idx,
+                            start,
+                            cur: pos,
+                            cam: *cv,
+                            rect,
+                            creating: None,
+                            quick: false,
+                            grab: None,
+                            grab_mmb: false,
+                            grab_cursor: start,
+                            grab_start: start,
+                            grab_cur: pos,
+                        });
+                        app.mesh_tool.slice_click = None;
+                    }
+                } else {
+                    app.mesh_tool.slice_click = Some((idx, pos));
+                }
+                return;
+            }
+        }
+    }
+    if let Some((v, p)) = app.mesh_tool.slice_click.filter(|&(v, _)| v == idx) {
+        let _ = v;
+        painter.rect_filled(Rect::from_center_size(p, vec2(7.0, 7.0)), 0.0, ORANGE);
     }
     if app.active_vp == idx {
         app.mesh_tool.hover_point = resp.hover_pos().and_then(|p| nearest_cut_point(app, cv, rect, p));
@@ -1993,7 +2064,7 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 ui.label("Snap Step %");
                 ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90));
             });
-            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click cuts an edge at its midpoint. Shift+drag or middle-drag draws a slice line; drag either end or the line to reposition it, then Enter/RMB commits (Esc cancels). Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
+            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click an edge cuts its midpoint. Middle-drag quick-slices on release. Shift+drag or two middle-clicks draw an editable slice line; drag either end or the line, or hold the middle button to move the whole line, then Enter/RMB commits (Esc cancels). Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
         }
         Tool::QuadDraw => {
             ui.label("Click to place dots on the live surface, Shift+click fills the quad around the cursor, drag a dot or vertex to slide it, Ctrl+Shift+click deletes a dot. Enter selects the result.");
@@ -2256,17 +2327,19 @@ mod tests {
         assert_eq!(app.mesh_tool.cut.len(), 2);
     }
 
-    /// Maya's MMB drag creates an editable slice line, even when it starts on an edge.
+    /// Maya's MMB drag quick-slices as soon as the button is released, even from an edge.
     #[test]
-    fn mmb_drag_from_an_edge_starts_a_slice_line() {
+    fn mmb_drag_from_an_edge_quick_slices_on_release() {
         let ctx = egui::Context::default();
         let (mut app, cube, cv, rect) = cube_scene(&ctx);
         let ((p, _, _), _) = two_visible_edges(&mut app, &cube, &cv, rect);
-        let away = empty_spot(&mut app, &cube, &cv, rect);
-        mmb_drag(&ctx, &mut app, &cv, rect, p, away, egui::Modifiers::NONE, 0.0);
+        let (_, p2) = screen_line_across_mesh(&app, &cube, &cv, rect);
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        mmb_drag(&ctx, &mut app, &cv, rect, p, p2, egui::Modifiers::NONE, 0.0);
         assert!(app.mesh_tool.cut.is_empty(), "MMB drag must not place a midpoint cut point");
-        let draft = app.mesh_tool.slice.expect("MMB drag should start a slice line");
-        assert!(draft.start.distance(p) < 1.0 && draft.cur.distance(away) < 1.0);
+        assert!(app.mesh_tool.slice.is_none() && app.mesh_tool.slice_click.is_none(), "MMB drag cuts on release");
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert!(after.f.len() > before.f.len() || after.v.len() > before.v.len(), "MMB drag should slice the mesh");
     }
 
     /// A plain MMB click (no drag) still cuts the edge at its midpoint.
@@ -2950,7 +3023,7 @@ mod tests {
     }
 
     #[test]
-    fn middle_drag_defines_editable_slice_line() {
+    fn middle_drag_quick_slices_full_line_on_release() {
         let ctx = egui::Context::default();
         let (mut app, cube, cv, rect) = cube_scene(&ctx);
         app.active_vp = 0;
@@ -2959,29 +3032,63 @@ mod tests {
         app.set_tool(Tool::MultiCut);
         let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
         let (p1, p2) = screen_line_across_mesh(&app, &cube, &cv, rect);
+        let (point, normal) = slice_plane(&cv, rect, p1, p2).unwrap();
         mmb_drag(&ctx, &mut app, &cv, rect, p1, p2, egui::Modifiers::NONE, 0.0);
-        let draft = app.mesh_tool.slice.expect("MMB drag leaves an editable slice line");
+        assert!(app.mesh_tool.slice.is_none() && app.mesh_tool.slice_click.is_none(), "MMB drag cuts and clears on release");
+        assert!(app.mesh_tool.cut.is_empty(), "MMB drag must not leave a pending cut");
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert!(after.f.len() > before.f.len(), "MMB drag did not slice the faces");
+        assert!(after.v.len() > before.v.len());
+        assert!(after.boundary_loops().is_empty());
+        let topo = after.topo();
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2));
+        assert_eq!(after.v.len() as i64 - topo.edges.len() as i64 + after.f.len() as i64, 2);
+        let wm = app.s.world_matrix(&cube);
+        for v in &after.v[before.v.len()..] {
+            let w = wm.transform_point3(*v);
+            let d = w.dot(normal) - point.dot(normal);
+            assert!(d.abs() < 1e-6, "quick slice must use the full dragged line: d={d} world={w:?}");
+        }
+    }
+
+    #[test]
+    fn two_mmb_clicks_define_editable_slice_line_and_mmb_moves_it() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let (p1, p2) = screen_line_across_mesh(&app, &cube, &cv, rect);
+        click(&ctx, &mut app, &cv, rect, p1, egui::PointerButton::Middle, egui::Modifiers::NONE, 0.0);
+        assert!(app.mesh_tool.slice.is_none(), "one MMB click has no line yet");
+        assert!(app.mesh_tool.slice_click.is_some(), "one MMB click stores the first slice point");
+        assert!(app.mesh_tool.cut.is_empty(), "MMB click must not drop a cut point");
+        click(&ctx, &mut app, &cv, rect, p2, egui::PointerButton::Middle, egui::Modifiers::NONE, 1.0);
+        assert!(app.mesh_tool.slice_click.is_none());
+        let draft = app.mesh_tool.slice.expect("second MMB click shows the editable slice line");
         assert!(draft.start.distance(p1) < 1.0 && draft.cur.distance(p2) < 1.0);
         assert!(app.mesh_tool.slice_move_cursor, "hovering the end handle should show the move cursor");
-        assert!(app.mesh_tool.cut.is_empty(), "the MMB drag must not drop a cut point");
-        assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len(), before.f.len(), "the slice waits for commit");
-        // Drag both ends before committing: the slice plane follows the edited line.
+        assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len(), before.f.len(), "the line waits for Enter/RMB");
+        // LMB drags both ends before committing.
         let start_new = p1 + vec2(-30.0, 25.0);
         let end_new = p2 + vec2(35.0, -20.0);
-        lmb_drag(&ctx, &mut app, &cv, rect, p1, start_new, egui::Modifiers::NONE, 1.0);
+        lmb_drag(&ctx, &mut app, &cv, rect, p1, start_new, egui::Modifiers::NONE, 2.0);
         let draft = app.mesh_tool.slice.expect("slice line stays after editing the first end");
         assert!(draft.start.distance(start_new) < 1.0, "first slice end did not move");
         assert!(draft.cur.distance(p2) < 1.0, "moving one end must keep the other");
-        lmb_drag(&ctx, &mut app, &cv, rect, p2, end_new, egui::Modifiers::NONE, 2.0);
+        lmb_drag(&ctx, &mut app, &cv, rect, p2, end_new, egui::Modifiers::NONE, 3.0);
         let draft = app.mesh_tool.slice.expect("slice line stays after editing both ends");
         assert!(draft.cur.distance(end_new) < 1.0, "second slice end did not move");
-        // Dragging the line body moves the whole plane.
+        // Holding MMB moves the whole line.
         let mid = draft.start + (draft.cur - draft.start) * 0.5;
-        let mid_new = mid + vec2(0.0, 20.0);
-        lmb_drag(&ctx, &mut app, &cv, rect, mid, mid_new, egui::Modifiers::NONE, 3.0);
-        let moved = app.mesh_tool.slice.expect("slice line stays after moving it");
-        assert!((moved.start.x - draft.start.x).abs() < 1.5 && (moved.cur.x - draft.cur.x).abs() < 1.5);
-        assert!(moved.start.y > draft.start.y + 15.0 && moved.cur.y > draft.cur.y + 15.0);
+        let shift = vec2(24.0, -16.0);
+        let mid_new = mid + shift;
+        mmb_drag(&ctx, &mut app, &cv, rect, mid, mid_new, egui::Modifiers::NONE, 4.0);
+        let moved = app.mesh_tool.slice.expect("slice line stays after the MMB move");
+        assert!(moved.start.distance(draft.start + shift) < 1.5, "MMB drag should move the whole line start");
+        assert!(moved.cur.distance(draft.cur + shift) < 1.5, "MMB drag should move the whole line end");
         app.action("finishTool");
         assert!(app.mesh_tool.slice.is_none(), "Enter completes the edited slice");
         let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
