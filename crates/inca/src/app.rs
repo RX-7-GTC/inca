@@ -1902,7 +1902,7 @@ impl eframe::App for IncaApp {
         // Tool cursors over the 3D view. Elsewhere our own default arrow replaces the OS pointer,
         // except where a widget asks for a semantic cursor (text, hand, resize, ...).
         let tool_cursor = match self.tool {
-            Tool::MultiCut if self.mesh_tool.move_drag.is_some() || self.mesh_tool.hover_point.is_some() => crate::icons::move_point_cursor(),
+            Tool::MultiCut if self.mesh_tool.move_drag.is_some() || self.mesh_tool.hover_point.is_some() || self.mesh_tool.slice_move_cursor => crate::icons::move_point_cursor(),
             Tool::MultiCut => crate::icons::multicut_cursor(),
             Tool::Move | Tool::Rotate | Tool::Scale => crate::icons::transform_cursor(),
             _ => None,

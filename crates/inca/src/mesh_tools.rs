@@ -76,6 +76,8 @@ struct SliceDraft {
     cur: Pos2,
     cam: CamView,
     rect: Rect,
+    /// Button that is still dragging the line out: 0 = LMB (Shift drag), 1 = MMB.
+    creating: Option<u8>,
     /// 0 = start end, 1 = far end, 2 = whole line.
     grab: Option<u8>,
     grab_cursor: Pos2,
@@ -102,6 +104,8 @@ pub struct MeshToolState {
     mid_cut: Option<(usize, String, CutPt)>,
     /// Multi-Cut Slice Tool plane preview / drag.
     slice: Option<SliceDraft>,
+    /// Pointer is over (or dragging) a slice line end/body: show the move-point cursor.
+    pub slice_move_cursor: bool,
     /// Insert Edge Loop drag: mesh, history index, screen ends of the clicked edge
     loop_drag: Option<(String, usize, Pos2, Pos2)>,
     /// the ring of edges (world ends) the dragged loop slides along, and whether it closes
@@ -125,6 +129,7 @@ impl MeshToolState {
         self.cut_cams.clear();
         self.mid_cut = None;
         self.slice = None;
+        self.slice_move_cursor = false;
         self.cut_drag = None;
         self.hover_point = None;
         self.move_drag = None;
@@ -1061,13 +1066,16 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
     }
     let cursor = resp.hover_pos().or_else(|| pointer.interact_pos());
+    if app.mesh_tool.slice.as_ref().is_none_or(|s| s.vp == idx) {
+        app.mesh_tool.slice_move_cursor = false;
+    }
     // Slice tool: Shift+LMB drag over faces or an MMB drag defines an editable slice line
     // (MMB click without dragging still drops the edge-midpoint cut point).
     if app.mesh_tool.slice.is_none() && app.mesh_tool.cut.is_empty() && app.mesh_tool.cut_drag.is_none() && app.mesh_tool.move_drag.is_none() {
         let shift_only = mods.shift && !ctrl;
-        let start = if shift_only && lmb_down && !mid_down {
+        let start = if shift_only && (lmb_down || lmb_released) && !mid_down {
             Some(false)
-        } else if mid_down && !lmb_down {
+        } else if (mid_down || mid_released) && !lmb_down {
             Some(true)
         } else {
             None
@@ -1083,6 +1091,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
                         cur,
                         cam: *cv,
                         rect,
+                        creating: Some(if from_mmb { 1 } else { 0 }),
                         grab: None,
                         grab_cursor: origin,
                         grab_start: origin,
@@ -1095,25 +1104,49 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
     }
     if let Some(mut draft) = app.mesh_tool.slice.filter(|s| s.vp == idx) {
+        // Keep extending the line while its creating drag is still held.
+        if let Some(btn) = draft.creating {
+            let held = if btn == 0 { lmb_down } else { mid_down };
+            if held {
+                if let Some(cur) = cursor {
+                    draft.cur = cur;
+                }
+            } else {
+                draft.creating = None;
+            }
+        }
+        let near_line = |p: Pos2| -> Option<u8> {
+            if p.distance(draft.start) <= 10.0 {
+                Some(0)
+            } else if p.distance(draft.cur) <= 10.0 {
+                Some(1)
+            } else {
+                let ab = draft.cur - draft.start;
+                let len2 = ab.length_sq().max(1e-6);
+                let t = ((p - draft.start).dot(ab) / len2).clamp(0.0, 1.0);
+                ((draft.start + ab * t).distance(p) <= 6.0).then_some(2)
+            }
+        };
         // Drag either end handle or the line body to reposition the slice plane before commit.
-        if draft.grab.is_none() && lmb_pressed && resp.hovered() {
+        if draft.creating.is_none() && draft.grab.is_none() && lmb_pressed && resp.hovered() {
             if let Some(p) = resp.hover_pos() {
-                if p.distance(draft.start) <= 10.0 {
-                    draft.grab = Some(0);
-                } else if p.distance(draft.cur) <= 10.0 {
-                    draft.grab = Some(1);
-                } else {
-                    let ab = draft.cur - draft.start;
-                    let len2 = ab.length_sq().max(1e-6);
-                    let t = ((p - draft.start).dot(ab) / len2).clamp(0.0, 1.0);
-                    if (draft.start + ab * t).distance(p) <= 6.0 {
-                        draft.grab = Some(2);
+                if let Some(g) = near_line(p) {
+                    draft.grab = Some(g);
+                    if g == 2 {
                         draft.grab_cursor = p;
                         draft.grab_start = draft.start;
                         draft.grab_cur = draft.cur;
                     }
                 }
             }
+        }
+        if draft.grab.is_none() && draft.creating.is_none() && resp.hovered() {
+            if let Some(p) = resp.hover_pos() {
+                app.mesh_tool.slice_move_cursor = near_line(p).is_some();
+            }
+        }
+        if draft.grab.is_some() {
+            app.mesh_tool.slice_move_cursor = true;
         }
         if let Some(g) = draft.grab {
             if lmb_down {
@@ -2124,9 +2157,12 @@ mod tests {
 
     /// Drive an MMB press, a move while held, then release, with real egui frames.
     fn mmb_drag(ctx: &egui::Context, app: &mut IncaApp, cv: &CamView, rect: Rect, from: Pos2, to: Pos2, modifiers: egui::Modifiers, t0: f64) {
+        // A real drag arrives as several move events; the line must keep following the pointer.
+        let mid = from + (to - from) * 0.2;
         let frames = [
             vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(from)],
             vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Middle, pressed: true, modifiers }],
+            vec![egui::Event::PointerMoved(mid)],
             vec![egui::Event::PointerMoved(to)],
             vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Middle, pressed: false, modifiers }],
             vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
@@ -2424,9 +2460,11 @@ mod tests {
 
     /// Drive an LMB press, a move while held, then release, with real egui frames.
     fn lmb_drag(ctx: &egui::Context, app: &mut IncaApp, cv: &CamView, rect: Rect, from: Pos2, to: Pos2, modifiers: egui::Modifiers, t0: f64) {
+        let mid = from + (to - from) * 0.2;
         let frames = [
             vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(from)],
             vec![egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers }],
+            vec![egui::Event::PointerMoved(mid)],
             vec![egui::Event::PointerMoved(to)],
             vec![egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers }],
             vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
@@ -2924,6 +2962,7 @@ mod tests {
         mmb_drag(&ctx, &mut app, &cv, rect, p1, p2, egui::Modifiers::NONE, 0.0);
         let draft = app.mesh_tool.slice.expect("MMB drag leaves an editable slice line");
         assert!(draft.start.distance(p1) < 1.0 && draft.cur.distance(p2) < 1.0);
+        assert!(app.mesh_tool.slice_move_cursor, "hovering the end handle should show the move cursor");
         assert!(app.mesh_tool.cut.is_empty(), "the MMB drag must not drop a cut point");
         assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len(), before.f.len(), "the slice waits for commit");
         // Drag both ends before committing: the slice plane follows the edited line.
