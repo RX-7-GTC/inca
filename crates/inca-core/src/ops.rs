@@ -90,6 +90,7 @@ pub static OPS: &[OpInfo] = &[
     OpInfo { ty: "polyMergeCenter", base: "polyMergeVert", hidden: false, channels: &[] },
     OpInfo { ty: "polyChamferVtx", base: "polyChamfer", hidden: false, channels: &[ch("width", F, Some(0.001), None)] },
     OpInfo { ty: "polySplit", base: "polySplit", hidden: false, channels: &[] },
+    OpInfo { ty: "polySlicePlane", base: "polySlicePlane", hidden: true, channels: &[] },
     OpInfo { ty: "polyUVSet", base: "polyUVSet", hidden: true, channels: &[] },
     OpInfo { ty: "cluster", base: "cluster", hidden: false, channels: &[ch("envelope", F, Some(0.0), Some(1.0))] },
     OpInfo { ty: "softMod", base: "softMod", hidden: false, channels: &[ch("envelope", F, Some(0.0), Some(1.0)), ch("falloffRadius", F, Some(0.0001), None)] },
@@ -258,6 +259,15 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
                 })
                 .unwrap_or_default();
             mesh::op_split(pm, &pts)
+        }
+        "polySlicePlane" => {
+            let vec3 = |k: &str| -> Option<DVec3> {
+                let a = p.get(k)?.as_array()?;
+                Some(DVec3::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?))
+            };
+            let point = vec3("point").ok_or("polySlicePlane needs a point")?;
+            let normal = vec3("normal").ok_or("polySlicePlane needs a normal")?;
+            mesh::op_slice_plane(pm, point, normal)
         }
         "polyUVSet" => {
             // a full per-face UV set written by the UV Editor

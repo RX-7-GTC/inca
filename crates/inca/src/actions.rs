@@ -1114,13 +1114,17 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
             _ => crate::vp_ui::finish_creation(app),
         },
         "toolUndoPoint" => {
-            app.vp_state.tool_pts.pop();
-            app.mesh_tool.cut_cams.pop();
-            if app.mesh_tool.cut.pop().is_some() && app.mesh_tool.cut.is_empty() {
+            if app.mesh_tool.slice_active() {
                 app.mesh_tool.clear_cut();
-            }
-            if app.tool == Tool::QuadDraw {
-                app.mesh_tool.dots.pop();
+            } else {
+                app.vp_state.tool_pts.pop();
+                app.mesh_tool.cut_cams.pop();
+                if app.mesh_tool.cut.pop().is_some() && app.mesh_tool.cut.is_empty() {
+                    app.mesh_tool.clear_cut();
+                }
+                if app.tool == Tool::QuadDraw {
+                    app.mesh_tool.dots.pop();
+                }
             }
         }
         "cancelTool" => {
@@ -1423,7 +1427,7 @@ pub fn hotkey(key: Key, m: Modifiers, app: &IncaApp) -> Option<&'static str> {
         match key {
             Key::Enter => return Some("finishTool"),
             // Maya uses both Backspace and Delete to remove the last Multi-Cut/Quad Draw point.
-            Key::Backspace | Key::Delete if !app.mesh_tool.cut.is_empty() || !app.mesh_tool.dots.is_empty() => return Some("toolUndoPoint"),
+            Key::Backspace | Key::Delete if app.mesh_tool.has_cut_session() || !app.mesh_tool.dots.is_empty() => return Some("toolUndoPoint"),
             Key::Escape => return Some("cancelTool"),
             _ => {}
         }

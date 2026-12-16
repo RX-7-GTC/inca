@@ -1062,7 +1062,7 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
             // Maya's Multi-Cut owns RMB once a cut point exists: RMB commits the cut and the
             // marking menu is suppressed, except Ctrl+Shift+RMB for the Multi-Cut tool menu.
             let cut_menu = app.tool == Tool::MultiCut && mods.shift && (mods.ctrl || mods.command);
-            if cut_menu || !(app.tool == Tool::MultiCut && !app.mesh_tool.cut.is_empty()) {
+            if cut_menu || !(app.tool == Tool::MultiCut && app.mesh_tool.has_cut_session()) {
                 crate::marking::open_rmb(app, idx, cv, p, mods, now);
                 return;
             }

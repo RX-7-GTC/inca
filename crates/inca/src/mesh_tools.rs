@@ -67,6 +67,18 @@ struct CutDrag {
     start: Pos2,
 }
 
+/// A slice plane draft defined by a screen-space line in one view. Shift+LMB drag keeps the
+/// preview until Enter/RMB; a middle-button drag quick-slices on release.
+#[derive(Clone, Copy)]
+struct SliceDraft {
+    vp: usize,
+    start: Pos2,
+    cur: Pos2,
+    quick: bool,
+    cam: CamView,
+    rect: Rect,
+}
+
 #[derive(Default)]
 pub struct MeshToolState {
     pub cut: Vec<CutPt>,
@@ -84,6 +96,8 @@ pub struct MeshToolState {
     pub move_drag: Option<(usize, usize)>,
     /// MMB midpoint cut sampled while the button is down: (viewport, mesh, point).
     mid_cut: Option<(usize, String, CutPt)>,
+    /// Multi-Cut Slice Tool plane preview / drag.
+    slice: Option<SliceDraft>,
     /// Insert Edge Loop drag: mesh, history index, screen ends of the clicked edge
     loop_drag: Option<(String, usize, Pos2, Pos2)>,
     /// the ring of edges (world ends) the dragged loop slides along, and whether it closes
@@ -106,9 +120,19 @@ impl MeshToolState {
         self.cut_cam = None;
         self.cut_cams.clear();
         self.mid_cut = None;
+        self.slice = None;
         self.cut_drag = None;
         self.hover_point = None;
         self.move_drag = None;
+    }
+
+    /// True while a Multi-Cut point list or slice plane preview is active (RMB commits it).
+    pub fn has_cut_session(&self) -> bool {
+        !self.cut.is_empty() || self.slice.is_some()
+    }
+
+    pub fn slice_active(&self) -> bool {
+        self.slice.is_some()
     }
 }
 
@@ -897,7 +921,60 @@ fn expanded_cut(app: &mut IncaApp, id: &str, pts: &[CutPt], cams: &[CamView], cv
     out
 }
 
+/// View-aligned slice plane through the screen line from `a` to `b`. In perspective the plane
+/// contains the camera eye and both cursor rays; in ortho it contains the view direction.
+fn slice_plane(cv: &CamView, rect: Rect, a: Pos2, b: Pos2) -> Option<(DVec3, DVec3)> {
+    if a.distance(b) < 4.0 {
+        return None;
+    }
+    let ra = cv.ray(a, rect);
+    let rb = cv.ray(b, rect);
+    if cv.ortho {
+        let n = cv.fwd.cross(rb.origin - ra.origin).normalize_or_zero();
+        (n.length_squared() > 0.5).then_some((ra.origin, n))
+    } else {
+        let n = ra.dir.cross(rb.dir).normalize_or_zero();
+        (n.length_squared() > 0.5).then_some((cv.eye, n))
+    }
+}
+
+fn commit_slice(app: &mut IncaApp, draft: &SliceDraft) -> bool {
+    let Some((point, normal)) = slice_plane(&draft.cam, draft.rect, draft.start, draft.cur) else {
+        app.warn("Drag a longer line to define the slice plane.");
+        return false;
+    };
+    let ids = meshes(app);
+    let mut changed = false;
+    for id in ids {
+        let Some(pm) = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { continue };
+        let wm = app.s.world_matrix(&id);
+        let inv = wm.inverse();
+        let lp = inv.transform_point3(point);
+        let ln = wm.transpose().transform_vector3(normal);
+        let out = inca_core::mesh::op_slice_plane(&pm, lp, ln);
+        if out.mesh.v.len() == pm.v.len() && out.mesh.f.len() == pm.f.len() {
+            continue;
+        }
+        if !changed {
+            app.s.checkpoint("slice plane");
+            changed = true;
+        }
+        let mut p = Params::new();
+        p.insert("point".into(), json!([lp.x, lp.y, lp.z]));
+        p.insert("normal".into(), json!([ln.x, ln.y, ln.z]));
+        app.s.apply_op(&id, "polySlicePlane", p, app.history_on);
+    }
+    if changed {
+        app.echo("polySlicePlane;");
+    }
+    changed
+}
+
 pub fn multi_cut_complete(app: &mut IncaApp) {
+    if let Some(draft) = app.mesh_tool.slice.take() {
+        commit_slice(app, &draft);
+        return;
+    }
     if app.mesh_tool.cut.last().is_some_and(|c| c.face.is_some()) {
         app.error("You must end your cut line on a vertex or an edge.");
         return;
@@ -978,6 +1055,55 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         if app.mesh_tool.move_drag.is_some_and(|(v, _)| v == idx) {
             app.mesh_tool.move_drag = None;
         }
+    }
+    let cursor = resp.hover_pos().or_else(|| pointer.interact_pos());
+    // Slice tool: Shift+LMB drag over faces defines a plane preview; MMB drag quick-slices
+    // (an MMB press on an edge still places the edge-midpoint cut point, as in Maya).
+    if app.mesh_tool.slice.is_none() && app.mesh_tool.cut.is_empty() && app.mesh_tool.cut_drag.is_none() && app.mesh_tool.move_drag.is_none() {
+        let shift_only = mods.shift && !ctrl;
+        let start = if shift_only && lmb_down && !mid_down {
+            Some(false)
+        } else if mid_down && !lmb_down {
+            Some(true)
+        } else {
+            None
+        };
+        if let (Some(quick), Some(origin), Some(cur)) = (start, pointer.press_origin(), cursor) {
+            if origin.distance(cur) >= 4.0 {
+                let blocked = if quick {
+                    cut_pick(app, idx, cv, rect, origin, false, true).is_some()
+                } else {
+                    cut_pick(app, idx, cv, rect, origin, false, false).is_some_and(|(_, c)| c.edge.is_some() || c.vertex.is_some())
+                };
+                if !blocked {
+                    app.mesh_tool.slice = Some(SliceDraft { vp: idx, start: origin, cur, quick, cam: *cv, rect });
+                    app.mesh_tool.mid_cut = None;
+                    app.mesh_tool.hover_point = None;
+                }
+            }
+        }
+    }
+    if let Some(mut draft) = app.mesh_tool.slice.filter(|s| s.vp == idx) {
+        let dragging = if draft.quick { mid_down } else { lmb_down };
+        if dragging {
+            if let Some(cur) = cursor {
+                draft.cur = cur;
+                app.mesh_tool.slice = Some(draft);
+            }
+        }
+        painter.line_segment([draft.start, draft.cur], Stroke::new(1.5, ORANGE));
+        painter.circle_filled(draft.start, 3.0, ORANGE);
+        painter.circle_filled(draft.cur, 3.0, ORANGE);
+        if draft.quick {
+            if mid_released {
+                app.mesh_tool.slice = None;
+                commit_slice(app, &draft);
+            }
+        } else if resp.clicked_by(egui::PointerButton::Secondary) {
+            app.mesh_tool.slice = None;
+            commit_slice(app, &draft);
+        }
+        return;
     }
     if app.active_vp == idx {
         app.mesh_tool.hover_point = resp.hover_pos().and_then(|p| nearest_cut_point(app, cv, rect, p));
@@ -1794,7 +1920,7 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 ui.label("Snap Step %");
                 ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90));
             });
-            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click cuts an edge at its midpoint. Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
+            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click cuts an edge at its midpoint. Shift+drag slices along a plane (Enter/RMB commits, Esc cancels); middle-drag quick-slices. Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
         }
         Tool::QuadDraw => {
             ui.label("Click to place dots on the live surface, Shift+click fills the quad around the cursor, drag a dot or vertex to slide it, Ctrl+Shift+click deletes a dot. Enter selects the result.");
@@ -2666,6 +2792,103 @@ mod tests {
         assert_eq!(after.f.len(), before.f.len(), "a rejected cut must not split faces");
         assert_eq!(after.topo().edges.len(), before.topo().edges.len());
         assert_eq!(app.mesh_tool.cut.len(), 2, "the cut stays pending so it can be finished on an edge or vertex");
+    }
+
+    /// A horizontal screen line crossing the projected mesh, for slice gesture tests.
+    fn screen_line_across_mesh(app: &IncaApp, id: &str, cv: &CamView, rect: Rect) -> (Pos2, Pos2) {
+        let mut min = Pos2::new(f32::MAX, f32::MAX);
+        let mut max = Pos2::new(f32::MIN, f32::MIN);
+        for p in world_verts(app, id) {
+            if let Some(q) = cv.project(p, rect) {
+                min.x = min.x.min(q.x);
+                min.y = min.y.min(q.y);
+                max.x = max.x.max(q.x);
+                max.y = max.y.max(q.y);
+            }
+        }
+        let cy = min.y + (max.y - min.y) * 0.57;
+        (Pos2::new(min.x + (max.x - min.x) * 0.25, cy), Pos2::new(min.x + (max.x - min.x) * 0.75, cy))
+    }
+
+    #[test]
+    fn slice_plane_from_screen_drag_contains_both_cursor_rays() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        let (p1, p2) = screen_line_across_mesh(&app, &cube, &cv, rect);
+        let (point, normal) = slice_plane(&cv, rect, p1, p2).expect("slice plane");
+        assert!((normal.length() - 1.0).abs() < 1e-9);
+        assert!(((point - cv.eye).dot(normal)).abs() < 1e-9, "perspective slice plane contains the eye");
+        for p in [p1, p2] {
+            let ray = cv.ray(p, rect);
+            assert!(ray.dir.dot(normal).abs() < 1e-9, "screen drag line must lie in the slice plane");
+        }
+    }
+
+    #[test]
+    fn shift_drag_slice_preview_commits_on_rmb_and_undo_restores() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let (p1, p2) = screen_line_across_mesh(&app, &cube, &cv, rect);
+        lmb_drag(&ctx, &mut app, &cv, rect, p1, p2, egui::Modifiers::SHIFT, 0.0);
+        assert!(app.mesh_tool.slice.is_some(), "Shift+drag should leave a slice preview");
+        assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len(), before.f.len(), "the slice waits for Enter/RMB");
+        click(&ctx, &mut app, &cv, rect, p1, egui::PointerButton::Secondary, egui::Modifiers::NONE, 1.0);
+        assert!(app.mesh_tool.slice.is_none(), "RMB completes the slice");
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert!(after.f.len() > before.f.len(), "slice did not split faces");
+        assert!(after.v.len() > before.v.len(), "slice did not add crossing vertices");
+        assert!(after.boundary_loops().is_empty(), "sliced mesh stays closed");
+        let topo = after.topo();
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2), "sliced mesh stays manifold");
+        assert_eq!(after.v.len() as i64 - topo.edges.len() as i64 + after.f.len() as i64, 2);
+        app.action("undo");
+        let restored = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert_eq!(restored.f.len(), before.f.len(), "undo must restore the pre-slice mesh");
+        assert_eq!(restored.v.len(), before.v.len());
+    }
+
+    #[test]
+    fn shift_drag_slice_commits_on_enter() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len();
+        let (p1, p2) = screen_line_across_mesh(&app, &cube, &cv, rect);
+        lmb_drag(&ctx, &mut app, &cv, rect, p1, p2, egui::Modifiers::SHIFT, 0.0);
+        app.action("finishTool");
+        assert!(app.mesh_tool.slice.is_none());
+        assert!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len() > before, "Enter must commit the slice");
+    }
+
+    #[test]
+    fn middle_drag_quick_slices_on_release() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let (p1, p2) = screen_line_across_mesh(&app, &cube, &cv, rect);
+        mmb_drag(&ctx, &mut app, &cv, rect, p1, p2, egui::Modifiers::NONE, 0.0);
+        assert!(app.mesh_tool.slice.is_none() && app.mesh_tool.cut.is_empty(), "quick slice commits immediately");
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert!(after.f.len() > before.f.len(), "quick slice did not split faces");
+        assert!(after.v.len() > before.v.len());
+        assert!(after.boundary_loops().is_empty());
+        let topo = after.topo();
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2));
+        assert_eq!(after.v.len() as i64 - topo.edges.len() as i64 + after.f.len() as i64, 2);
     }
 
     /// A face point in the middle of a cut (and a cut started on a face) must split every
