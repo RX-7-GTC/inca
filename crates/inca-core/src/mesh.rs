@@ -4061,6 +4061,82 @@ fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
     OpOut { mesh: m, ..Default::default() }
 }
 
+/// Split every face crossed by the plane through `point` with normal `normal`. Crossing points
+/// on edges become shared vertices and the plane intersection becomes shared cut edges.
+pub fn op_slice_plane(pm: &PolyMesh, point: DVec3, normal: DVec3) -> OpOut {
+    let mut m = pm.clone();
+    let n = normal.normalize_or_zero();
+    if pm.f.is_empty() || pm.v.is_empty() || n.length_squared() < 0.5 {
+        return OpOut { mesh: m, ..Default::default() };
+    }
+    let scale = pm.bbox().size().length().max(1e-9);
+    let eps = scale * 1e-9;
+    let dist: Vec<f64> = pm
+        .v
+        .iter()
+        .map(|&p| {
+            let d = (p - point).dot(n);
+            if d.abs() <= eps {
+                0.0
+            } else {
+                d
+            }
+        })
+        .collect();
+    if !dist.iter().any(|&d| d > 0.0) || !dist.iter().any(|&d| d < 0.0) {
+        return OpOut { mesh: m, ..Default::default() };
+    }
+    let mut edge_pts: Vec<(u32, u32, f64)> = vec![];
+    let mut face_cross: Vec<Vec<Option<(usize, f64)>>> = pm.f.iter().map(|f| vec![None; f.len()]).collect();
+    for (fi, f) in pm.f.iter().enumerate() {
+        let nf = f.len();
+        for i in 0..nf {
+            let (a, b) = (f[i], f[(i + 1) % nf]);
+            let (da, db) = (dist[a as usize], dist[b as usize]);
+            if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
+                let t = (da / (da - db)).clamp(0.0, 1.0);
+                face_cross[fi][i] = Some((edge_pts.len(), t));
+                edge_pts.push((a, b, t));
+            }
+        }
+    }
+    let edge_ids = insert_edge_points(&mut m, pm, &edge_pts);
+    for fi in 0..pm.f.len() {
+        let f = &pm.f[fi];
+        let nf = f.len();
+        if !f.iter().any(|&v| dist[v as usize] > 0.0) || !f.iter().any(|&v| dist[v as usize] < 0.0) {
+            continue;
+        }
+        let fuv = pm.face_uv(fi);
+        let mut ring: Vec<(u32, f64, Option<DVec2>)> = Vec::with_capacity(nf + 1);
+        for i in 0..nf {
+            let v = f[i];
+            ring.push((v, dist[v as usize], fuv.map(|u| u[i])));
+            if let Some((idx, t)) = face_cross[fi][i] {
+                ring.push((edge_ids[idx], 0.0, fuv.map(|u| u[i].lerp(u[(i + 1) % nf], t))));
+            }
+        }
+        let pos: Vec<_> = ring.iter().filter(|c| c.1 >= 0.0).cloned().collect();
+        let neg: Vec<_> = ring.iter().filter(|c| c.1 <= 0.0).cloned().collect();
+        if pos.len() < 3 || neg.len() < 3 {
+            continue;
+        }
+        let mat = pm.face_mat(fi).cloned();
+        let pos_ids: Vec<u32> = pos.iter().map(|c| c.0).collect();
+        let neg_ids: Vec<u32> = neg.iter().map(|c| c.0).collect();
+        let pos_uv: Option<Vec<DVec2>> = fuv.map(|_| pos.iter().map(|c| c.2.unwrap_or(DVec2::ZERO)).collect());
+        let neg_uv: Option<Vec<DVec2>> = fuv.map(|_| neg.iter().map(|c| c.2.unwrap_or(DVec2::ZERO)).collect());
+        m.f[fi] = pos_ids;
+        if let Some(all) = &mut m.uv {
+            if let Some(slot) = all.get_mut(fi) {
+                *slot = pos_uv;
+            }
+        }
+        m.add_face(neg_ids, neg_uv, mat);
+    }
+    OpOut { mesh: m, ..Default::default() }
+}
+
 pub fn op_delete_faces(pm: &PolyMesh, faces: &[usize]) -> PolyMesh {
     let mut m = pm.clone();
     let del: HashSet<usize> = faces.iter().copied().collect();
@@ -4759,6 +4835,83 @@ mod chamfer_split_tests {
             }
         }
         assert_eq!(seen, [true, true], "both split vertices must appear with their interpolated UVs");
+    }
+
+    fn assert_closed_manifold(m: &PolyMesh, what: &str) {
+        assert!(m.boundary_loops().is_empty(), "{what}: closed");
+        let topo = m.topo();
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2), "{what}: manifold");
+        assert_eq!(m.v.len() as i64 - topo.edges.len() as i64 + m.f.len() as i64, 2, "{what}: Euler characteristic");
+    }
+
+    #[test]
+    fn plane_slice_splits_crossed_cube_faces() {
+        let pm = cube();
+        let r = op_slice_plane(&pm, DVec3::ZERO, DVec3::X);
+        assert_eq!(r.mesh.f.len(), pm.f.len() + 4, "the four side faces split");
+        assert_eq!(r.mesh.v.len(), pm.v.len() + 4, "four edges get a crossing vertex");
+        assert!(r.mesh.v[pm.v.len()..].iter().all(|v| v.x.abs() < 1e-12), "new vertices lie on the cutting plane");
+        assert_closed_manifold(&r.mesh, "mid-plane cube");
+        for fi in 0..r.mesh.f.len() {
+            let uv = r.mesh.face_uv(fi).expect("cube UVs survive the slice");
+            assert_eq!(uv.len(), r.mesh.f[fi].len(), "UV count matches the face corners");
+            assert!(uv.iter().all(|u| u.is_finite()));
+        }
+    }
+
+    #[test]
+    fn plane_slice_missing_the_mesh_is_unchanged() {
+        let pm = cube();
+        let r = op_slice_plane(&pm, DVec3::new(2.0, 0.0, 0.0), DVec3::X);
+        assert_eq!(r.mesh.v, pm.v);
+        assert_eq!(r.mesh.f, pm.f);
+    }
+
+    #[test]
+    fn plane_slice_through_existing_vertices_splits_without_new_vertices() {
+        let pm = cube();
+        let r = op_slice_plane(&pm, DVec3::ZERO, DVec3::new(1.0, 1.0, 0.0));
+        assert_eq!(r.mesh.v.len(), pm.v.len(), "the plane goes through existing corners");
+        assert_eq!(r.mesh.f.len(), pm.f.len() + 2, "the two crossed faces split on their diagonal");
+        assert_closed_manifold(&r.mesh, "vertex-diagonal cube");
+    }
+
+    #[test]
+    fn plane_slice_multiple_crossings_splits_all_six_cube_faces() {
+        let pm = cube();
+        let r = op_slice_plane(&pm, DVec3::ZERO, DVec3::new(1.0, 1.0, 1.0));
+        assert_eq!(r.mesh.f.len(), pm.f.len() + 6, "all six cube faces split");
+        assert_eq!(r.mesh.v.len(), pm.v.len() + 6, "six edges get crossing vertices");
+        assert_closed_manifold(&r.mesh, "diagonal cube");
+    }
+
+    #[test]
+    fn plane_slice_interpolates_face_uvs_at_new_vertices() {
+        let mut pm = cube();
+        pm.uv = Some(
+            pm.f
+                .iter()
+                .map(|f| {
+                    Some(
+                        f.iter()
+                            .map(|&v| {
+                                let p = pm.v[v as usize];
+                                DVec2::new(p.x, p.y)
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+        );
+        let r = op_slice_plane(&pm, DVec3::ZERO, DVec3::X);
+        for (fi, f) in r.mesh.f.iter().enumerate() {
+            let uv = r.mesh.face_uv(fi).expect("UVs kept through the slice");
+            assert_eq!(uv.len(), f.len());
+            for (i, &v) in f.iter().enumerate() {
+                let p = r.mesh.v[v as usize];
+                assert!(uv[i].distance(DVec2::new(p.x, p.y)) < 1e-9, "UV at vertex {v} of face {fi}");
+            }
+        }
     }
 }
 
