@@ -1076,11 +1076,13 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     if app.mesh_tool.slice.as_ref().is_none_or(|s| s.vp == idx) {
         app.mesh_tool.slice_move_cursor = false;
     }
-    if lmb_pressed {
-        app.mesh_tool.slice_click = None;
-    }
     // Slice tool: Shift+LMB drag keeps an editable line; MMB drag quick-slices on release.
-    if app.mesh_tool.slice.is_none() && app.mesh_tool.cut.is_empty() && app.mesh_tool.cut_drag.is_none() && app.mesh_tool.move_drag.is_none() {
+    if app.mesh_tool.slice.is_none()
+        && app.mesh_tool.slice_click.is_none()
+        && app.mesh_tool.cut.is_empty()
+        && app.mesh_tool.cut_drag.is_none()
+        && app.mesh_tool.move_drag.is_none()
+    {
         let shift_only = mods.shift && !ctrl;
         let start = if shift_only && (lmb_down || lmb_released) && !mid_down {
             Some(false)
@@ -1212,15 +1214,20 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
         return;
     }
-    // Two plain MMB clicks define an editable slice line; an MMB click on an edge with no
-    // pending slice point still drops the edge-midpoint cut point.
-    if mid_released && !ctrl && app.mesh_tool.cut.is_empty() {
-        if let Some(pos) = pointer.press_origin().or(cursor) {
-            let first = app.mesh_tool.slice_click.filter(|&(v, _)| v == idx);
-            let edge_click = first.is_none() && cut_pick(app, idx, cv, rect, pos, false, true).is_some_and(|(_, c)| c.edge.is_some());
-            if !edge_click {
-                app.mesh_tool.mid_cut = None;
-                if let Some((_, start)) = first {
+    // Two plain MMB clicks define an editable slice line. After the first click the tool is
+    // in slice-point mode: only the second MMB click is accepted (no cut points get added).
+    if let Some((v, start)) = app.mesh_tool.slice_click {
+        if v == idx {
+            painter.rect_filled(Rect::from_center_size(start, vec2(7.0, 7.0)), 0.0, ORANGE);
+            if let Some(cur) = cursor {
+                painter.line_segment([start, cur], Stroke::new(1.0, ORANGE));
+            }
+            if resp.clicked_by(egui::PointerButton::Secondary) {
+                multi_cut_complete(app);
+                return;
+            }
+            if mid_released && !ctrl {
+                if let Some(pos) = pointer.press_origin().or(cursor) {
                     if start.distance(pos) >= 4.0 {
                         app.mesh_tool.slice = Some(SliceDraft {
                             vp: idx,
@@ -1237,17 +1244,19 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
                             grab_cur: pos,
                         });
                         app.mesh_tool.slice_click = None;
+                        app.mesh_tool.mid_cut = None;
                     }
-                } else {
-                    app.mesh_tool.slice_click = Some((idx, pos));
                 }
-                return;
             }
+            return;
         }
     }
-    if let Some((v, p)) = app.mesh_tool.slice_click.filter(|&(v, _)| v == idx) {
-        let _ = v;
-        painter.rect_filled(Rect::from_center_size(p, vec2(7.0, 7.0)), 0.0, ORANGE);
+    if mid_released && !ctrl && app.mesh_tool.cut.is_empty() && app.mesh_tool.slice_click.is_none() {
+        if let Some(pos) = pointer.press_origin().or(cursor) {
+            app.mesh_tool.mid_cut = None;
+            app.mesh_tool.slice_click = Some((idx, pos));
+            return;
+        }
     }
     if app.active_vp == idx {
         app.mesh_tool.hover_point = resp.hover_pos().and_then(|p| nearest_cut_point(app, cv, rect, p));
@@ -2064,7 +2073,7 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 ui.label("Snap Step %");
                 ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90));
             });
-            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click an edge cuts its midpoint. Middle-drag quick-slices on release. Shift+drag or two middle-clicks draw an editable slice line; drag either end or the line, or hold the middle button to move the whole line, then Enter/RMB commits (Esc cancels). Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
+            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %. Middle-drag quick-slices on release. Shift+drag or two middle-clicks draw an editable slice line; drag either end or the line, or hold the middle button to move the whole line, then Enter/RMB commits (Esc cancels). Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
         }
         Tool::QuadDraw => {
             ui.label("Click to place dots on the live surface, Shift+click fills the quad around the cursor, drag a dot or vertex to slide it, Ctrl+Shift+click deletes a dot. Enter selects the result.");
@@ -2310,21 +2319,40 @@ mod tests {
         }
     }
 
+    /// After the first MMB slice click only the second MMB click is accepted; LMB clicks and
+    /// further MMB clicks must not add cut points.
     #[test]
-    fn middle_click_adds_a_midpoint_cut_and_left_click_does_not() {
+    fn pending_mmb_slice_click_blocks_cut_points() {
         let ctx = egui::Context::default();
         let (mut app, cube, cv, rect) = cube_scene(&ctx);
-        let (p, a, b) = point_on_edge(&mut app, &cube, &cv, rect, 0.2);
+        let (p, _, _) = point_on_edge(&mut app, &cube, &cv, rect, 0.2);
+        let (p2, _, _) = point_on_edge(&mut app, &cube, &cv, rect, 0.7);
         click(&ctx, &mut app, &cv, rect, p, egui::PointerButton::Middle, egui::Modifiers::NONE, 0.0);
-        assert_eq!(app.mesh_tool.cut.len(), 1);
-        assert_eq!(app.mesh_tool.cut[0].edge, Some((a, b, 0.5)));
-        click(&ctx, &mut app, &cv, rect, p, egui::PointerButton::Primary, egui::Modifiers::NONE, 1.0);
-        assert_eq!(app.mesh_tool.cut.len(), 2);
-        let (_, _, t) = app.mesh_tool.cut[1].edge.unwrap();
-        assert!((t - 0.2).abs() < 0.05, "left click t = {t}");
-        // a middle click on empty space neither adds a point nor completes the cut
-        click(&ctx, &mut app, &cv, rect, Pos2::new(5.0, 5.0), egui::PointerButton::Middle, egui::Modifiers::NONE, 2.0);
-        assert_eq!(app.mesh_tool.cut.len(), 2);
+        assert!(app.mesh_tool.cut.is_empty(), "first MMB click starts a slice point, not a cut point");
+        assert!(app.mesh_tool.slice_click.is_some());
+        click(&ctx, &mut app, &cv, rect, p2, egui::PointerButton::Primary, egui::Modifiers::NONE, 1.0);
+        assert!(app.mesh_tool.cut.is_empty(), "pending slice mode must block left-click cut points");
+        assert!(app.mesh_tool.slice.is_none() && app.mesh_tool.slice_click.is_some());
+        click(&ctx, &mut app, &cv, rect, p2, egui::PointerButton::Middle, egui::Modifiers::NONE, 2.0);
+        assert!(app.mesh_tool.slice_click.is_none());
+        let draft = app.mesh_tool.slice.expect("second MMB click shows the slice line");
+        assert!(draft.start.distance(p) < 1.0 && draft.cur.distance(p2) < 1.0);
+        assert!(app.mesh_tool.cut.is_empty());
+    }
+
+    /// Two-click slice points can be placed outside the mesh, like the MMB drag line.
+    #[test]
+    fn two_mmb_clicks_can_be_outside_the_mesh() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let p1 = Pos2::new(40.0, 60.0);
+        let p2 = Pos2::new(760.0, 540.0);
+        click(&ctx, &mut app, &cv, rect, p1, egui::PointerButton::Middle, egui::Modifiers::NONE, 0.0);
+        click(&ctx, &mut app, &cv, rect, p2, egui::PointerButton::Middle, egui::Modifiers::NONE, 1.0);
+        let draft = app.mesh_tool.slice.expect("two clicks outside the mesh define a slice line");
+        assert!(draft.start.distance(p1) < 1.0 && draft.cur.distance(p2) < 1.0);
+        assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len(), before.f.len());
     }
 
     /// Maya's MMB drag quick-slices as soon as the button is released, even from an edge.
@@ -2342,16 +2370,16 @@ mod tests {
         assert!(after.f.len() > before.f.len() || after.v.len() > before.v.len(), "MMB drag should slice the mesh");
     }
 
-    /// A plain MMB click (no drag) still cuts the edge at its midpoint.
+    /// A plain MMB click on an edge now starts the slice-point mode (no cut point added).
     #[test]
-    fn mmb_click_on_edge_keeps_the_midpoint_cut() {
+    fn mmb_click_on_edge_starts_slice_point() {
         let ctx = egui::Context::default();
         let (mut app, cube, cv, rect) = cube_scene(&ctx);
-        let ((p, a, b), _) = two_visible_edges(&mut app, &cube, &cv, rect);
+        let ((p, _, _), _) = two_visible_edges(&mut app, &cube, &cv, rect);
         click(&ctx, &mut app, &cv, rect, p, egui::PointerButton::Middle, egui::Modifiers::NONE, 0.0);
         assert!(app.mesh_tool.slice.is_none());
-        assert_eq!(app.mesh_tool.cut.len(), 1);
-        assert_eq!(app.mesh_tool.cut[0].edge, Some((a, b, 0.5)));
+        assert!(app.mesh_tool.cut.is_empty());
+        assert!(app.mesh_tool.slice_click.is_some());
     }
 
     /// Shaded mode must not pick an edge hidden behind the front surface (the Ctrl loop preview
@@ -2403,7 +2431,7 @@ mod tests {
         let none = egui::Modifiers::NONE;
         assert_eq!(crate::actions::hotkey(egui::Key::Delete, none, &app), Some("deleteSel"));
         let ((p, _, _), _) = two_visible_edges(&mut app, &cube, &cv, rect);
-        click(&ctx, &mut app, &cv, rect, p, egui::PointerButton::Middle, none, 0.0);
+        click(&ctx, &mut app, &cv, rect, p, egui::PointerButton::Primary, none, 0.0);
         assert_eq!(app.mesh_tool.cut.len(), 1);
         assert_eq!(crate::actions::hotkey(egui::Key::Backspace, none, &app), Some("toolUndoPoint"));
         assert_eq!(crate::actions::hotkey(egui::Key::Delete, none, &app), Some("toolUndoPoint"));
@@ -2415,7 +2443,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, cube, cv, rect) = cube_scene(&ctx);
         let ((p, _, _), _) = two_visible_edges(&mut app, &cube, &cv, rect);
-        click(&ctx, &mut app, &cv, rect, p, egui::PointerButton::Middle, egui::Modifiers::NONE, 0.0);
+        click(&ctx, &mut app, &cv, rect, p, egui::PointerButton::Primary, egui::Modifiers::NONE, 0.0);
         assert_eq!(app.mesh_tool.cut.len(), 1);
         assert!(app.mesh_tool.cut_obj.is_some());
         app.s.delete_node(&cube);
@@ -3071,6 +3099,13 @@ mod tests {
         assert!(draft.start.distance(p1) < 1.0 && draft.cur.distance(p2) < 1.0);
         assert!(app.mesh_tool.slice_move_cursor, "hovering the end handle should show the move cursor");
         assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len(), before.f.len(), "the line waits for Enter/RMB");
+        // A third MMB click in edit mode must not add cuts or reset the line.
+        let keep_start = draft.start;
+        let keep_cur = draft.cur;
+        click(&ctx, &mut app, &cv, rect, Pos2::new(12.0, 12.0), egui::PointerButton::Middle, egui::Modifiers::NONE, 1.5);
+        let still = app.mesh_tool.slice.expect("slice line stays in edit mode");
+        assert!(still.start.distance(keep_start) < 0.5 && still.cur.distance(keep_cur) < 0.5);
+        assert!(app.mesh_tool.cut.is_empty(), "edit mode must not add cut points");
         // LMB drags both ends before committing.
         let start_new = p1 + vec2(-30.0, 25.0);
         let end_new = p2 + vec2(35.0, -20.0);
