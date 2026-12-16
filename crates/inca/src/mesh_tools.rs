@@ -14,9 +14,16 @@ use std::collections::HashSet;
 /// Sculpt brushes, as the JS Tool Settings list them.
 pub const BRUSHES: &[&str] = &["sculpt", "smooth", "relax", "grab", "pinch", "flatten", "inflate"];
 
+fn default_cut_snap_step() -> u32 {
+    10
+}
+
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MeshToolOpts {
     pub edge_loops: u32,
+    /// Maya's Multi-Cut "Snap Step %" (default 10 in Maya 2020's mtk_initToolOptions.mel).
+    #[serde(default = "default_cut_snap_step")]
+    pub cut_snap_step: u32,
     pub brush: usize,
     pub size: f64,
     pub strength: f64,
@@ -25,7 +32,7 @@ pub struct MeshToolOpts {
 
 impl Default for MeshToolOpts {
     fn default() -> Self {
-        MeshToolOpts { edge_loops: 1, brush: 0, size: 1.0, strength: 0.3, mirror: false }
+        MeshToolOpts { edge_loops: 1, cut_snap_step: default_cut_snap_step(), brush: 0, size: 1.0, strength: 0.3, mirror: false }
     }
 }
 
@@ -376,9 +383,24 @@ fn edge_loop(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
 
 // ---------------------------------------------------------------- multi-cut
 
-/// The cut point under `p`. Shift snaps the edge position to 10% steps. `mid` (the middle mouse
-/// button, as in Maya) puts the point exactly halfway along the edge under the cursor, even next
-/// to one of its vertices.
+/// Interior snap positions for Maya's Snap Step % (e.g. 10% -> 0.1, 0.2, ... 0.9).
+fn snap_fractions(step: u32) -> impl Iterator<Item = f64> {
+    let step = step.clamp(1, 90);
+    let last = (99 / step).max(1);
+    (1..=last).map(move |k| k as f64 * step as f64 / 100.0)
+}
+
+/// Snap an edge parameter to the nearest Snap Step % increment, excluding the endpoints.
+fn snap_fraction(t: f64, step: u32) -> f64 {
+    let step = step.clamp(1, 90);
+    let last = (99 / step).max(1) as i64;
+    let k = ((t * 100.0 / step as f64).round() as i64).clamp(1, last);
+    (k as f64 * step as f64 / 100.0).clamp(0.001, 0.999)
+}
+
+/// The cut point under `p`. Shift snaps the edge position to Snap Step % increments. `mid` (the
+/// middle mouse button, as in Maya) puts the point exactly halfway along the edge under the
+/// cursor, even next to one of its vertices.
 fn cut_pick(app: &mut IncaApp, idx: usize, cv: &CamView, rect: Rect, p: Pos2, shift: bool, mid: bool) -> Option<(String, CutPt)> {
     let objs = match &app.mesh_tool.cut_obj {
         Some(o) => vec![o.clone()],
@@ -404,7 +426,7 @@ fn cut_pick(app: &mut IncaApp, idx: usize, cv: &CamView, rect: Rect, p: Pos2, sh
     if let Some(e) = pick_edge(app, idx, cv, rect, p, &objs) {
         let mut t = e.t;
         if shift {
-            t = (t * 10.0).round() / 10.0;
+            t = snap_fraction(t, app.mesh_opts.cut_snap_step);
         }
         let t = t.clamp(0.001, 0.999);
         return Some((e.id, CutPt { vertex: None, edge: Some((e.a, e.b, t)), w: e.w[e.a as usize].lerp(e.w[e.b as usize], t) , face: None, anchor: None }));
@@ -445,7 +467,7 @@ fn cut_target(app: &mut IncaApp, idx: usize, cv: &CamView, rect: Rect, p: Pos2, 
     if let Some(e) = pick_edge(app, idx, cv, rect, p, &objs) {
         let mut t = e.t;
         if shift {
-            t = (t * 10.0).round() / 10.0;
+            t = snap_fraction(t, app.mesh_opts.cut_snap_step);
         }
         let t = t.clamp(0.001, 0.999);
         return Some((e.id, CutPt { vertex: None, edge: Some((e.a, e.b, t)), w: e.w[e.a as usize].lerp(e.w[e.b as usize], t), face: None, anchor: None }));
@@ -717,6 +739,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     }
     let mods = resp.ctx.input(|i| i.modifiers);
     let ctrl = mods.ctrl || mods.command;
+    let snap_step = app.mesh_opts.cut_snap_step;
     let pointer = resp.ctx.input(|i| i.pointer.clone());
     let lmb_down = pointer.button_down(egui::PointerButton::Primary);
     let lmb_pressed = pointer.button_pressed(egui::PointerButton::Primary);
@@ -775,7 +798,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
                     if q.distance(d.start) >= 2.0 {
                         let ab = sb - sa;
                         let t = (((q - sa).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0)) as f64;
-                        d.t = if mods.shift { ((t * 10.0).round() / 10.0).clamp(0.1, 0.9) } else { t.clamp(0.001, 0.999) };
+                        d.t = if mods.shift { snap_fraction(t, snap_step) } else { t.clamp(0.001, 0.999) };
                     }
                 }
             }
@@ -815,7 +838,8 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         })
     };
     // Shift without dragging previews the edge midpoint; Shift-dragging shows the snap marks.
-    if mods.shift && drag.is_none() && point_hover.is_none() {
+    // Ctrl+Shift is Maya's snapped edge-loop preview, not a midpoint cut point.
+    if mods.shift && !ctrl && drag.is_none() && point_hover.is_none() {
         if let Some((id, c)) = &hover {
             if let Some((a, b, _)) = c.edge {
                 let w = world_verts_of(&app.s, id);
@@ -860,7 +884,10 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         // keep previewing that edge's loop so the preview matches what MMB will do.
         let h = hovered.or_else(|| sampled.map(|(id, a, b, t)| EdgeHit { id: id.clone(), a, b, t, w: world_verts_of(&app.s, &id), d: 0.0 }));
         if let Some(h) = h {
-            let t = if mid_down { 0.5 } else { h.t.clamp(0.001, 0.999) };
+            let mut t = if mid_down { 0.5 } else { h.t.clamp(0.001, 0.999) };
+            if mods.shift {
+                t = snap_fraction(t, snap_step);
+            }
             draw_loops(painter, cv, rect, &ring_of(app, &h), &[t]);
         }
     }
@@ -869,8 +896,8 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         pts.push(h.w);
     }
     // Shift snap presentation: the midpoint dot before dragging, the full step marks while
-    // dragging the point along the edge.
-    if mods.shift && drag.is_none() {
+    // dragging the point along the edge. Maya shows no snap marks for Ctrl+Shift loop previews.
+    if mods.shift && !ctrl && drag.is_none() {
         if let Some((id, c)) = &hover {
             if let Some((a, b, _)) = c.edge {
                 let w = world_verts_of(&app.s, id);
@@ -881,8 +908,8 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     if let Some(d) = &drag {
         let w = world_verts_of(&app.s, &d.id);
         if mods.shift {
-            for i in 1..10 {
-                snap_mark(painter, cv, rect, w[d.a as usize].lerp(w[d.b as usize], i as f64 / 10.0), 4.0);
+            for f in snap_fractions(snap_step) {
+                snap_mark(painter, cv, rect, w[d.a as usize].lerp(w[d.b as usize], f), 4.0);
             }
         }
     }
@@ -971,7 +998,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         return;
     };
     if mods.ctrl || mods.command {
-        // Ctrl+click on an edge inserts an edge loop
+        // Ctrl+click on an edge inserts an edge loop (Ctrl+Shift snaps it to Snap Step %)
         if let Some((a, b, t)) = c.edge {
             app.s.checkpoint("insert edge loop");
             let mut p = Params::new();
@@ -1512,7 +1539,11 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
             ui.label(egui::RichText::new("Ctrl inverts, Shift smooths").color(crate::theme::TEXT_DIM));
         }
         Tool::MultiCut => {
-            ui.label("Click edges / vertices to cut, Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to 10% steps, middle-click cuts an edge at its midpoint, Ctrl+click inserts an edge loop (Ctrl+middle-click: through the midpoint).");
+            ui.horizontal(|ui| {
+                ui.label("Snap Step %");
+                ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90));
+            });
+            ui.label("Click edges / vertices to cut, Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click cuts an edge at its midpoint, Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (Ctrl+middle-click: through the midpoint).");
         }
         Tool::QuadDraw => {
             ui.label("Click to place dots on the live surface, Shift+click fills the quad around the cursor, drag a dot or vertex to slide it, Ctrl+Shift+click deletes a dot. Enter selects the result.");
@@ -2030,6 +2061,80 @@ mod tests {
         lmb_drag(&ctx, &mut app, &cv, rect, p0, p1, egui::Modifiers::SHIFT, 1.0);
         assert_eq!(app.mesh_tool.cut.len(), 1);
         assert_eq!(app.mesh_tool.cut[0].edge, Some((a, b, 0.3)));
+    }
+
+    #[test]
+    fn older_mesh_tool_prefs_default_snap_step() {
+        let old = r#"{"edge_loops":1,"brush":0,"size":1.0,"strength":0.3,"mirror":false}"#;
+        let o: MeshToolOpts = serde_json::from_str(old).unwrap();
+        assert_eq!(o.cut_snap_step, 10);
+    }
+
+    #[test]
+    fn snap_step_percent_controls_increments() {
+        assert!((snap_fraction(0.33, 10) - 0.3).abs() < 1e-12);
+        assert!((snap_fraction(0.06, 10) - 0.1).abs() < 1e-12);
+        assert!((snap_fraction(0.95, 10) - 0.9).abs() < 1e-12);
+        assert!((snap_fraction(0.36, 25) - 0.25).abs() < 1e-12);
+        assert!((snap_fraction(0.9, 25) - 0.75).abs() < 1e-12);
+        assert_eq!(snap_fractions(10).count(), 9);
+        let q: Vec<f64> = snap_fractions(25).collect();
+        assert_eq!(q.len(), 3);
+        assert!((q[0] - 0.25).abs() < 1e-12 && (q[1] - 0.5).abs() < 1e-12 && (q[2] - 0.75).abs() < 1e-12);
+    }
+
+    /// Maya: Ctrl+Shift-click inserts an edge loop at Snap Step % increments (10% by default),
+    /// not at the edge midpoint.
+    #[test]
+    fn ctrl_shift_click_inserts_loop_at_snap_step() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        let (p, a, b) = point_on_edge(&mut app, &cube, &cv, rect, 0.33);
+        let both = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
+        let faces = app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len();
+        click(&ctx, &mut app, &cv, rect, p, egui::PointerButton::Primary, both, 0.0);
+        let pm = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert_eq!(pm.f.len(), faces + 4, "a loop around the cube splits 4 faces");
+        let w = world_verts(&app, &cube);
+        let target = w[a as usize].lerp(w[b as usize], 0.3);
+        assert!(w.iter().any(|v| v.distance(target) < 1e-6), "no new vertex at the 30% snap point {target}");
+        let mid = w[a as usize].lerp(w[b as usize], 0.5);
+        assert!(!w.iter().any(|v| v.distance(mid) < 1e-6), "loop should not be inserted at the midpoint");
+    }
+
+    #[test]
+    fn ctrl_shift_loop_uses_snap_step_option() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.mesh_opts.cut_snap_step = 25;
+        let (p, a, b) = point_on_edge(&mut app, &cube, &cv, rect, 0.36);
+        let both = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
+        click(&ctx, &mut app, &cv, rect, p, egui::PointerButton::Primary, both, 0.0);
+        let w = world_verts(&app, &cube);
+        let target = w[a as usize].lerp(w[b as usize], 0.25);
+        assert!(w.iter().any(|v| v.distance(target) < 1e-6), "no new vertex at the 25% snap point {target}");
+    }
+
+    /// Maya's Ctrl+Shift loop preview snaps without the black midpoint snap square.
+    #[test]
+    fn ctrl_shift_loop_preview_has_no_snap_marks() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        let (p, _, _) = point_on_edge(&mut app, &cube, &cv, rect, 0.33);
+        let both = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(rect);
+        raw.time = Some(0.0);
+        raw.events = vec![egui::Event::ModifiersChanged(both), egui::Event::PointerMoved(p)];
+        let mut out = ctx.run_ui(raw, |ui| {
+            let resp = ui.interact(rect, egui::Id::new("multi-cut ctrl shift hover test"), egui::Sense::click_and_drag());
+            let painter = ui.painter().clone();
+            multi_cut(&mut app, 0, &resp, &cv, rect, &painter);
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty(), "preview should be drawn");
+        let black_marks = out.shapes.iter().filter(|cs| matches!(&cs.shape, egui::Shape::Rect(r) if r.fill == Color32::BLACK)).count();
+        assert_eq!(black_marks, 0, "Ctrl+Shift loop preview should not show black snap marks");
     }
 
     /// Undo after a committed cut must restore the mesh and drop the stale cut preview.
