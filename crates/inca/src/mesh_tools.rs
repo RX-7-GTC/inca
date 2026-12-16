@@ -5,7 +5,7 @@ use crate::app::{IncaApp, Tool};
 use crate::viewport::{self, CamView};
 use egui::{vec2, Align2, Color32, FontId, Pos2, Rect, Stroke};
 use glam::{DMat4, DVec3};
-use inca_core::mesh::{edge_ring, PolyMesh, SplitPoint, Topo};
+use inca_core::mesh::{edge_ring, edge_ring_faces, PolyMesh, SplitPoint, Topo};
 use inca_core::params::Params;
 use inca_core::scene::{NodeRef, Scene, SelMode};
 use serde_json::json;
@@ -398,42 +398,168 @@ fn snap_fraction(t: f64, step: u32) -> f64 {
     (k as f64 * step as f64 / 100.0).clamp(0.001, 0.999)
 }
 
-/// Maya's Ctrl+Shift protractor: two screen-space lines through the last cut point, parallel
-/// and perpendicular to the previous segment. `None` until two cut points exist.
-fn perp_guide(app: &IncaApp, cv: &CamView, rect: Rect) -> Option<(Pos2, [egui::Vec2; 2])> {
-    let n = app.mesh_tool.cut.len();
+/// The edge-ring loop-cut path through the last cut point's edge at its parameter t: the
+/// same line Insert Edge Loop would insert, used by Maya's Ctrl+Shift Multi-Cut guide.
+struct CutLoop {
+    id: String,
+    edges: Vec<(u32, u32)>,
+    /// World points where the loop cut crosses each ring edge, in ring order.
+    pts: Vec<DVec3>,
+    /// Face crossed between ring edge i and the next ring edge.
+    seg_faces: Vec<Option<usize>>,
+    last: usize,
+    t: f64,
+    closed: bool,
+}
+
+struct LoopHit {
+    id: String,
+    pt: CutPt,
+    /// Path position as a fractional ring-edge index (integer on an edge, fractional inside
+    /// the face crossed between two ring edges).
+    pos_idx: f64,
+    /// Cursor-closest point on the path in screen space.
+    pos: Pos2,
+}
+
+fn cut_loop(app: &mut IncaApp, last: &CutPt) -> Option<CutLoop> {
+    let (a, b, t) = last.edge?;
+    let id = app.mesh_tool.cut_obj.clone()?;
+    let wm = app.s.world_matrix(&id);
+    let w: Vec<DVec3> = app.s.node(&id)?.mesh()?.mesh.v.iter().map(|p| wm.transform_point3(*p)).collect();
+    let topo = app.mesh_cache.topo(&app.s, &id)?;
+    let ring = edge_ring_faces(&app.s.node(&id)?.mesh()?.mesh, &topo, a, b).0;
+    let n = ring.len();
     if n < 2 {
         return None;
     }
-    let last = cv.project(app.mesh_tool.cut[n - 1].w, rect)?;
-    let prev = cv.project(app.mesh_tool.cut[n - 2].w, rect)?;
-    let v = last - prev;
-    if v.length_sq() < 1.0 {
-        return None;
+    let closed = n > 2 && {
+        let f0 = topo.edge(ring[0].0, ring[0].1).map(|e| topo.edge_faces[e].clone()).unwrap_or_default();
+        let f1 = topo.edge(ring[n - 1].0, ring[n - 1].1).map(|e| topo.edge_faces[e].clone()).unwrap_or_default();
+        f0.iter().any(|f| f1.contains(f))
+    };
+    let last = ring.iter().position(|&e| e == (a, b)).or_else(|| ring.iter().position(|&e| e == (b, a)))?;
+    let t = if ring[last] == (a, b) { t } else { 1.0 - t };
+    let pts = ring.iter().map(|&(ea, eb)| w[ea as usize].lerp(w[eb as usize], t)).collect();
+    let seg_count = if closed { n } else { n - 1 };
+    let mut seg_faces = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
+        let (a1, b1) = ring[i];
+        let (a2, b2) = ring[(i + 1) % n];
+        let face = match (topo.edge(a1, b1), topo.edge(a2, b2)) {
+            (Some(e1), Some(e2)) => topo.edge_faces[e1].iter().copied().find(|f| topo.edge_faces[e2].contains(f)),
+            _ => None,
+        };
+        seg_faces.push(face);
     }
-    let axis = v.normalized();
-    Some((last, [axis, axis.rot90()]))
+    Some(CutLoop { id, edges: ring, pts, seg_faces, last, t, closed })
 }
 
-/// Project the cursor onto the nearest protractor line when it is close enough to one.
-fn perp_target(last: Pos2, dirs: [egui::Vec2; 2], p: Pos2) -> Option<Pos2> {
-    let d = p - last;
-    if d.length() < 4.0 {
+fn loop_hit(app: &mut IncaApp, cv: &CamView, rect: Rect, cursor: Pos2, lp: &CutLoop) -> Option<LoopHit> {
+    let n = lp.pts.len();
+    if lp.seg_faces.is_empty() {
         return None;
     }
-    let mut best: Option<(f32, f32, egui::Vec2)> = None;
-    for dir in dirs {
-        let proj = d.dot(dir);
-        let off = (d.x * dir.y - d.y * dir.x).abs();
-        if best.is_none_or(|b| off < b.0) {
-            best = Some((off, proj, dir));
+    // Closest point on the projected loop-cut path (continuous across the crossed faces).
+    let mut best: Option<(usize, f64, f32, Pos2, DVec3)> = None;
+    for i in 0..lp.seg_faces.len() {
+        let j = (i + 1) % n;
+        let (Some(sa), Some(sb)) = (cv.project(lp.pts[i], rect), cv.project(lp.pts[j], rect)) else { continue };
+        let ab = sb - sa;
+        let len2 = ab.length_sq();
+        let s = if len2 < 1e-6 { 0.0 } else { (((cursor - sa).dot(ab)) / len2).clamp(0.0, 1.0) as f64 };
+        let q = sa + ab * s as f32;
+        let d = q.distance(cursor);
+        if best.is_none_or(|b| d < b.2) {
+            best = Some((i, s, d, q, lp.pts[i].lerp(lp.pts[j], s)));
         }
     }
-    let (off, proj, dir) = best?;
-    if off > 14.0 || proj.abs() < 4.0 {
+    let (seg, s, dist, q, world) = best?;
+    if dist > 30.0 {
         return None;
     }
-    Some(last + dir * proj)
+    // Near a ring edge crossing, place the point on that edge at the loop parameter.
+    let mut edge_best: Option<(usize, f32, Pos2)> = None;
+    for (k, &p) in lp.pts.iter().enumerate() {
+        let Some(sp) = cv.project(p, rect) else { continue };
+        let d = sp.distance(cursor);
+        if edge_best.is_none_or(|b| d < b.1) {
+            edge_best = Some((k, d, sp));
+        }
+    }
+    if let Some((k, d, sp)) = edge_best {
+        let at_start = k == seg && s <= 0.15;
+        let at_end = k == (seg + 1) % n && s >= 0.85;
+        if d <= 10.0 || at_start || at_end {
+            let (ea, eb) = lp.edges[k];
+            let pos_idx = if k == 0 && seg == n - 1 && lp.closed { n as f64 } else { k as f64 };
+            return Some(LoopHit {
+                id: lp.id.clone(),
+                pt: CutPt { vertex: None, edge: Some((ea, eb, lp.t)), w: lp.pts[k], face: None, anchor: None },
+                pos_idx,
+                pos: sp,
+            });
+        }
+    }
+    // Otherwise the target is inside the face crossed by this path segment.
+    let face = lp.seg_faces[seg]?;
+    let wm = app.s.world_matrix(&lp.id);
+    let local = wm.inverse().transform_point3(world);
+    let anchor = {
+        let pm = &app.s.node(&lp.id)?.mesh()?.mesh;
+        let mut best = None;
+        let mut best_d = f32::MAX;
+        for &v in &pm.f[face] {
+            if let Some(sp) = cv.project(wm.transform_point3(pm.v[v as usize]), rect) {
+                let d = sp.distance(cursor);
+                if d < best_d {
+                    best_d = d;
+                    best = Some(v);
+                }
+            }
+        }
+        best
+    };
+    Some(LoopHit {
+        id: lp.id.clone(),
+        pt: CutPt { vertex: None, edge: None, face: Some((face, local)), anchor, w: world },
+        pos_idx: seg as f64 + s,
+        pos: q,
+    })
+}
+
+/// World polyline from the last cut point to a loop-path target, for the green preview.
+fn loop_arc(lp: &CutLoop, hit: &LoopHit) -> Vec<DVec3> {
+    let n = lp.pts.len();
+    let nf = n as f64;
+    let mut out = vec![lp.pts[lp.last]];
+    let mut delta = hit.pos_idx - lp.last as f64;
+    if lp.closed {
+        if delta > nf / 2.0 {
+            delta -= nf;
+        } else if delta < -nf / 2.0 {
+            delta += nf;
+        }
+    }
+    if delta > 0.0 {
+        let last_int = hit.pos_idx.floor() as i64;
+        let mut k = lp.last as i64 + 1;
+        while k <= last_int {
+            out.push(lp.pts[k.rem_euclid(n as i64) as usize]);
+            k += 1;
+        }
+    } else if delta < 0.0 {
+        let first_int = hit.pos_idx.ceil() as i64;
+        let mut k = lp.last as i64 - 1;
+        while k >= first_int {
+            out.push(lp.pts[k.rem_euclid(n as i64) as usize]);
+            k -= 1;
+        }
+    }
+    if out.last().is_none_or(|p| p.distance(hit.pt.w) > 1e-7) {
+        out.push(hit.pt.w);
+    }
+    out
 }
 
 /// The cut point under `p`. Shift snaps the edge position to Snap Step % increments. `mid` (the
@@ -779,10 +905,11 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     let ctrl = mods.ctrl || mods.command;
     let snap_step = app.mesh_opts.cut_snap_step;
     // Maya: Ctrl+Shift inserts a snapped loop before any cut points exist; once a cut is in
-    // progress it constrains the next cut point to the 90/180-degree protractor.
-    let perp_mode = ctrl && mods.shift && !app.mesh_tool.cut.is_empty();
-    let perp_guides = if perp_mode { perp_guide(app, cv, rect) } else { None };
-    let perp_cursor = perp_guides.as_ref().and_then(|(last, dirs)| resp.hover_pos().and_then(|p| perp_target(*last, *dirs, p)));
+    // progress it constrains the next point to the loop-cut path through the last point.
+    let loop_mode = ctrl && mods.shift && !app.mesh_tool.cut.is_empty();
+    let last_cut = app.mesh_tool.cut.last().cloned();
+    let loop_path = if loop_mode { last_cut.as_ref().and_then(|p| cut_loop(app, p)) } else { None };
+    let loop_at_cursor = loop_path.as_ref().and_then(|lp| resp.hover_pos().and_then(|p| loop_hit(app, cv, rect, p, lp)));
     let pointer = resp.ctx.input(|i| i.pointer.clone());
     let lmb_down = pointer.button_down(egui::PointerButton::Primary);
     let lmb_pressed = pointer.button_pressed(egui::PointerButton::Primary);
@@ -871,23 +998,18 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         .map(|(_, i)| i)
         .or(app.mesh_tool.hover_point)
         .and_then(|i| app.mesh_tool.cut_obj.clone().and_then(|id| app.mesh_tool.cut.get(i).cloned().map(|c| (id, c))));
-    let mut perp_locked = false;
     let mut hover = if point_hover.is_some() {
         None
     } else if let Some(d) = drag_pt.clone() {
         Some(d)
-    } else if perp_mode {
-        resp.hover_pos().and_then(|p| {
-            if let Some(c) = perp_cursor {
-                if let Some(hit) = cut_pick(app, idx, cv, rect, c, false, mid_down) {
-                    perp_locked = true;
-                    return Some(hit);
-                }
-            }
-            cut_pick(app, idx, cv, rect, p, false, mid_down)
-        }).or_else(|| {
-            mid_down.then(|| app.mesh_tool.mid_cut.as_ref().filter(|(v, _, _)| *v == idx).map(|(_, id, c)| (id.clone(), c.clone()))).flatten()
-        })
+    } else if loop_mode {
+        if let Some(hit) = &loop_at_cursor {
+            Some((hit.id.clone(), hit.pt.clone()))
+        } else {
+            resp.hover_pos().and_then(|p| cut_pick(app, idx, cv, rect, p, false, mid_down)).or_else(|| {
+                mid_down.then(|| app.mesh_tool.mid_cut.as_ref().filter(|(v, _, _)| *v == idx).map(|(_, id, c)| (id.clone(), c.clone()))).flatten()
+            })
+        }
     } else {
         resp.hover_pos().and_then(|p| cut_pick(app, idx, cv, rect, p, mods.shift, mid_down)).or_else(|| {
             mid_down.then(|| app.mesh_tool.mid_cut.as_ref().filter(|(v, _, _)| *v == idx).map(|(_, id, c)| (id.clone(), c.clone()))).flatten()
@@ -932,7 +1054,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
     }
     // Ctrl: the edge loop a click would insert (Ctrl+middle-click: through the edge's midpoint)
-    if ctrl && !perp_mode {
+    if ctrl && !loop_mode {
         let objs = meshes(app);
         let sampled = app.mesh_tool.mid_cut.as_ref().filter(|(v, _, _)| *v == idx).and_then(|(_, id, c)| c.edge.map(|(a, b, t)| (id.clone(), a, b, t)));
         let hovered = resp.hover_pos().and_then(|p| pick_edge(app, idx, cv, rect, p, &objs));
@@ -947,15 +1069,17 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
             draw_loops(painter, cv, rect, &ring_of(app, &h), &[t]);
         }
     }
-    if let Some((last, dirs)) = perp_guides {
-        let len = rect.width().max(rect.height()) * 2.0;
-        let guide = Color32::from_rgba_unmultiplied(180, 180, 180, 190);
-        for dir in dirs {
-            painter.line_segment([last - dir * len, last + dir * len], Stroke::new(1.0, guide));
+    if let Some(lp) = &loop_path {
+        let mut sc: Vec<Pos2> = lp.pts.iter().filter_map(|p| cv.project(*p, rect)).collect();
+        if lp.closed && sc.len() > 2 {
+            sc.push(sc[0]);
+        }
+        if sc.len() >= 2 {
+            painter.add(egui::Shape::dashed_line(&sc, Stroke::new(1.0, Color32::from_gray(225)), 4.0, 3.0));
         }
     }
     let mut pts: Vec<DVec3> = app.mesh_tool.cut.iter().map(|c| c.w).collect();
-    if let Some((_, h)) = hover.as_ref().filter(|_| !ctrl || perp_mode) {
+    if let Some((_, h)) = hover.as_ref().filter(|_| !ctrl || loop_mode) {
         pts.push(h.w);
     }
     // Shift snap presentation: the midpoint dot before dragging, the full step marks while
@@ -977,11 +1101,13 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
     }
     line(painter, cv, rect, &pts, false, YELLOW);
-    if perp_locked {
-        if let Some((_, h)) = &hover {
-            if let Some(last) = app.mesh_tool.cut.last() {
-                line(painter, cv, rect, &[last.w, h.w], false, GREEN);
+    if let (Some(lp), Some(hit)) = (&loop_path, &loop_at_cursor) {
+        if point_hover.is_none() {
+            let arc: Vec<Pos2> = loop_arc(lp, hit).iter().filter_map(|p| cv.project(*p, rect)).collect();
+            if arc.len() >= 2 {
+                painter.add(egui::Shape::dashed_line(&arc, Stroke::new(1.5, GREEN), 5.0, 3.0));
             }
+            painter.rect_filled(Rect::from_center_size(hit.pos, vec2(8.0, 8.0)), 0.0, GREEN);
         }
     }
     for c in &app.mesh_tool.cut {
@@ -1008,7 +1134,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     // MMB commit on release, at the last edge sampled while it was held
     if mid_released && app.mesh_tool.mid_cut.as_ref().is_some_and(|(v, _, _)| *v == idx) {
         if let Some((_, id, c)) = app.mesh_tool.mid_cut.take() {
-            if ctrl && !perp_mode {
+            if ctrl && !loop_mode {
                 if let Some((a, b, _)) = c.edge {
                     app.s.checkpoint("insert edge loop");
                     let mut p = Params::new();
@@ -1067,7 +1193,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         multi_cut_complete(app);
         return;
     };
-    if ctrl && !perp_mode {
+    if ctrl && !loop_mode {
         // Ctrl+click on an edge inserts an edge loop (Ctrl+Shift snaps it to Snap Step %)
         if let Some((a, b, t)) = c.edge {
             app.s.checkpoint("insert edge loop");
@@ -1613,7 +1739,7 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 ui.label("Snap Step %");
                 ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90));
             });
-            ui.label("Click edges / vertices to cut, Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click cuts an edge at its midpoint. Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift shows 90/180 degree guides and constrains the next point (Ctrl+middle-click: through the midpoint).");
+            ui.label("Click edges / vertices to cut, Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click cuts an edge at its midpoint. Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
         }
         Tool::QuadDraw => {
             ui.label("Click to place dots on the live surface, Shift+click fills the quad around the cursor, drag a dot or vertex to slide it, Ctrl+Shift+click deletes a dot. Enter selects the result.");
@@ -2207,66 +2333,78 @@ mod tests {
         assert_eq!(black_marks, 0, "Ctrl+Shift loop preview should not show black snap marks");
     }
 
+    /// Maya: with a cut in progress, Ctrl+Shift follows the loop-cut (edge-ring) path through
+    /// the last point and lets a click place the next point on that path, not insert a loop.
     #[test]
-    fn perp_protractor_projects_onto_nearest_line() {
-        let last = Pos2::new(100.0, 100.0);
-        let dirs = [egui::vec2(1.0, 0.0), egui::vec2(0.0, 1.0)];
-        let p = perp_target(last, dirs, Pos2::new(160.0, 103.0)).unwrap();
-        assert!((p.x - 160.0).abs() < 1e-4 && (p.y - 100.0).abs() < 1e-4, "{p:?}");
-        let p = perp_target(last, dirs, Pos2::new(103.0, 160.0)).unwrap();
-        assert!((p.x - 100.0).abs() < 1e-4 && (p.y - 160.0).abs() < 1e-4, "{p:?}");
-        assert!(perp_target(last, dirs, Pos2::new(150.0, 130.0)).is_none(), "off both lines");
-        assert!(perp_target(last, dirs, Pos2::new(102.0, 101.0)).is_none(), "too close to the last point");
-    }
-
-    /// Maya: once cut points exist, Ctrl+Shift constrains the next point to the 90/180-degree
-    /// protractor instead of inserting an edge loop.
-    #[test]
-    fn ctrl_shift_with_points_constrains_to_perpendicular_guide() {
+    fn ctrl_shift_with_a_cut_point_follows_the_loop_cut_path() {
         let ctx = egui::Context::default();
         let (mut app, cube, cv, rect) = cube_scene(&ctx);
         app.active_vp = 0;
         app.vps[0].rect = rect;
         app.vps[0].camera = "persp".into();
         app.set_tool(Tool::MultiCut);
-        let ((_, a1, b1), (_, a2, b2)) = two_visible_edges(&mut app, &cube, &cv, rect);
+        let ((_, a, b), _) = two_visible_edges(&mut app, &cube, &cv, rect);
         let w = world_verts(&app, &cube);
-        let mid = |a: u32, b: u32| CutPt { vertex: None, edge: Some((a, b, 0.5)), w: (w[a as usize] + w[b as usize]) * 0.5, face: None, anchor: None };
-        app.mesh_tool.cut = vec![mid(a1, b1), mid(a2, b2)];
+        let t = 0.35;
+        let cut = CutPt { vertex: None, edge: Some((a, b, t)), w: w[a as usize].lerp(w[b as usize], t), face: None, anchor: None };
+        app.mesh_tool.cut = vec![cut];
         app.mesh_tool.cut_obj = Some(cube.clone());
         app.mesh_tool.cut_vp = Some(0);
-        app.mesh_tool.cut_cams = vec![cv; 2];
+        app.mesh_tool.cut_cams = vec![cv];
         app.mesh_tool.cut_cam = Some(cv);
-        let (ql, dirs) = perp_guide(&app, &cv, rect).expect("protractor from two cut points");
-        let faces = app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len();
-        let mut target = None;
-        'search: for dir in dirs {
-            for sign in [1.0f32, -1.0] {
-                for dist in [40.0f32, 70.0, 100.0, 130.0, 160.0, 200.0, 240.0] {
-                    let c = ql + dir * (dist * sign);
-                    if !rect.contains(c) || app.mesh_tool.cut.iter().any(|p| cv.project(p.w, rect).is_some_and(|q| q.distance(c) < 16.0)) {
-                        continue;
-                    }
-                    if let Some((_, pt)) = cut_pick(&mut app, 0, &cv, rect, c, false, false) {
-                        if pt.vertex.is_none() {
-                            target = Some(c);
-                            break 'search;
-                        }
-                    }
-                }
+        let first = app.mesh_tool.cut[0].clone();
+        let lp = cut_loop(&mut app, &first).expect("loop path");
+        assert_eq!(lp.edges[lp.last], (a, b));
+        assert!(lp.pts.len() >= 4, "cube edge ring has at least four edges");
+        let last_screen = cv.project(lp.pts[lp.last], rect).unwrap();
+        let (target_idx, target_screen) = (0..lp.pts.len()).filter_map(|k| {
+            if k == lp.last {
+                return None;
             }
-        }
-        let target = target.expect("a mesh point along a protractor line");
-        let before = app.mesh_tool.cut.len();
+            let sp = cv.project(lp.pts[k], rect)?;
+            (rect.contains(sp) && sp.distance(last_screen) > 40.0).then_some((k, sp))
+        }).next().expect("another visible ring edge");
+        let faces = app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len();
         let both = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
-        click(&ctx, &mut app, &cv, rect, target, egui::PointerButton::Primary, both, 0.0);
-        assert!(app.mesh_tool.cut.len() > before, "Ctrl+Shift should place a constrained cut point");
+        click(&ctx, &mut app, &cv, rect, target_screen, egui::PointerButton::Primary, both, 0.0);
+        assert_eq!(app.mesh_tool.cut.len(), 2, "Ctrl+Shift should place a point on the loop path");
+        let (ea, eb, et) = app.mesh_tool.cut[1].edge.expect("edge point on the ring edge");
+        let (ta, tb) = lp.edges[target_idx];
+        assert_eq!((ea.min(eb), ea.max(eb)), (ta.min(tb), ta.max(tb)));
+        assert!((et - t).abs() < 1e-9, "ring points share the loop parameter: {et} vs {t}");
         assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len(), faces, "Ctrl+Shift must not insert an edge loop once points exist");
-        let qn = cv.project(app.mesh_tool.cut.last().unwrap().w, rect).unwrap();
-        let d = qn - ql;
-        let axis = dirs[0];
-        let cross = (d.x * axis.y - d.y * axis.x).abs() / d.length().max(1e-6);
-        assert!(cross < 0.05 || cross > 0.995, "new point is off the 90/180 protractor: cross={cross}, d={d:?}");
+    }
+
+    #[test]
+    fn loop_path_face_target_is_inside_the_crossed_face() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let ((_, a, b), _) = two_visible_edges(&mut app, &cube, &cv, rect);
+        let w = world_verts(&app, &cube);
+        let cut = CutPt { vertex: None, edge: Some((a, b, 0.4)), w: w[a as usize].lerp(w[b as usize], 0.4), face: None, anchor: None };
+        app.mesh_tool.cut = vec![cut];
+        app.mesh_tool.cut_obj = Some(cube.clone());
+        app.mesh_tool.cut_vp = Some(0);
+        app.mesh_tool.cut_cams = vec![cv];
+        app.mesh_tool.cut_cam = Some(cv);
+        let first = app.mesh_tool.cut[0].clone();
+        let lp = cut_loop(&mut app, &first).expect("loop path");
+        let n = lp.pts.len();
+        let seg = (0..lp.seg_faces.len()).find(|&i| {
+            lp.seg_faces[i].is_some()
+                && cv.project(lp.pts[i], rect).is_some()
+                && cv.project(lp.pts[(i + 1) % n], rect).is_some()
+        }).expect("a crossed face");
+        let sa = cv.project(lp.pts[seg], rect).unwrap();
+        let sb = cv.project(lp.pts[(seg + 1) % n], rect).unwrap();
+        let hit = loop_hit(&mut app, &cv, rect, sa.lerp(sb, 0.5), &lp).expect("face target along the path");
+        assert_eq!(hit.pt.face.map(|(f, _)| f), lp.seg_faces[seg]);
+        assert!(hit.pt.anchor.is_some());
+        assert!((hit.pos_idx - (seg as f64 + 0.5)).abs() < 1e-6);
     }
 
     /// Undo after a committed cut must restore the mesh and drop the stale cut preview.
