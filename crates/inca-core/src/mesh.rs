@@ -3934,73 +3934,82 @@ fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
     }
     let mut i = 0;
     while i < nodes.len() {
-        let fi = match nodes[i] {
-            Node::Face(fi, _) => fi,
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        let start = i;
-        let mut end = i + 1;
-        while end < nodes.len() && matches!(nodes[end], Node::Face(f, _) if f == fi) {
-            end += 1;
-        }
-        let prev = if start > 0 {
-            match nodes[start - 1] {
-                Node::Boundary(v) => Some(v),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let next = nodes.get(end).and_then(|n| match n {
-            Node::Boundary(v) => Some(*v),
-            _ => None,
-        });
-        if let (Some(a), Some(b)) = (prev, next) {
-            if fi < m.f.len() && a != b {
-                let face = m.f[fi].clone();
-                if let (Some(ia), Some(ib)) = (face.iter().position(|&v| v == a), face.iter().position(|&v| v == b)) {
-                    if ia != ib {
-                        let n = face.len();
-                        let walk = |s: usize, e: usize| {
-                            let mut out = vec![s];
-                            let mut j = s;
-                            while j != e {
-                                j = (j + 1) % n;
-                                out.push(j);
-                            }
-                            out
-                        };
-                        let path: Vec<u32> = (start..end)
-                            .map(|k| match nodes[k] {
-                                Node::Face(_, p) => {
-                                    m.v.push(p);
-                                    (m.v.len() - 1) as u32
-                                }
-                                _ => unreachable!(),
-                            })
-                            .collect();
-                        let c1 = walk(ia, ib);
-                        let c2 = walk(ib, ia);
-                        let mut f1: Vec<u32> = c1.iter().map(|&k| face[k]).collect();
-                        f1.extend(path.iter().rev().copied());
-                        let mut f2: Vec<u32> = c2.iter().map(|&k| face[k]).collect();
-                        f2.extend(path.iter().copied());
-                        let mat = m.face_mat(fi).cloned();
-                        m.f[fi] = f1;
-                        if let Some(all) = &mut m.uv {
-                            if fi < all.len() {
-                                all[fi] = None;
-                            }
+        match nodes[i] {
+            Node::Boundary(a) => {
+                // Two boundary points with no interior face point between them: a straight cut
+                // across their shared face (the face point runs handle the bent segments).
+                if let Some(Node::Boundary(b)) = nodes.get(i + 1).copied() {
+                    if a != b {
+                        if let Some(fi) = (0..m.f.len()).find(|&fi| m.f[fi].contains(&a) && m.f[fi].contains(&b)) {
+                            split_face(&mut m, fi, a, b);
                         }
-                        m.add_face(f2, None, mat);
                     }
                 }
+                i += 1;
+            }
+            Node::Face(fi, _) => {
+                let start = i;
+                let mut end = i + 1;
+                while end < nodes.len() && matches!(nodes[end], Node::Face(f, _) if f == fi) {
+                    end += 1;
+                }
+                let prev = if start > 0 {
+                    match nodes[start - 1] {
+                        Node::Boundary(v) => Some(v),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let next = nodes.get(end).and_then(|n| match n {
+                    Node::Boundary(v) => Some(*v),
+                    _ => None,
+                });
+                if let (Some(a), Some(b)) = (prev, next) {
+                    if fi < m.f.len() && a != b {
+                        let face = m.f[fi].clone();
+                        if let (Some(ia), Some(ib)) = (face.iter().position(|&v| v == a), face.iter().position(|&v| v == b)) {
+                            if ia != ib {
+                                let n = face.len();
+                                let walk = |s: usize, e: usize| {
+                                    let mut out = vec![s];
+                                    let mut j = s;
+                                    while j != e {
+                                        j = (j + 1) % n;
+                                        out.push(j);
+                                    }
+                                    out
+                                };
+                                let path: Vec<u32> = (start..end)
+                                    .map(|k| match nodes[k] {
+                                        Node::Face(_, p) => {
+                                            m.v.push(p);
+                                            (m.v.len() - 1) as u32
+                                        }
+                                        _ => unreachable!(),
+                                    })
+                                    .collect();
+                                let c1 = walk(ia, ib);
+                                let c2 = walk(ib, ia);
+                                let mut f1: Vec<u32> = c1.iter().map(|&k| face[k]).collect();
+                                f1.extend(path.iter().rev().copied());
+                                let mut f2: Vec<u32> = c2.iter().map(|&k| face[k]).collect();
+                                f2.extend(path.iter().copied());
+                                let mat = m.face_mat(fi).cloned();
+                                m.f[fi] = f1;
+                                if let Some(all) = &mut m.uv {
+                                    if fi < all.len() {
+                                        all[fi] = None;
+                                    }
+                                }
+                                m.add_face(f2, None, mat);
+                            }
+                        }
+                    }
+                }
+                i = end;
             }
         }
-        i = end;
     }
     OpOut { mesh: m, ..Default::default() }
 }
@@ -4606,6 +4615,27 @@ mod chamfer_split_tests {
         let newv = (r.mesh.v.len() - 1) as u32;
         assert!(r.mesh.f[0].contains(&newv));
         assert!(r.mesh.boundary_loops().is_empty(), "the mesh stays closed");
+    }
+
+    #[test]
+    fn face_point_run_and_boundary_run_both_split() {
+        let pm = cube();
+        let f = pm.f[0].clone();
+        let p = f.iter().map(|&v| pm.v[v as usize]).sum::<DVec3>() * 0.25;
+        let r = op_split(
+            &pm,
+            &[
+                SplitPoint::Vertex(f[0]),
+                SplitPoint::Face(0, p),
+                SplitPoint::Edge(f[1], f[2], 0.5),
+                SplitPoint::Edge(f[2], f[3], 0.5),
+            ],
+        );
+        assert_eq!(r.mesh.f.len(), pm.f.len() + 2, "the face-point run and the edge-to-edge run must both split");
+        assert_eq!(r.mesh.v.len(), pm.v.len() + 3, "one interior point and two edge points");
+        assert!(r.mesh.boundary_loops().is_empty(), "the mesh stays closed");
+        let topo = r.mesh.topo();
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2), "the mesh stays manifold");
     }
 }
 

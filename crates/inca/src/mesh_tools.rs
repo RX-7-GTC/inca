@@ -744,7 +744,14 @@ fn surface_mids(pm: &PolyMesh, topo: &Topo, wm: DMat4, cv: &CamView, rect: Rect,
     if dir.length() < 1.0 {
         return Some(vec![]);
     }
-    let mut f = cut_start_face(pm, topo, wm, cv, rect, start, q0, q1)?;
+    let end_face = end.face.map(|(f, _)| f);
+    let mut f = match start.face {
+        Some((fi, _)) if fi < pm.f.len() => fi,
+        _ => cut_start_face(pm, topo, wm, cv, rect, start, q0, q1)?,
+    };
+    if Some(f) == end_face {
+        return Some(vec![]);
+    }
     let end_edge = end.edge.map(|(a, b, _)| (a.min(b), a.max(b)));
     let end_vertex = end.vertex;
     let mut mids = vec![];
@@ -785,11 +792,16 @@ fn surface_mids(pm: &PolyMesh, topo: &Topo, wm: DMat4, cv: &CamView, rect: Rect,
         }
         if a == b {
             // vertex crossing: step into the adjacent face without inserting an edge point
-            let Some(next) = topo.vert_faces.get(a as usize).and_then(|fs| fs.iter().copied().find(|&nf| nf != f)) else {
+            let Some(next) = topo.vert_faces.get(a as usize).and_then(|fs| {
+                fs.iter().copied().find(|&nf| Some(nf) == end_face).or_else(|| fs.iter().copied().find(|&nf| nf != f))
+            }) else {
                 break;
             };
             f = next;
             entry = t;
+            if Some(f) == end_face {
+                break;
+            }
             continue;
         }
         let ray = cv.ray(q0 + dir * t, rect);
@@ -802,6 +814,9 @@ fn surface_mids(pm: &PolyMesh, topo: &Topo, wm: DMat4, cv: &CamView, rect: Rect,
         let Some(&next) = topo.edge_faces[e].iter().find(|&&nf| nf != f) else { break };
         f = next;
         entry = t;
+        if Some(f) == end_face {
+            break;
+        }
     }
     Some(mids)
 }
@@ -813,11 +828,13 @@ fn expanded_cut(app: &mut IncaApp, id: &str, pts: &[CutPt], cams: &[CamView], cv
     let Some(pm) = app.s.node(id).and_then(|n| n.mesh()).map(|m| &m.mesh) else { return vec![] };
     // A stale point (for example after undo restored an older topology) must never index the mesh.
     let vlen = pm.v.len();
+    let flen = pm.f.len();
     let pts: Vec<CutPt> = pts
         .iter()
-        .filter(|c| match (c.vertex, c.edge) {
-            (Some(v), _) => (v as usize) < vlen,
-            (_, Some((a, b, t))) => (a as usize) < vlen && (b as usize) < vlen && a != b && t.is_finite(),
+        .filter(|c| match (c.vertex, c.edge, c.face) {
+            (Some(v), _, _) => (v as usize) < vlen,
+            (_, Some((a, b, t)), _) => (a as usize) < vlen && (b as usize) < vlen && a != b && t.is_finite(),
+            (_, _, Some((fi, p))) => fi < flen && p.is_finite(),
             _ => false,
         })
         .cloned()
@@ -846,6 +863,10 @@ fn expanded_cut(app: &mut IncaApp, id: &str, pts: &[CutPt], cams: &[CamView], cv
 }
 
 pub fn multi_cut_complete(app: &mut IncaApp) {
+    if app.mesh_tool.cut.last().is_some_and(|c| c.face.is_some()) {
+        app.error("You must end your cut line on a vertex or an edge.");
+        return;
+    }
     app.mesh_tool.mid_cut = None;
     app.mesh_tool.cut_drag = None;
     let pts = std::mem::take(&mut app.mesh_tool.cut);
@@ -855,18 +876,13 @@ pub fn multi_cut_complete(app: &mut IncaApp) {
     let cams = std::mem::take(&mut app.mesh_tool.cut_cams);
     let Some(id) = obj.filter(|_| !pts.is_empty()) else { return };
     app.s.checkpoint("multi-cut");
-    let has_face = pts.iter().any(|c| c.face.is_some());
-    let points = if has_face {
-        pts.iter().filter_map(split_point).collect()
-    } else {
-        match vp.filter(|i| *i < app.vps.len()) {
-            Some(i) => {
-                let vpv = app.vps[i].clone();
-                let cv = cam.unwrap_or_else(|| viewport::cam_view(&app.s, &vpv.camera, [vpv.rect.width(), vpv.rect.height()]));
-                expanded_cut(app, &id, &pts, &cams, &cv, &vpv)
-            }
-            None => pts.iter().filter_map(split_point).collect(),
+    let points = match vp.filter(|i| *i < app.vps.len()) {
+        Some(i) => {
+            let vpv = app.vps[i].clone();
+            let cv = cam.unwrap_or_else(|| viewport::cam_view(&app.s, &vpv.camera, [vpv.rect.width(), vpv.rect.height()]));
+            expanded_cut(app, &id, &pts, &cams, &cv, &vpv)
         }
+        None => pts.iter().filter_map(split_point).collect(),
     };
     let vlen = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.v.len()).unwrap_or(0);
     let flen = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.f.len()).unwrap_or(0);
@@ -1030,14 +1046,18 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     if point_hover.is_none() {
         if let Some((id, c)) = &hover {
             if let Some(anchor) = c.anchor {
-                let w = world_verts_of(&app.s, id);
-                if let Some(a) = w.get(anchor as usize).copied() {
-                    line(painter, cv, rect, &[a, c.w], false, ORANGE);
-                    if let Some(q) = cv.project(a, rect) {
-                        painter.rect_filled(Rect::from_center_size(q, vec2(7.0, 7.0)), 0.0, Color32::from_rgb(255, 225, 74));
+                // Only the start of a cut gets the anchored closest vertex (Maya adds it so a cut
+                // can begin on a face); later face points are single interior points.
+                if app.mesh_tool.cut.is_empty() {
+                    let w = world_verts_of(&app.s, id);
+                    if let Some(a) = w.get(anchor as usize).copied() {
+                        line(painter, cv, rect, &[a, c.w], false, ORANGE);
+                        if let Some(q) = cv.project(a, rect) {
+                            painter.rect_filled(Rect::from_center_size(q, vec2(7.0, 7.0)), 0.0, Color32::from_rgb(255, 225, 74));
+                        }
                     }
                 }
-                // Maya's face ghost point is light grey, with the yellow anchored vertex beside it.
+                // Maya's face ghost point is light grey, with the yellow anchored vertex when starting.
                 if let Some(q) = cv.project(c.w, rect) {
                     painter.rect_filled(Rect::from_center_size(q, vec2(6.0, 6.0)), 0.0, Color32::from_gray(205));
                 }
@@ -1213,14 +1233,14 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     }
     app.mesh_tool.cut_obj = Some(id.clone());
     app.mesh_tool.cut_cam = Some(*cv);
-    if c.face.is_some() {
+    // Maya: a cut must start on a vertex/edge, so starting on a face also selects its closest
+    // vertex as the first cut point. Face clicks later in the cut add just the interior point.
+    if c.face.is_some() && app.mesh_tool.cut.is_empty() {
         if let Some(anchor) = c.anchor {
-            if app.mesh_tool.cut.last().is_none_or(|l| l.vertex != Some(anchor)) {
-                let w = world_verts_of(&app.s, &id);
-                if let Some(a) = w.get(anchor as usize).copied() {
-                    app.mesh_tool.cut.push(CutPt { vertex: Some(anchor), edge: None, w: a, face: None, anchor: None });
-                    app.mesh_tool.cut_cams.push(*cv);
-                }
+            let w = world_verts_of(&app.s, &id);
+            if let Some(a) = w.get(anchor as usize).copied() {
+                app.mesh_tool.cut.push(CutPt { vertex: Some(anchor), edge: None, w: a, face: None, anchor: None });
+                app.mesh_tool.cut_cams.push(*cv);
             }
         }
     }
@@ -1739,7 +1759,7 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 ui.label("Snap Step %");
                 ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90));
             });
-            ui.label("Click edges / vertices to cut, Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click cuts an edge at its midpoint. Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
+            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click cuts an edge at its midpoint. Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
         }
         Tool::QuadDraw => {
             ui.label("Click to place dots on the live surface, Shift+click fills the quad around the cursor, drag a dot or vertex to slide it, Ctrl+Shift+click deletes a dot. Enter selects the result.");
@@ -2373,6 +2393,48 @@ mod tests {
         assert_eq!((ea.min(eb), ea.max(eb)), (ta.min(tb), ta.max(tb)));
         assert!((et - t).abs() < 1e-9, "ring points share the loop parameter: {et} vs {t}");
         assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len(), faces, "Ctrl+Shift must not insert an edge loop once points exist");
+        // Committing the cut must split the faces between the two ring edges, not leave
+        // disconnected vertices behind.
+        let edges_before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.topo().edges.len();
+        crate::mesh_tools::multi_cut_complete(&mut app);
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert!(after.f.len() > faces, "committing the loop-path cut did not split faces: {} -> {}", faces, after.f.len());
+        assert!(after.topo().edges.len() > edges_before, "committing left only vertices without edges");
+    }
+
+    #[test]
+    fn loop_path_cut_splits_every_crossed_face() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let ((_, a, b), _) = two_visible_edges(&mut app, &cube, &cv, rect);
+        let w = world_verts(&app, &cube);
+        let cut = CutPt { vertex: None, edge: Some((a, b, 0.35)), w: w[a as usize].lerp(w[b as usize], 0.35), face: None, anchor: None };
+        app.mesh_tool.cut = vec![cut.clone()];
+        app.mesh_tool.cut_obj = Some(cube.clone());
+        app.mesh_tool.cut_vp = Some(0);
+        app.mesh_tool.cut_cams = vec![cv];
+        app.mesh_tool.cut_cam = Some(cv);
+        let lp = cut_loop(&mut app, &cut).expect("loop path");
+        let last_screen = cv.project(lp.pts[lp.last], rect).unwrap();
+        let candidates: Vec<(usize, Pos2)> = (0..lp.pts.len()).filter_map(|k| {
+            if k == lp.last { return None; }
+            let sp = cv.project(lp.pts[k], rect)?;
+            (rect.contains(sp) && sp.distance(last_screen) > 40.0).then_some((k, sp))
+        }).collect();
+        let (_, target_screen) = candidates.last().copied().expect("far ring edge");
+        let both = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
+        click(&ctx, &mut app, &cv, rect, target_screen, egui::PointerButton::Primary, both, 0.0);
+        assert_eq!(app.mesh_tool.cut.len(), 2);
+        let faces_before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len();
+        let edges_before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.topo().edges.len();
+        crate::mesh_tools::multi_cut_complete(&mut app);
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert!(after.f.len() > faces_before, "faces {} -> {}", faces_before, after.f.len());
+        assert!(after.topo().edges.len() > edges_before, "edges {} -> {}", edges_before, after.topo().edges.len());
     }
 
     #[test]
@@ -2485,6 +2547,77 @@ mod tests {
         assert_eq!(app.mesh_tool.cut.len(), 2, "a face click adds the anchor vertex and the face point");
         assert!(app.mesh_tool.cut[1].face.is_some());
         assert_eq!(app.mesh_tool.cut[0].vertex, app.mesh_tool.cut[1].anchor);
+    }
+
+    /// Maya refuses to complete a cut whose last point is inside a face.
+    #[test]
+    fn cut_cannot_end_on_a_face() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let (p, _) = point_on_face(&mut app, &cube, &cv, rect);
+        click(&ctx, &mut app, &cv, rect, p, egui::PointerButton::Primary, egui::Modifiers::NONE, 0.0);
+        assert_eq!(app.mesh_tool.cut.len(), 2, "starting on a face picks the closest vertex too");
+        assert!(app.mesh_tool.cut[1].face.is_some());
+        click(&ctx, &mut app, &cv, rect, p, egui::PointerButton::Secondary, egui::Modifiers::NONE, 1.0);
+        assert_eq!(app.last_result, "// Error: You must end your cut line on a vertex or an edge.");
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert_eq!(after.v.len(), before.v.len(), "a rejected cut must not add vertices");
+        assert_eq!(after.f.len(), before.f.len(), "a rejected cut must not split faces");
+        assert_eq!(after.topo().edges.len(), before.topo().edges.len());
+        assert_eq!(app.mesh_tool.cut.len(), 2, "the cut stays pending so it can be finished on an edge or vertex");
+    }
+
+    /// A face point in the middle of a cut (and a cut started on a face) must split every
+    /// crossed face and join the points with edges, not leave stray vertices and gaps.
+    #[test]
+    fn face_points_in_a_cut_connect_all_crossed_faces() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let ((p1, _, _), (p2, _, _)) = two_visible_edges(&mut app, &cube, &cv, rect);
+        let (pf, _) = point_on_face(&mut app, &cube, &cv, rect);
+
+        // Start on an edge, put one point inside a face, finish on another edge.
+        click(&ctx, &mut app, &cv, rect, p1, egui::PointerButton::Primary, egui::Modifiers::NONE, 0.0);
+        assert_eq!(app.mesh_tool.cut.len(), 1);
+        click(&ctx, &mut app, &cv, rect, pf, egui::PointerButton::Primary, egui::Modifiers::NONE, 1.0);
+        assert_eq!(app.mesh_tool.cut.len(), 2, "a face point mid-cut adds one point, not an anchor vertex");
+        assert!(app.mesh_tool.cut[1].face.is_some() && app.mesh_tool.cut[1].vertex.is_none());
+        click(&ctx, &mut app, &cv, rect, p2, egui::PointerButton::Primary, egui::Modifiers::NONE, 2.0);
+        assert_eq!(app.mesh_tool.cut.len(), 3);
+        click(&ctx, &mut app, &cv, rect, pf, egui::PointerButton::Secondary, egui::Modifiers::NONE, 3.0);
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let topo = after.topo();
+        assert!(after.f.len() > before.f.len(), "cut did not split faces: {} -> {}", before.f.len(), after.f.len());
+        assert!(topo.edges.len() > before.topo().edges.len(), "cut left edges unconnected");
+        assert!(after.boundary_loops().is_empty(), "cut left gaps instead of connecting the edges");
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2), "cut left open/non-manifold edges");
+        assert_eq!(after.v.len() as i64 - topo.edges.len() as i64 + after.f.len() as i64, 2, "the cut mesh must stay closed and manifold");
+
+        // Starting on a face selects the closest vertex and still completes on an edge.
+        app.action("undo");
+        let after_undo = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert_eq!(after_undo.f.len(), before.f.len(), "undo should restore the pre-cut mesh");
+        click(&ctx, &mut app, &cv, rect, pf, egui::PointerButton::Primary, egui::Modifiers::NONE, 4.0);
+        assert_eq!(app.mesh_tool.cut.len(), 2, "starting on a face adds closest vertex + face point");
+        click(&ctx, &mut app, &cv, rect, p1, egui::PointerButton::Primary, egui::Modifiers::NONE, 5.0);
+        assert_eq!(app.mesh_tool.cut.len(), 3);
+        click(&ctx, &mut app, &cv, rect, pf, egui::PointerButton::Secondary, egui::Modifiers::NONE, 6.0);
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let topo = after.topo();
+        assert!(after.f.len() > before.f.len(), "face-started cut did not split faces");
+        assert!(after.boundary_loops().is_empty(), "face-started cut left gaps");
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2), "face-started cut left open edges");
+        assert_eq!(after.v.len() as i64 - topo.edges.len() as i64 + after.f.len() as i64, 2);
     }
 
     /// A face point between two face vertices splits that face into two n-gons.
