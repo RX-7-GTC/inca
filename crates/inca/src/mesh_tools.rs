@@ -407,7 +407,11 @@ struct CutLoop {
     pts: Vec<DVec3>,
     /// Face crossed between ring edge i and the next ring edge.
     seg_faces: Vec<Option<usize>>,
-    last: usize,
+    /// Current point on the path as a fractional ring-edge index: an integer on an edge,
+    /// fractional inside the face crossed between two ring edges.
+    at: f64,
+    /// World position of the current point (the face point itself when clicked inside a face).
+    at_w: DVec3,
     t: f64,
     closed: bool,
 }
@@ -423,8 +427,15 @@ struct LoopHit {
 }
 
 fn cut_loop(app: &mut IncaApp, last: &CutPt) -> Option<CutLoop> {
-    let (a, b, t) = last.edge?;
     let id = app.mesh_tool.cut_obj.clone()?;
+    // The path comes from the most recent edge point. A face point placed while Ctrl+Shift is
+    // held lies on that same path, so the guide keeps working through it.
+    let (a, b, t_in) = if let Some(edge) = last.edge {
+        edge
+    } else {
+        last.face?;
+        app.mesh_tool.cut.iter().rev().find_map(|c| c.edge)?
+    };
     let wm = app.s.world_matrix(&id);
     let w: Vec<DVec3> = app.s.node(&id)?.mesh()?.mesh.v.iter().map(|p| wm.transform_point3(*p)).collect();
     let topo = app.mesh_cache.topo(&app.s, &id)?;
@@ -438,9 +449,9 @@ fn cut_loop(app: &mut IncaApp, last: &CutPt) -> Option<CutLoop> {
         let f1 = topo.edge(ring[n - 1].0, ring[n - 1].1).map(|e| topo.edge_faces[e].clone()).unwrap_or_default();
         f0.iter().any(|f| f1.contains(f))
     };
-    let last = ring.iter().position(|&e| e == (a, b)).or_else(|| ring.iter().position(|&e| e == (b, a)))?;
-    let t = if ring[last] == (a, b) { t } else { 1.0 - t };
-    let pts = ring.iter().map(|&(ea, eb)| w[ea as usize].lerp(w[eb as usize], t)).collect();
+    let seed = ring.iter().position(|&e| e == (a, b)).or_else(|| ring.iter().position(|&e| e == (b, a)))?;
+    let t = if ring[seed] == (a, b) { t_in } else { 1.0 - t_in };
+    let pts: Vec<DVec3> = ring.iter().map(|&(ea, eb)| w[ea as usize].lerp(w[eb as usize], t)).collect();
     let seg_count = if closed { n } else { n - 1 };
     let mut seg_faces = Vec::with_capacity(seg_count);
     for i in 0..seg_count {
@@ -452,7 +463,30 @@ fn cut_loop(app: &mut IncaApp, last: &CutPt) -> Option<CutLoop> {
         };
         seg_faces.push(face);
     }
-    Some(CutLoop { id, edges: ring, pts, seg_faces, last, t, closed })
+    let (at, at_w) = if last.edge.is_some() {
+        (seed as f64, pts[seed])
+    } else {
+        // Locate an interior face point on the straight spans crossing each face.
+        let mut best: Option<(f64, f64)> = None;
+        for i in 0..seg_count {
+            let p0 = pts[i];
+            let p1 = pts[(i + 1) % n];
+            let v = p1 - p0;
+            let len2 = v.dot(v);
+            let s = if len2 > 1e-18 { ((last.w - p0).dot(v) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            let d = (last.w - (p0 + v * s)).length();
+            if best.is_none_or(|b| d < b.0) {
+                best = Some((d, i as f64 + s));
+            }
+        }
+        let (d, pos) = best?;
+        let scale = pts.iter().map(|p| (*p - pts[0]).length()).fold(0.0f64, f64::max).max(1e-9);
+        if d > scale * 1e-5 {
+            return None;
+        }
+        (pos, last.w)
+    };
+    Some(CutLoop { id, edges: ring, pts, seg_faces, at, at_w, t, closed })
 }
 
 fn loop_hit(app: &mut IncaApp, cv: &CamView, rect: Rect, cursor: Pos2, lp: &CutLoop) -> Option<LoopHit> {
@@ -532,8 +566,8 @@ fn loop_hit(app: &mut IncaApp, cv: &CamView, rect: Rect, cursor: Pos2, lp: &CutL
 fn loop_arc(lp: &CutLoop, hit: &LoopHit) -> Vec<DVec3> {
     let n = lp.pts.len();
     let nf = n as f64;
-    let mut out = vec![lp.pts[lp.last]];
-    let mut delta = hit.pos_idx - lp.last as f64;
+    let mut out = vec![lp.at_w];
+    let mut delta = hit.pos_idx - lp.at;
     if lp.closed {
         if delta > nf / 2.0 {
             delta -= nf;
@@ -541,16 +575,17 @@ fn loop_arc(lp: &CutLoop, hit: &LoopHit) -> Vec<DVec3> {
             delta += nf;
         }
     }
+    let target = lp.at + delta;
     if delta > 0.0 {
-        let last_int = hit.pos_idx.floor() as i64;
-        let mut k = lp.last as i64 + 1;
+        let last_int = target.floor() as i64;
+        let mut k = lp.at.floor() as i64 + 1;
         while k <= last_int {
             out.push(lp.pts[k.rem_euclid(n as i64) as usize]);
             k += 1;
         }
     } else if delta < 0.0 {
-        let first_int = hit.pos_idx.ceil() as i64;
-        let mut k = lp.last as i64 - 1;
+        let first_int = target.ceil() as i64;
+        let mut k = lp.at.ceil() as i64 - 1;
         while k >= first_int {
             out.push(lp.pts[k.rem_euclid(n as i64) as usize]);
             k -= 1;
@@ -2374,11 +2409,12 @@ mod tests {
         app.mesh_tool.cut_cam = Some(cv);
         let first = app.mesh_tool.cut[0].clone();
         let lp = cut_loop(&mut app, &first).expect("loop path");
-        assert_eq!(lp.edges[lp.last], (a, b));
+        let start_idx = lp.at.round() as usize;
+        assert_eq!(lp.edges[start_idx], (a, b));
         assert!(lp.pts.len() >= 4, "cube edge ring has at least four edges");
-        let last_screen = cv.project(lp.pts[lp.last], rect).unwrap();
+        let last_screen = cv.project(lp.pts[start_idx], rect).unwrap();
         let (target_idx, target_screen) = (0..lp.pts.len()).filter_map(|k| {
-            if k == lp.last {
+            if k == start_idx {
                 return None;
             }
             let sp = cv.project(lp.pts[k], rect)?;
@@ -2419,9 +2455,10 @@ mod tests {
         app.mesh_tool.cut_cams = vec![cv];
         app.mesh_tool.cut_cam = Some(cv);
         let lp = cut_loop(&mut app, &cut).expect("loop path");
-        let last_screen = cv.project(lp.pts[lp.last], rect).unwrap();
+        let start_idx = lp.at.round() as usize;
+        let last_screen = cv.project(lp.pts[start_idx], rect).unwrap();
         let candidates: Vec<(usize, Pos2)> = (0..lp.pts.len()).filter_map(|k| {
-            if k == lp.last { return None; }
+            if k == start_idx { return None; }
             let sp = cv.project(lp.pts[k], rect)?;
             (rect.contains(sp) && sp.distance(last_screen) > 40.0).then_some((k, sp))
         }).collect();
@@ -2467,6 +2504,65 @@ mod tests {
         assert_eq!(hit.pt.face.map(|(f, _)| f), lp.seg_faces[seg]);
         assert!(hit.pt.anchor.is_some());
         assert!((hit.pos_idx - (seg as f64 + 0.5)).abs() < 1e-6);
+    }
+
+    /// Clicking a face point on the Ctrl+Shift loop path must not stop the guide: pressing
+    /// Ctrl+Shift again keeps the same path and accepts another point along it.
+    #[test]
+    fn ctrl_shift_loop_continues_after_a_face_point() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let ((_, a, b), _) = two_visible_edges(&mut app, &cube, &cv, rect);
+        let w = world_verts(&app, &cube);
+        let t = 0.4;
+        let cut = CutPt { vertex: None, edge: Some((a, b, t)), w: w[a as usize].lerp(w[b as usize], t), face: None, anchor: None };
+        app.mesh_tool.cut = vec![cut];
+        app.mesh_tool.cut_obj = Some(cube.clone());
+        app.mesh_tool.cut_vp = Some(0);
+        app.mesh_tool.cut_cams = vec![cv];
+        app.mesh_tool.cut_cam = Some(cv);
+        let first = app.mesh_tool.cut[0].clone();
+        let lp = cut_loop(&mut app, &first).expect("loop path");
+        let n = lp.pts.len();
+        let (seg, face_screen) = (0..lp.seg_faces.len()).find_map(|i| {
+            let face = lp.seg_faces[i]?;
+            let sa = cv.project(lp.pts[i], rect)?;
+            let sb = cv.project(lp.pts[(i + 1) % n], rect)?;
+            let mid = sa.lerp(sb, 0.5);
+            if !rect.contains(mid) || sa.distance(sb) < 40.0 {
+                return None;
+            }
+            let hit = loop_hit(&mut app, &cv, rect, mid, &lp)?;
+            (hit.pt.face.is_some_and(|(f, _)| f == face)).then_some((i, mid))
+        }).expect("a visible crossed face on the loop path");
+        let both = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
+        click(&ctx, &mut app, &cv, rect, face_screen, egui::PointerButton::Primary, both, 0.0);
+        assert_eq!(app.mesh_tool.cut.len(), 2, "clicking the face target adds one interior point");
+        let second = app.mesh_tool.cut[1].clone();
+        assert!(second.face.is_some(), "the loop path target inside a face should be a face point");
+        let lp2 = cut_loop(&mut app, &second).expect("Ctrl+Shift guide must keep working after a face point");
+        assert!((lp2.at - (seg as f64 + 0.5)).abs() < 1e-4, "current path position {} vs {}", lp2.at, seg as f64 + 0.5);
+        assert!(lp2.at_w.distance(second.w) < 1e-12, "the guide must continue from the placed face point");
+        let (target_idx, target_screen) = (0..lp2.pts.len()).filter_map(|k| {
+            let sp = cv.project(lp2.pts[k], rect)?;
+            (rect.contains(sp) && sp.distance(face_screen) > 40.0).then_some((k, sp))
+        }).next().expect("another visible ring edge");
+        let hit = loop_hit(&mut app, &cv, rect, target_screen, &lp2).expect("target on the continued path");
+        assert!(hit.pt.edge.is_some(), "a ring edge target should stay an edge point");
+        let arc = loop_arc(&lp2, &hit);
+        assert!(arc.len() >= 2);
+        assert!(arc[0].distance(second.w) < 1e-12, "green preview must start at the face point");
+        assert!(arc.last().unwrap().distance(hit.pt.w) < 1e-9);
+        click(&ctx, &mut app, &cv, rect, target_screen, egui::PointerButton::Primary, both, 1.0);
+        assert_eq!(app.mesh_tool.cut.len(), 3, "the continued guide should place another point");
+        let (ea, eb, et) = app.mesh_tool.cut[2].edge.expect("edge point on the ring edge");
+        let (ta, tb) = lp2.edges[target_idx];
+        assert_eq!((ea.min(eb), ea.max(eb)), (ta.min(tb), ta.max(tb)));
+        assert!((et - t).abs() < 1e-9, "continued ring points share the loop parameter: {et} vs {t}");
     }
 
     /// Undo after a committed cut must restore the mesh and drop the stale cut preview.
