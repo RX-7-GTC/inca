@@ -398,6 +398,44 @@ fn snap_fraction(t: f64, step: u32) -> f64 {
     (k as f64 * step as f64 / 100.0).clamp(0.001, 0.999)
 }
 
+/// Maya's Ctrl+Shift protractor: two screen-space lines through the last cut point, parallel
+/// and perpendicular to the previous segment. `None` until two cut points exist.
+fn perp_guide(app: &IncaApp, cv: &CamView, rect: Rect) -> Option<(Pos2, [egui::Vec2; 2])> {
+    let n = app.mesh_tool.cut.len();
+    if n < 2 {
+        return None;
+    }
+    let last = cv.project(app.mesh_tool.cut[n - 1].w, rect)?;
+    let prev = cv.project(app.mesh_tool.cut[n - 2].w, rect)?;
+    let v = last - prev;
+    if v.length_sq() < 1.0 {
+        return None;
+    }
+    let axis = v.normalized();
+    Some((last, [axis, axis.rot90()]))
+}
+
+/// Project the cursor onto the nearest protractor line when it is close enough to one.
+fn perp_target(last: Pos2, dirs: [egui::Vec2; 2], p: Pos2) -> Option<Pos2> {
+    let d = p - last;
+    if d.length() < 4.0 {
+        return None;
+    }
+    let mut best: Option<(f32, f32, egui::Vec2)> = None;
+    for dir in dirs {
+        let proj = d.dot(dir);
+        let off = (d.x * dir.y - d.y * dir.x).abs();
+        if best.is_none_or(|b| off < b.0) {
+            best = Some((off, proj, dir));
+        }
+    }
+    let (off, proj, dir) = best?;
+    if off > 14.0 || proj.abs() < 4.0 {
+        return None;
+    }
+    Some(last + dir * proj)
+}
+
 /// The cut point under `p`. Shift snaps the edge position to Snap Step % increments. `mid` (the
 /// middle mouse button, as in Maya) puts the point exactly halfway along the edge under the
 /// cursor, even next to one of its vertices.
@@ -740,6 +778,11 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     let mods = resp.ctx.input(|i| i.modifiers);
     let ctrl = mods.ctrl || mods.command;
     let snap_step = app.mesh_opts.cut_snap_step;
+    // Maya: Ctrl+Shift inserts a snapped loop before any cut points exist; once a cut is in
+    // progress it constrains the next cut point to the 90/180-degree protractor.
+    let perp_mode = ctrl && mods.shift && !app.mesh_tool.cut.is_empty();
+    let perp_guides = if perp_mode { perp_guide(app, cv, rect) } else { None };
+    let perp_cursor = perp_guides.as_ref().and_then(|(last, dirs)| resp.hover_pos().and_then(|p| perp_target(*last, *dirs, p)));
     let pointer = resp.ctx.input(|i| i.pointer.clone());
     let lmb_down = pointer.button_down(egui::PointerButton::Primary);
     let lmb_pressed = pointer.button_pressed(egui::PointerButton::Primary);
@@ -828,13 +871,26 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         .map(|(_, i)| i)
         .or(app.mesh_tool.hover_point)
         .and_then(|i| app.mesh_tool.cut_obj.clone().and_then(|id| app.mesh_tool.cut.get(i).cloned().map(|c| (id, c))));
+    let mut perp_locked = false;
     let mut hover = if point_hover.is_some() {
         None
+    } else if let Some(d) = drag_pt.clone() {
+        Some(d)
+    } else if perp_mode {
+        resp.hover_pos().and_then(|p| {
+            if let Some(c) = perp_cursor {
+                if let Some(hit) = cut_pick(app, idx, cv, rect, c, false, mid_down) {
+                    perp_locked = true;
+                    return Some(hit);
+                }
+            }
+            cut_pick(app, idx, cv, rect, p, false, mid_down)
+        }).or_else(|| {
+            mid_down.then(|| app.mesh_tool.mid_cut.as_ref().filter(|(v, _, _)| *v == idx).map(|(_, id, c)| (id.clone(), c.clone()))).flatten()
+        })
     } else {
-        drag_pt.clone().or_else(|| {
-            resp.hover_pos().and_then(|p| cut_pick(app, idx, cv, rect, p, mods.shift, mid_down)).or_else(|| {
-                mid_down.then(|| app.mesh_tool.mid_cut.as_ref().filter(|(v, _, _)| *v == idx).map(|(_, id, c)| (id.clone(), c.clone()))).flatten()
-            })
+        resp.hover_pos().and_then(|p| cut_pick(app, idx, cv, rect, p, mods.shift, mid_down)).or_else(|| {
+            mid_down.then(|| app.mesh_tool.mid_cut.as_ref().filter(|(v, _, _)| *v == idx).map(|(_, id, c)| (id.clone(), c.clone()))).flatten()
         })
     };
     // Shift without dragging previews the edge midpoint; Shift-dragging shows the snap marks.
@@ -876,7 +932,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
     }
     // Ctrl: the edge loop a click would insert (Ctrl+middle-click: through the edge's midpoint)
-    if ctrl {
+    if ctrl && !perp_mode {
         let objs = meshes(app);
         let sampled = app.mesh_tool.mid_cut.as_ref().filter(|(v, _, _)| *v == idx).and_then(|(_, id, c)| c.edge.map(|(a, b, t)| (id.clone(), a, b, t)));
         let hovered = resp.hover_pos().and_then(|p| pick_edge(app, idx, cv, rect, p, &objs));
@@ -891,8 +947,15 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
             draw_loops(painter, cv, rect, &ring_of(app, &h), &[t]);
         }
     }
+    if let Some((last, dirs)) = perp_guides {
+        let len = rect.width().max(rect.height()) * 2.0;
+        let guide = Color32::from_rgba_unmultiplied(180, 180, 180, 190);
+        for dir in dirs {
+            painter.line_segment([last - dir * len, last + dir * len], Stroke::new(1.0, guide));
+        }
+    }
     let mut pts: Vec<DVec3> = app.mesh_tool.cut.iter().map(|c| c.w).collect();
-    if let Some((_, h)) = hover.as_ref().filter(|_| !ctrl) {
+    if let Some((_, h)) = hover.as_ref().filter(|_| !ctrl || perp_mode) {
         pts.push(h.w);
     }
     // Shift snap presentation: the midpoint dot before dragging, the full step marks while
@@ -914,6 +977,13 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
     }
     line(painter, cv, rect, &pts, false, YELLOW);
+    if perp_locked {
+        if let Some((_, h)) = &hover {
+            if let Some(last) = app.mesh_tool.cut.last() {
+                line(painter, cv, rect, &[last.w, h.w], false, GREEN);
+            }
+        }
+    }
     for c in &app.mesh_tool.cut {
         dot(painter, cv, rect, c.w, 6.0, BLUE);
     }
@@ -938,7 +1008,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     // MMB commit on release, at the last edge sampled while it was held
     if mid_released && app.mesh_tool.mid_cut.as_ref().is_some_and(|(v, _, _)| *v == idx) {
         if let Some((_, id, c)) = app.mesh_tool.mid_cut.take() {
-            if ctrl {
+            if ctrl && !perp_mode {
                 if let Some((a, b, _)) = c.edge {
                     app.s.checkpoint("insert edge loop");
                     let mut p = Params::new();
@@ -997,7 +1067,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         multi_cut_complete(app);
         return;
     };
-    if mods.ctrl || mods.command {
+    if ctrl && !perp_mode {
         // Ctrl+click on an edge inserts an edge loop (Ctrl+Shift snaps it to Snap Step %)
         if let Some((a, b, t)) = c.edge {
             app.s.checkpoint("insert edge loop");
@@ -1543,7 +1613,7 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 ui.label("Snap Step %");
                 ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90));
             });
-            ui.label("Click edges / vertices to cut, Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click cuts an edge at its midpoint, Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (Ctrl+middle-click: through the midpoint).");
+            ui.label("Click edges / vertices to cut, Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %, middle-click cuts an edge at its midpoint. Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift shows 90/180 degree guides and constrains the next point (Ctrl+middle-click: through the midpoint).");
         }
         Tool::QuadDraw => {
             ui.label("Click to place dots on the live surface, Shift+click fills the quad around the cursor, drag a dot or vertex to slide it, Ctrl+Shift+click deletes a dot. Enter selects the result.");
@@ -2135,6 +2205,68 @@ mod tests {
         assert!(!out.shapes.is_empty(), "preview should be drawn");
         let black_marks = out.shapes.iter().filter(|cs| matches!(&cs.shape, egui::Shape::Rect(r) if r.fill == Color32::BLACK)).count();
         assert_eq!(black_marks, 0, "Ctrl+Shift loop preview should not show black snap marks");
+    }
+
+    #[test]
+    fn perp_protractor_projects_onto_nearest_line() {
+        let last = Pos2::new(100.0, 100.0);
+        let dirs = [egui::vec2(1.0, 0.0), egui::vec2(0.0, 1.0)];
+        let p = perp_target(last, dirs, Pos2::new(160.0, 103.0)).unwrap();
+        assert!((p.x - 160.0).abs() < 1e-4 && (p.y - 100.0).abs() < 1e-4, "{p:?}");
+        let p = perp_target(last, dirs, Pos2::new(103.0, 160.0)).unwrap();
+        assert!((p.x - 100.0).abs() < 1e-4 && (p.y - 160.0).abs() < 1e-4, "{p:?}");
+        assert!(perp_target(last, dirs, Pos2::new(150.0, 130.0)).is_none(), "off both lines");
+        assert!(perp_target(last, dirs, Pos2::new(102.0, 101.0)).is_none(), "too close to the last point");
+    }
+
+    /// Maya: once cut points exist, Ctrl+Shift constrains the next point to the 90/180-degree
+    /// protractor instead of inserting an edge loop.
+    #[test]
+    fn ctrl_shift_with_points_constrains_to_perpendicular_guide() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let ((_, a1, b1), (_, a2, b2)) = two_visible_edges(&mut app, &cube, &cv, rect);
+        let w = world_verts(&app, &cube);
+        let mid = |a: u32, b: u32| CutPt { vertex: None, edge: Some((a, b, 0.5)), w: (w[a as usize] + w[b as usize]) * 0.5, face: None, anchor: None };
+        app.mesh_tool.cut = vec![mid(a1, b1), mid(a2, b2)];
+        app.mesh_tool.cut_obj = Some(cube.clone());
+        app.mesh_tool.cut_vp = Some(0);
+        app.mesh_tool.cut_cams = vec![cv; 2];
+        app.mesh_tool.cut_cam = Some(cv);
+        let (ql, dirs) = perp_guide(&app, &cv, rect).expect("protractor from two cut points");
+        let faces = app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len();
+        let mut target = None;
+        'search: for dir in dirs {
+            for sign in [1.0f32, -1.0] {
+                for dist in [40.0f32, 70.0, 100.0, 130.0, 160.0, 200.0, 240.0] {
+                    let c = ql + dir * (dist * sign);
+                    if !rect.contains(c) || app.mesh_tool.cut.iter().any(|p| cv.project(p.w, rect).is_some_and(|q| q.distance(c) < 16.0)) {
+                        continue;
+                    }
+                    if let Some((_, pt)) = cut_pick(&mut app, 0, &cv, rect, c, false, false) {
+                        if pt.vertex.is_none() {
+                            target = Some(c);
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        let target = target.expect("a mesh point along a protractor line");
+        let before = app.mesh_tool.cut.len();
+        let both = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
+        click(&ctx, &mut app, &cv, rect, target, egui::PointerButton::Primary, both, 0.0);
+        assert!(app.mesh_tool.cut.len() > before, "Ctrl+Shift should place a constrained cut point");
+        assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f.len(), faces, "Ctrl+Shift must not insert an edge loop once points exist");
+        let qn = cv.project(app.mesh_tool.cut.last().unwrap().w, rect).unwrap();
+        let d = qn - ql;
+        let axis = dirs[0];
+        let cross = (d.x * axis.y - d.y * axis.x).abs() / d.length().max(1e-6);
+        assert!(cross < 0.05 || cross > 0.995, "new point is off the 90/180 protractor: cross={cross}, d={d:?}");
     }
 
     /// Undo after a committed cut must restore the mesh and drop the stale cut preview.

@@ -48,6 +48,8 @@ pub enum Act {
     SelectWire(crate::hypershade::ConnWire),
     /// Edit Pivot marking menu (RMB in pivot mode)
     Pivot(PivotAct),
+    /// Multi-Cut marking menu (Ctrl+Shift+RMB): reset the tool options to defaults.
+    ResetMultiCut,
 }
 
 /// Items of Maya's Edit Pivot marking menu.
@@ -118,6 +120,18 @@ fn menu(pos: Pos2, vp: usize, button: egui::PointerButton, title: Option<String>
 pub fn open_rmb(app: &mut IncaApp, idx: usize, cv: &CamView, pos: Pos2, mods: egui::Modifiers, now: f64) {
     let r = egui::PointerButton::Secondary;
     let vp = app.vps[idx].clone();
+    // Ctrl+Shift+RMB: Maya's Multi-Cut tool marking menu, even while a cut is in progress.
+    if app.tool == Tool::MultiCut && mods.shift && (mods.ctrl || mods.command) {
+        app.marking_target = None;
+        let radial = vec![
+            ("N", cmd("Quad Draw Tool", "quadDrawTool")),
+            ("E", acmd("finishTool")),
+            ("W", acmd("toolUndoPoint")),
+            ("S", acmd("cancelTool")),
+        ];
+        app.marking = Some(menu(pos, idx, r, None, radial, vec![Some(it("Reset Settings", Act::ResetMultiCut))], now));
+        return;
+    }
     // Edit Pivot (D): Maya's pivot marking menu, whatever is under the cursor
     if app.pivot_mode {
         app.marking_target = None;
@@ -399,6 +413,9 @@ fn run(app: &mut IncaApp, act: Act) {
             app.vp_state.reset_active_handle(app.tool);
         }
         Act::Pivot(p) => crate::vp_ui::pivot_menu_action(app, p),
+        Act::ResetMultiCut => {
+            app.mesh_opts.cut_snap_step = crate::mesh_tools::MeshToolOpts::default().cut_snap_step;
+        }
         Act::ResetTool => {
             // JS Reset Tool: move goes back to world, rotate and scale to object space; this
             // tool's discrete flag and step reset (the grid toggle and other tools' steps stay)
@@ -865,6 +882,30 @@ mod tests {
         let m = app.marking.take().expect("a menu opens");
         assert!(!m.radial.iter().any(|(_, i)| i.label == "Snap Pivot Orientation"));
         assert!(!m.radial.is_empty(), "the object menu opens instead");
+    }
+
+    #[test]
+    fn ctrl_shift_rmb_opens_multi_cut_menu_and_reset_restores_defaults() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        app.tool = Tool::MultiCut;
+        let idx = app.active_vp;
+        app.vps[idx].rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let cam = app.vps[idx].camera.clone();
+        let cv = viewport::cam_view(&app.s, &cam, [800.0, 600.0]);
+        let both = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
+        open_rmb(&mut app, idx, &cv, pos2(100.0, 100.0), both, 0.0);
+        let m = app.marking.take().expect("Multi-Cut menu opens");
+        let labels: Vec<&str> = m.radial.iter().map(|(_, i)| i.label.as_str()).collect();
+        assert!(
+            labels.contains(&"Quad Draw Tool") && labels.contains(&"Complete Tool") && labels.contains(&"Remove Last Point") && labels.contains(&"Cancel Tool"),
+            "{labels:?}"
+        );
+        assert!(m.list.iter().flatten().any(|i| i.label == "Reset Settings"));
+        app.mesh_opts.cut_snap_step = 25;
+        run(&mut app, Act::ResetMultiCut);
+        assert_eq!(app.mesh_opts.cut_snap_step, 10);
     }
 
     /// Hovering and clicking the mesh behind an open marking menu must do nothing.
