@@ -2716,6 +2716,42 @@ mod tests {
         assert_eq!(after.v.len() as i64 - topo.edges.len() as i64 + after.f.len() as i64, 2);
     }
 
+    /// Two cuts leaving the same edge at different parameters keep both edge vertices.
+    #[test]
+    fn multi_cut_keeps_multiple_points_on_one_edge() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let pm = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let f = pm.f[0].clone();
+        let w = world_verts(&app, &cube);
+        let edge = |t: f64| CutPt {
+            vertex: None,
+            edge: Some((f[0], f[1], t)),
+            w: w[f[0] as usize].lerp(w[f[1] as usize], t),
+            face: None,
+            anchor: None,
+        };
+        app.mesh_tool.cut = vec![
+            edge(0.25),
+            CutPt { vertex: Some(f[2]), edge: None, w: w[f[2] as usize], face: None, anchor: None },
+            edge(0.75),
+        ];
+        app.mesh_tool.cut_obj = Some(cube.clone());
+        app.mesh_tool.cut_vp = Some(0);
+        app.mesh_tool.cut_cam = Some(cv);
+        let before = pm.f.len();
+        crate::mesh_tools::multi_cut_complete(&mut app);
+        let mesh = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert_eq!(mesh.v.len(), pm.v.len() + 2, "both points on the shared edge must become vertices");
+        assert!(mesh.f.len() > before, "the cuts from the shared edge must split faces");
+        assert!(mesh.boundary_loops().is_empty(), "the mesh stays closed");
+        let topo = mesh.topo();
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2), "the mesh stays manifold");
+    }
+
     /// A face point between two face vertices splits that face into two n-gons.
     #[test]
     fn face_point_cut_splits_a_face() {

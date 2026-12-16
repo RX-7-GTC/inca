@@ -3823,48 +3823,106 @@ fn split_face(m: &mut PolyMesh, fi: usize, u: u32, w: u32) -> bool {
     true
 }
 
+/// Create one vertex per distinct edge point, grouping points by edge and splicing them into
+/// every face using that edge in order along the edge (so multiple cuts can share an edge).
+/// Returns the vertex id for each input point in the same order; points at the same parameter
+/// on the same edge share a vertex.
+fn insert_edge_points(m: &mut PolyMesh, pm: &PolyMesh, pts: &[(u32, u32, f64)]) -> Vec<u32> {
+    let mut out = vec![0u32; pts.len()];
+    let mut groups: HashMap<(u32, u32), Vec<(f64, usize)>> = HashMap::new();
+    for (i, &(a, b, t)) in pts.iter().enumerate() {
+        let key = epair(a, b);
+        let tt = if a < b { t } else { 1.0 - t };
+        groups.entry(key).or_default().push((tt, i));
+    }
+    for (key, mut list) in groups {
+        list.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut uniq: Vec<(f64, u32)> = vec![];
+        for (t, idx) in list {
+            if let Some(&(_, id)) = uniq.last().filter(|(u, _)| (u - t).abs() < 1e-6) {
+                out[idx] = id;
+            } else {
+                let id = m.v.len() as u32;
+                m.v.push(pm.v[key.0 as usize].lerp(pm.v[key.1 as usize], t));
+                uniq.push((t, id));
+                out[idx] = id;
+            }
+        }
+        for fi in 0..m.f.len() {
+            let f = m.f[fi].clone();
+            let n = f.len();
+            let Some(i) = (0..n).find(|&i| epair(f[i], f[(i + 1) % n]) == key) else { continue };
+            let forward = f[i] == key.0;
+            let mut nf = Vec::with_capacity(n + uniq.len());
+            nf.extend_from_slice(&f[..=i]);
+            if forward {
+                for &(_, id) in &uniq {
+                    nf.push(id);
+                }
+            } else {
+                for &(_, id) in uniq.iter().rev() {
+                    nf.push(id);
+                }
+            }
+            nf.extend_from_slice(&f[i + 1..]);
+            m.f[fi] = nf;
+            if let Some(all) = &mut m.uv {
+                if let Some(Some(u)) = all.get_mut(fi) {
+                    if u.len() != n {
+                        continue;
+                    }
+                    let (u0, u1) = (u[i], u[(i + 1) % n]);
+                    let mut nu = Vec::with_capacity(u.len() + uniq.len());
+                    nu.extend_from_slice(&u[..=i]);
+                    let uv_at = |t: f64| -> DVec2 {
+                        let w = if forward { t } else { 1.0 - t };
+                        u0.lerp(u1, w)
+                    };
+                    if forward {
+                        for &(t, _) in &uniq {
+                            nu.push(uv_at(t));
+                        }
+                    } else {
+                        for &(t, _) in uniq.iter().rev() {
+                            nu.push(uv_at(t));
+                        }
+                    }
+                    nu.extend_from_slice(&u[i + 1..]);
+                    *u = nu;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Connect: cut edges at the given points and join consecutive points across their shared faces (JS opSplit).
 pub fn op_split(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
     if points.iter().any(|p| matches!(p, SplitPoint::Face(..))) {
         return op_split_faces(pm, points);
     }
     let mut m = pm.clone();
-    let mut made: HashMap<(u32, u32), u32> = HashMap::new();
+    let edge_pts: Vec<(u32, u32, f64)> = points
+        .iter()
+        .filter_map(|p| match *p {
+            SplitPoint::Edge(a, b, t) => Some((a, b, t)),
+            _ => None,
+        })
+        .collect();
+    let edge_ids = insert_edge_points(&mut m, pm, &edge_pts);
+    let mut edge_of: HashMap<u32, (u32, u32)> = HashMap::new();
+    for (&(a, b, _), &id) in edge_pts.iter().zip(&edge_ids) {
+        edge_of.insert(id, epair(a, b));
+    }
     let mut ids = vec![];
+    let mut ei = 0;
     for p in points {
         match *p {
             SplitPoint::Vertex(v) => ids.push(v),
             SplitPoint::Face(..) => unreachable!("face points use op_split_faces"),
-            SplitPoint::Edge(a, b, t) => {
-                let key = epair(a, b);
-                let t = if a < b { t } else { 1.0 - t };
-                let id = *made.entry(key).or_insert_with(|| {
-                    m.v.push(pm.v[key.0 as usize].lerp(pm.v[key.1 as usize], t));
-                    let nv = (m.v.len() - 1) as u32;
-                    // insert into every face using the edge
-                    for fi in 0..m.f.len() {
-                        let f = m.f[fi].clone();
-                        let n = f.len();
-                        for i in 0..n {
-                            let (x, y) = (f[i], f[(i + 1) % n]);
-                            if epair(x, y) == key {
-                                let mut nf = f.clone();
-                                nf.insert(i + 1, nv);
-                                m.f[fi] = nf;
-                                if let Some(all) = &mut m.uv {
-                                    if let Some(Some(u)) = all.get_mut(fi) {
-                                        let w = if x == key.0 { t } else { 1.0 - t };
-                                        let nu = u[i].lerp(u[(i + 1) % n], w);
-                                        u.insert(i + 1, nu);
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    nv
-                });
-                ids.push(id);
+            SplitPoint::Edge(..) => {
+                ids.push(edge_ids[ei]);
+                ei += 1;
             }
         }
     }
@@ -3872,6 +3930,10 @@ pub fn op_split(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
     for w in ids.windows(2) {
         let (u, v) = (w[0], w[1]);
         if u == v {
+            continue;
+        }
+        // Consecutive points on the same original edge are already joined along that edge.
+        if matches!((edge_of.get(&u), edge_of.get(&v)), (Some(a), Some(b)) if a == b) {
             continue;
         }
         if let Some(fi) = (0..m.f.len()).find(|&fi| m.f[fi].contains(&u) && m.f[fi].contains(&v)) {
@@ -3883,37 +3945,6 @@ pub fn op_split(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
     OpOut { mesh: m, select_edges: Some(pairs), ..Default::default() }
 }
 
-/// Insert a vertex at parameter `t` on edge `a-b`, adding it to every face using the edge.
-fn insert_edge_vertex(m: &mut PolyMesh, pm: &PolyMesh, a: u32, b: u32, t: f64, made: &mut HashMap<(u32, u32), u32>) -> u32 {
-    let key = epair(a, b);
-    let t = if a < b { t } else { 1.0 - t };
-    *made.entry(key).or_insert_with(|| {
-        m.v.push(pm.v[key.0 as usize].lerp(pm.v[key.1 as usize], t));
-        let nv = (m.v.len() - 1) as u32;
-        for fi in 0..m.f.len() {
-            let f = m.f[fi].clone();
-            let n = f.len();
-            for i in 0..n {
-                let (x, y) = (f[i], f[(i + 1) % n]);
-                if epair(x, y) == key {
-                    let mut nf = f.clone();
-                    nf.insert(i + 1, nv);
-                    m.f[fi] = nf;
-                    if let Some(all) = &mut m.uv {
-                        if let Some(Some(u)) = all.get_mut(fi) {
-                            let w = if x == key.0 { t } else { 1.0 - t };
-                            let nu = u[i].lerp(u[(i + 1) % n], w);
-                            u.insert(i + 1, nu);
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        nv
-    })
-}
-
 /// Split a face along a polyline that passes through interior face points. A run is bounded by
 /// two vertices on the face: [A, P1..Pn, B] replaces the face with A..B + Pn..P1 and B..A + P1..Pn.
 fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
@@ -3923,12 +3954,27 @@ fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
         Face(usize, DVec3),
     }
     let mut m = pm.clone();
-    let mut made: HashMap<(u32, u32), u32> = HashMap::new();
+    let edge_pts: Vec<(u32, u32, f64)> = points
+        .iter()
+        .filter_map(|p| match *p {
+            SplitPoint::Edge(a, b, t) => Some((a, b, t)),
+            _ => None,
+        })
+        .collect();
+    let edge_ids = insert_edge_points(&mut m, pm, &edge_pts);
+    let mut edge_of: HashMap<u32, (u32, u32)> = HashMap::new();
+    for (&(a, b, _), &id) in edge_pts.iter().zip(&edge_ids) {
+        edge_of.insert(id, epair(a, b));
+    }
     let mut nodes = vec![];
+    let mut ei = 0;
     for p in points {
         match *p {
             SplitPoint::Vertex(v) => nodes.push(Node::Boundary(v)),
-            SplitPoint::Edge(a, b, t) => nodes.push(Node::Boundary(insert_edge_vertex(&mut m, pm, a, b, t, &mut made))),
+            SplitPoint::Edge(..) => {
+                nodes.push(Node::Boundary(edge_ids[ei]));
+                ei += 1;
+            }
             SplitPoint::Face(fi, q) => nodes.push(Node::Face(fi, q)),
         }
     }
@@ -3939,7 +3985,8 @@ fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
                 // Two boundary points with no interior face point between them: a straight cut
                 // across their shared face (the face point runs handle the bent segments).
                 if let Some(Node::Boundary(b)) = nodes.get(i + 1).copied() {
-                    if a != b {
+                    let same_edge = matches!((edge_of.get(&a), edge_of.get(&b)), (Some(ea), Some(eb)) if ea == eb);
+                    if a != b && !same_edge {
                         if let Some(fi) = (0..m.f.len()).find(|&fi| m.f[fi].contains(&a) && m.f[fi].contains(&b)) {
                             split_face(&mut m, fi, a, b);
                         }
@@ -4636,6 +4683,82 @@ mod chamfer_split_tests {
         assert!(r.mesh.boundary_loops().is_empty(), "the mesh stays closed");
         let topo = r.mesh.topo();
         assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2), "the mesh stays manifold");
+    }
+
+    #[test]
+    fn multiple_cuts_on_one_edge_keep_both_split_vertices() {
+        let pm = cube();
+        let f = pm.f[0].clone();
+        let (a, b) = (f[0], f[1]);
+        let r = op_split(
+            &pm,
+            &[
+                SplitPoint::Edge(a, b, 0.25),
+                SplitPoint::Vertex(f[2]),
+                SplitPoint::Edge(a, b, 0.75),
+            ],
+        );
+        assert_eq!(r.mesh.f.len(), pm.f.len() + 2, "both cuts from the shared edge must split faces");
+        assert_eq!(r.mesh.v.len(), pm.v.len() + 2, "an edge cut at .25 and .75 adds two vertices");
+        for t in [0.25, 0.75] {
+            let want = pm.v[a as usize].lerp(pm.v[b as usize], t);
+            assert!(r.mesh.v[pm.v.len()..].iter().any(|v| v.distance(want) < 1e-12), "missing split vertex at {t}");
+        }
+        assert!(r.mesh.topo().edge(a, b).is_none(), "the original edge must now be split into segments");
+        assert!(r.mesh.boundary_loops().is_empty(), "the mesh stays closed");
+        let topo = r.mesh.topo();
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2), "the mesh stays manifold");
+        assert_eq!(r.mesh.v.len() as i64 - topo.edges.len() as i64 + r.mesh.f.len() as i64, 2);
+    }
+
+    #[test]
+    fn multiple_edge_points_with_a_face_point_split_a_sliver() {
+        let pm = cube();
+        let f = pm.f[0].clone();
+        let p = f.iter().map(|&v| pm.v[v as usize]).sum::<DVec3>() * 0.25;
+        let r = op_split(
+            &pm,
+            &[
+                SplitPoint::Edge(f[0], f[1], 0.25),
+                SplitPoint::Face(0, p),
+                SplitPoint::Edge(f[0], f[1], 0.75),
+            ],
+        );
+        assert_eq!(r.mesh.f.len(), pm.f.len() + 1, "the interior point cuts a sliver between the two edge points");
+        assert_eq!(r.mesh.v.len(), pm.v.len() + 3, "two edge points and one interior point");
+        for t in [0.25, 0.75] {
+            let want = pm.v[f[0] as usize].lerp(pm.v[f[1] as usize], t);
+            assert!(r.mesh.v[pm.v.len()..].iter().any(|v| v.distance(want) < 1e-12), "missing split vertex at {t}");
+        }
+        assert!(r.mesh.boundary_loops().is_empty(), "the mesh stays closed");
+        let topo = r.mesh.topo();
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2), "the mesh stays manifold");
+    }
+
+    #[test]
+    fn multiple_edge_cuts_interpolate_face_uvs_in_order() {
+        let mut pm = PolyMesh::new(
+            vec![DVec3::new(0.0, 0.0, 0.0), DVec3::new(1.0, 0.0, 0.0), DVec3::new(1.0, 1.0, 0.0), DVec3::new(0.0, 1.0, 0.0)],
+            vec![vec![0, 1, 2, 3]],
+        );
+        pm.uv = Some(vec![Some(vec![DVec2::new(0.0, 0.0), DVec2::new(1.0, 0.0), DVec2::new(1.0, 1.0), DVec2::new(0.0, 1.0)])]);
+        let r = op_split(&pm, &[SplitPoint::Edge(0, 1, 0.25), SplitPoint::Vertex(2), SplitPoint::Edge(0, 1, 0.75)]);
+        assert_eq!(r.mesh.v.len(), 6);
+        assert_eq!(r.mesh.f.len(), 3);
+        let mut seen = [false; 2];
+        for (fi, f) in r.mesh.f.iter().enumerate() {
+            let uv = r.mesh.face_uv(fi).expect("UVs kept through the split");
+            assert_eq!(uv.len(), f.len());
+            for (i, &v) in f.iter().enumerate() {
+                for (k, t) in [0.25, 0.75].into_iter().enumerate() {
+                    if v == 4 + k as u32 {
+                        assert!(uv[i].distance(DVec2::new(t, 0.0)) < 1e-12, "UV at vertex {v} is {:?}", uv[i]);
+                        seen[k] = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, [true, true], "both split vertices must appear with their interpolated UVs");
     }
 }
 
