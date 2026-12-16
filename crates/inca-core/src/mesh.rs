@@ -3835,6 +3835,9 @@ fn insert_edge_points(m: &mut PolyMesh, pm: &PolyMesh, pts: &[(u32, u32, f64)]) 
         let tt = if a < b { t } else { 1.0 - t };
         groups.entry(key).or_default().push((tt, i));
     }
+    // Process edges in a stable order so vertex ids stay deterministic across history rebuilds.
+    let mut groups: Vec<((u32, u32), Vec<(f64, usize)>)> = groups.into_iter().collect();
+    groups.sort_by_key(|(key, _)| *key);
     for (key, mut list) in groups {
         list.sort_by(|x, y| x.0.total_cmp(&y.0));
         let mut uniq: Vec<(f64, u32)> = vec![];
