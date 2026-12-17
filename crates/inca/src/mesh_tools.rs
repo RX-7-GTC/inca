@@ -1011,6 +1011,22 @@ fn expanded_cut(app: &mut IncaApp, id: &str, pts: &[CutPt], cams: &[CamView], cv
     out
 }
 
+/// Convert an expanded cut path into world points plus a flag for free face points.
+fn cut_path_world(app: &IncaApp, id: &str, pts: &[SplitPoint]) -> Vec<(DVec3, bool)> {
+    let w = world_verts(app, id);
+    let wm = app.s.world_matrix(id);
+    pts.iter()
+        .filter_map(|p| match *p {
+            SplitPoint::Vertex(v) => w.get(v as usize).map(|&q| (q, false)),
+            SplitPoint::Edge(a, b, t) => {
+                let (wa, wb) = (*w.get(a as usize)?, *w.get(b as usize)?);
+                Some((wa.lerp(wb, t), false))
+            }
+            SplitPoint::Face(_, p) => Some((wm.transform_point3(p), true)),
+        })
+        .collect()
+}
+
 /// Fixed screen-space angle increment for Shift-snapping MMB slice lines (10°: 9 steps to 90°).
 const SLICE_SNAP_STEP_DEG: f32 = 10.0;
 
@@ -1131,7 +1147,7 @@ pub fn multi_cut_complete(app: &mut IncaApp) {
     let mut p = Params::new();
     p.insert("points".into(), serde_json::Value::Array(list));
     p.insert("smoothingAngle".into(), json!(sma));
-    p.insert("subdivisions".into(), json!(sub));
+    p.insert("subdivision".into(), json!(sub));
     app.s.apply_op(&id, "polySplit", p, app.history_on);
     app.s.comp.remove(&id);
     app.echo(format!("polySplit -ch 1 -sma {sma:.0} -subdivision {sub} -ep ...;"));
@@ -1468,8 +1484,6 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
                 if app.mesh_tool.cut.is_empty() {
                     let w = world_verts_of(&app.s, id);
                     if let Some(a) = w.get(anchor as usize).copied() {
-                        line(painter, cv, rect, &[a, c.w], false, line_color);
-                        subdivision_marks(painter, cv, rect, &[a, c.w], &[false, c.face.is_some()], false, app.mesh_opts.cut_subdivisions);
                         if let Some(q) = cv.project(a, rect) {
                             painter.rect_filled(Rect::from_center_size(q, vec2(7.0, 7.0)), 0.0, vertex_color);
                         }
@@ -1516,12 +1530,6 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
             painter.add(egui::Shape::dashed_line(&sc, Stroke::new(1.0, Color32::from_gray(225)), 4.0, 3.0));
         }
     }
-    let mut pts: Vec<DVec3> = app.mesh_tool.cut.iter().map(|c| c.w).collect();
-    let mut pts_free: Vec<bool> = app.mesh_tool.cut.iter().map(|c| c.face.is_some()).collect();
-    if let Some((_, h)) = hover.as_ref().filter(|_| !ctrl || loop_mode) {
-        pts.push(h.w);
-        pts_free.push(h.face.is_some());
-    }
     // Shift snap presentation: the midpoint dot before dragging, the full step marks while
     // dragging the point along the edge. Maya shows no snap marks for Ctrl+Shift loop previews.
     if mods.shift && !ctrl && drag.is_none() {
@@ -1540,8 +1548,27 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
             }
         }
     }
-    line(painter, cv, rect, &pts, false, line_color);
-    subdivision_marks(painter, cv, rect, &pts, &pts_free, false, app.mesh_opts.cut_subdivisions);
+    // Maya shows no rubber-band line while picking the next point; only placed cut points
+    // preview the real surface path (with intermediate edge points and per-edge subdivisions).
+    let cut_preview: Vec<(DVec3, bool)> = if app.mesh_tool.cut.len() >= 2 {
+        if let Some(id) = app.mesh_tool.cut_obj.clone() {
+            let cut_pts = app.mesh_tool.cut.clone();
+            let cams = app.mesh_tool.cut_cams.clone();
+            let vp = app.vps[idx].clone();
+            let path = expanded_cut(app, &id, &cut_pts, &cams, cv, &vp);
+            cut_path_world(app, &id, &path)
+        } else {
+            vec![]
+        }
+    } else {
+        vec![]
+    };
+    if cut_preview.len() >= 2 {
+        let pts: Vec<DVec3> = cut_preview.iter().map(|p| p.0).collect();
+        let free: Vec<bool> = cut_preview.iter().map(|p| p.1).collect();
+        line(painter, cv, rect, &pts, false, line_color);
+        subdivision_marks(painter, cv, rect, &pts, &free, false, app.mesh_opts.cut_subdivisions);
+    }
     if let (Some(lp), Some(hit)) = (&loop_path, &loop_at_cursor) {
         if point_hover.is_none() {
             let arc_w = loop_arc(lp, hit);
@@ -2986,16 +3013,21 @@ mod tests {
         let (mut app, cube, cv, rect) = cube_scene(&ctx);
         let (p, _, _) = point_on_edge(&mut app, &cube, &cv, rect, 0.33);
         let both = egui::Modifiers { ctrl: true, shift: true, ..egui::Modifiers::NONE };
-        let mut raw = egui::RawInput::default();
-        raw.screen_rect = Some(rect);
-        raw.time = Some(0.0);
-        raw.events = vec![egui::Event::ModifiersChanged(both), egui::Event::PointerMoved(p)];
-        let mut out = ctx.run_ui(raw, |ui| {
-            let resp = ui.interact(rect, egui::Id::new("multi-cut ctrl shift hover test"), egui::Sense::click_and_drag());
-            let painter = ui.painter().clone();
-            multi_cut(&mut app, 0, &resp, &cv, rect, &painter);
-        });
-        out.textures_delta.clear();
+        let frames = [vec![egui::Event::ModifiersChanged(both), egui::Event::PointerMoved(p)], vec![]];
+        let mut out = None;
+        for (i, events) in frames.into_iter().enumerate() {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            raw.time = Some(i as f64 * 0.05);
+            raw.events = events;
+            out = Some(ctx.run_ui(raw, |ui| {
+                let resp = ui.interact(rect, egui::Id::new("multi-cut ctrl shift hover test"), egui::Sense::click_and_drag());
+                let painter = ui.painter().clone();
+                multi_cut(&mut app, 0, &resp, &cv, rect, &painter);
+            }));
+            out.as_mut().unwrap().textures_delta.clear();
+        }
+        let mut out = out.unwrap();
         assert!(!out.shapes.is_empty(), "preview should be drawn");
         let black_marks = out.shapes.iter().filter(|cs| matches!(&cs.shape, egui::Shape::Rect(r) if r.fill == Color32::BLACK)).count();
         assert_eq!(black_marks, 0, "Ctrl+Shift loop preview should not show black snap marks");
@@ -3202,6 +3234,31 @@ mod tests {
         assert!(app.mesh_tool.cut_obj.is_none());
         // Enter with no points left must be harmless rather than indexing a restored mesh.
         crate::mesh_tools::multi_cut_complete(&mut app);
+    }
+
+    /// Committing a cut must pass Subdivisions and Smoothing Angle to the history op.
+    #[test]
+    fn multi_cut_commit_uses_subdivision_setting() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, _cv, rect) = cube_scene(&ctx);
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        app.mesh_opts.cut_subdivisions = 3;
+        app.mesh_opts.cut_smoothing_angle = 0.0;
+        let pm = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let f = pm.f[0].clone();
+        let w = world_verts(&app, &cube);
+        let cut = |a: u32, b: u32| CutPt { vertex: None, edge: Some((a, b, 0.5)), w: (w[a as usize] + w[b as usize]) * 0.5, face: None, anchor: None };
+        app.mesh_tool.cut = vec![cut(f[0], f[1]), cut(f[2], f[3])];
+        app.mesh_tool.cut_obj = Some(cube.clone());
+        app.mesh_tool.cut_vp = Some(0);
+        multi_cut_complete(&mut app);
+        let mesh = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert_eq!(mesh.v.len(), pm.v.len() + 4, "two edge points + two interior subdivision vertices");
+        let hard = mesh.edge_hard.as_ref().expect("smoothing override");
+        assert_eq!(hard.len(), 3, "the new cut edge should be split into 3 segments");
+        assert!(hard.values().all(|&h| h), "smoothing angle 0 makes subdivisions hard");
     }
 
     /// Ctrl+Z while points are still being placed removes them one by one, not the tool session.
