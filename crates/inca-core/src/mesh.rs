@@ -3618,6 +3618,11 @@ pub fn edge_loop(_pm: &PolyMesh, topo: &Topo, a: u32, b: u32) -> Vec<(u32, u32)>
 
 /// Insert edge loop(s) across the ring of edge (a,b) at weight t.
 pub fn op_insert_edge_loop(pm: &PolyMesh, a: u32, b: u32, t: f64, multiple: u32) -> OpOut {
+    op_insert_edge_loop_with(pm, a, b, t, multiple, &CutOptions::default())
+}
+
+/// Insert edge loop(s) with Maya's Cut / Insert Edge Loop Tool style options.
+pub fn op_insert_edge_loop_with(pm: &PolyMesh, a: u32, b: u32, t: f64, multiple: u32, opts: &CutOptions) -> OpOut {
     let topo = pm.topo();
     let ring = edge_ring(pm, &topo, a, b);
     let mut m = pm.clone();
@@ -3630,6 +3635,16 @@ pub fn op_insert_edge_loop(pm: &PolyMesh, a: u32, b: u32, t: f64, multiple: u32)
             let w = if k == 1 { t } else { (i + 1) as f64 / (k + 1) as f64 };
             m.v.push(pm.v[x as usize].lerp(pm.v[y as usize], w));
             ids.push((m.v.len() - 1) as u32);
+        }
+        if let Some(hard) = m.edge_hard.as_ref().and_then(|h| h.get(&ekey(x, y).to_string()).copied()) {
+            let map = m.edge_hard.get_or_insert_with(Default::default);
+            map.remove(&ekey(x, y).to_string());
+            let mut prev = x;
+            for &id in &ids {
+                map.insert(ekey(prev, id).to_string(), hard);
+                prev = id;
+            }
+            map.insert(ekey(prev, y).to_string(), hard);
         }
         splits.insert((x, y), ids.clone());
         let mut r = ids;
@@ -3703,6 +3718,7 @@ pub fn op_insert_edge_loop(pm: &PolyMesh, a: u32, b: u32, t: f64, multiple: u32)
     }
     keep.resize(m.f.len(), true);
     m.retain_faces(&keep);
+    let new_edges = finish_cut_edges(&mut m, &new_edges, opts, &HashSet::new());
     OpOut { mesh: m, select_edges: Some(new_edges), ..Default::default() }
 }
 
@@ -3795,6 +3811,21 @@ pub enum SplitPoint {
     Face(usize, DVec3),
 }
 
+/// Cut / Insert Edge Loop Tool style options for newly inserted edges.
+#[derive(Clone, Copy, Debug)]
+pub struct CutOptions {
+    /// New edges are soft when their face angle is below this threshold (180 = soft, 0 = hard).
+    pub smoothing_angle: f64,
+    /// Number of segments each new cut/loop edge is split into (1 = no extra vertices).
+    pub subdivisions: u32,
+}
+
+impl Default for CutOptions {
+    fn default() -> Self {
+        CutOptions { smoothing_angle: 180.0, subdivisions: 1 }
+    }
+}
+
 /// Split a face between two of its vertices; false when they are neighbours.
 fn split_face(m: &mut PolyMesh, fi: usize, u: u32, w: u32) -> bool {
     let f = m.f[fi].clone();
@@ -3851,6 +3882,7 @@ fn insert_edge_points(m: &mut PolyMesh, pm: &PolyMesh, pts: &[(u32, u32, f64)]) 
                 out[idx] = id;
             }
         }
+        let inherited = m.edge_hard.as_ref().and_then(|h| h.get(&ekey(key.0, key.1).to_string()).copied());
         for fi in 0..m.f.len() {
             let f = m.f[fi].clone();
             let n = f.len();
@@ -3895,14 +3927,138 @@ fn insert_edge_points(m: &mut PolyMesh, pm: &PolyMesh, pts: &[(u32, u32, f64)]) 
                 }
             }
         }
+        if let Some(hard) = inherited {
+            let map = m.edge_hard.get_or_insert_with(Default::default);
+            map.remove(&ekey(key.0, key.1).to_string());
+            let mut prev = key.0;
+            for &(_, id) in &uniq {
+                map.insert(ekey(prev, id).to_string(), hard);
+                prev = id;
+            }
+            map.insert(ekey(prev, key.1).to_string(), hard);
+        }
     }
     out
 }
 
+/// Split an existing edge `a-b` into `parts` segments, inserting the new vertices into every
+/// face using the edge (with UV interpolation). Returns the resulting edge chain.
+fn subdivide_edge(m: &mut PolyMesh, a: u32, b: u32, parts: u32) -> Vec<(u32, u32)> {
+    let (lo, hi) = epair(a, b);
+    let parts = parts.max(1);
+    if lo == hi {
+        return vec![];
+    }
+    if parts == 1 {
+        return vec![(lo, hi)];
+    }
+    let mut new_verts: Vec<(u32, f64)> = Vec::with_capacity(parts as usize - 1);
+    for k in 1..parts {
+        let t = k as f64 / parts as f64;
+        let p = m.v[lo as usize].lerp(m.v[hi as usize], t);
+        m.v.push(p);
+        new_verts.push(((m.v.len() - 1) as u32, t));
+    }
+    let key = (lo, hi);
+    for fi in 0..m.f.len() {
+        let f = m.f[fi].clone();
+        let n = f.len();
+        let Some(i) = (0..n).find(|&i| epair(f[i], f[(i + 1) % n]) == key) else { continue };
+        let forward = f[i] == lo;
+        let ordered: Vec<(u32, f64)> = if forward {
+            new_verts.clone()
+        } else {
+            new_verts.iter().rev().map(|&(id, t)| (id, 1.0 - t)).collect()
+        };
+        let mut nf = Vec::with_capacity(n + ordered.len());
+        nf.extend_from_slice(&f[..=i]);
+        nf.extend(ordered.iter().map(|&(id, _)| id));
+        nf.extend_from_slice(&f[i + 1..]);
+        m.f[fi] = nf;
+        if let Some(all) = &mut m.uv {
+            if let Some(Some(u)) = all.get_mut(fi) {
+                if u.len() == n {
+                    let (u0, u1) = (u[i], u[(i + 1) % n]);
+                    let mut nu = Vec::with_capacity(u.len() + ordered.len());
+                    nu.extend_from_slice(&u[..=i]);
+                    for &(_, w) in &ordered {
+                        nu.push(u0.lerp(u1, w));
+                    }
+                    nu.extend_from_slice(&u[i + 1..]);
+                    *u = nu;
+                }
+            }
+        }
+    }
+    let mut chain = Vec::with_capacity(parts as usize);
+    let mut prev = lo;
+    for &(id, _) in &new_verts {
+        chain.push((prev, id));
+        prev = id;
+    }
+    chain.push((prev, hi));
+    chain
+}
+
+/// Set explicit hard/soft overrides on new edges from Maya's Smoothing Angle option.
+fn apply_edge_smoothing(m: &mut PolyMesh, angle: f64, edges: &[(u32, u32)]) {
+    if edges.is_empty() {
+        return;
+    }
+    let topo = m.topo();
+    let angle = angle.clamp(0.0, 180.0);
+    let mut hard: Vec<(String, bool)> = Vec::with_capacity(edges.len());
+    for &(a, b) in edges {
+        let Some(e) = topo.edge(a, b) else { continue };
+        let fs = &topo.edge_faces[e];
+        let is_hard = if fs.len() == 2 && fs[0] != fs[1] {
+            let na = m.face_normal(fs[0]).normalize_or_zero();
+            let nb = m.face_normal(fs[1]).normalize_or_zero();
+            // Maya smooths an edge only when its dihedral angle is strictly below the angle.
+            na.dot(nb).clamp(-1.0, 1.0).acos().to_degrees() >= angle - 1e-9
+        } else {
+            true
+        };
+        hard.push((ekey(a, b).to_string(), is_hard));
+    }
+    let map = m.edge_hard.get_or_insert_with(Default::default);
+    for (key, is_hard) in hard {
+        map.insert(key, is_hard);
+    }
+}
+
+/// Apply Subdivisions and Smoothing Angle to newly inserted cut / loop edges.
+/// Maya leaves new edges touching free face points undivided.
+fn finish_cut_edges(m: &mut PolyMesh, edges: &[(u32, u32)], opts: &CutOptions, free_pts: &HashSet<u32>) -> Vec<(u32, u32)> {
+    let mut chain = vec![];
+    let mut seen = HashSet::new();
+    for &(a, b) in edges {
+        if a == b {
+            continue;
+        }
+        let key = epair(a, b);
+        if !seen.insert(key) {
+            continue;
+        }
+        if free_pts.contains(&a) || free_pts.contains(&b) {
+            chain.push((a, b));
+        } else {
+            chain.extend(subdivide_edge(m, a, b, opts.subdivisions));
+        }
+    }
+    apply_edge_smoothing(m, opts.smoothing_angle, &chain);
+    chain
+}
+
 /// Connect: cut edges at the given points and join consecutive points across their shared faces (JS opSplit).
 pub fn op_split(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
+    op_split_with(pm, points, &CutOptions::default())
+}
+
+/// Multi-Cut / Connect with Smoothing Angle and Subdivisions options.
+pub fn op_split_with(pm: &PolyMesh, points: &[SplitPoint], opts: &CutOptions) -> OpOut {
     if points.iter().any(|p| matches!(p, SplitPoint::Face(..))) {
-        return op_split_faces(pm, points);
+        return op_split_faces(pm, points, opts);
     }
     let mut m = pm.clone();
     let edge_pts: Vec<(u32, u32, f64)> = points
@@ -3945,12 +4101,13 @@ pub fn op_split(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
             }
         }
     }
+    let pairs = finish_cut_edges(&mut m, &pairs, opts, &HashSet::new());
     OpOut { mesh: m, select_edges: Some(pairs), ..Default::default() }
 }
 
 /// Split a face along a polyline that passes through interior face points. A run is bounded by
 /// two vertices on the face: [A, P1..Pn, B] replaces the face with A..B + Pn..P1 and B..A + P1..Pn.
-fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
+fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint], opts: &CutOptions) -> OpOut {
     #[derive(Clone, Copy)]
     enum Node {
         Boundary(u32),
@@ -3981,6 +4138,8 @@ fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
             SplitPoint::Face(fi, q) => nodes.push(Node::Face(fi, q)),
         }
     }
+    let mut cut_edges: Vec<(u32, u32)> = vec![];
+    let mut free_pts: HashSet<u32> = HashSet::new();
     let mut i = 0;
     while i < nodes.len() {
         match nodes[i] {
@@ -3991,7 +4150,9 @@ fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
                     let same_edge = matches!((edge_of.get(&a), edge_of.get(&b)), (Some(ea), Some(eb)) if ea == eb);
                     if a != b && !same_edge {
                         if let Some(fi) = (0..m.f.len()).find(|&fi| m.f[fi].contains(&a) && m.f[fi].contains(&b)) {
-                            split_face(&mut m, fi, a, b);
+                            if split_face(&mut m, fi, a, b) {
+                                cut_edges.push(epair(a, b));
+                            }
                         }
                     }
                 }
@@ -4034,7 +4195,9 @@ fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
                                     .map(|k| match nodes[k] {
                                         Node::Face(_, p) => {
                                             m.v.push(p);
-                                            (m.v.len() - 1) as u32
+                                            let id = (m.v.len() - 1) as u32;
+                                            free_pts.insert(id);
+                                            id
                                         }
                                         _ => unreachable!(),
                                     })
@@ -4053,6 +4216,12 @@ fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
                                     }
                                 }
                                 m.add_face(f2, None, mat);
+                                let mut prev = a;
+                                for &v in &path {
+                                    cut_edges.push(epair(prev, v));
+                                    prev = v;
+                                }
+                                cut_edges.push(epair(prev, b));
                             }
                         }
                     }
@@ -4061,7 +4230,8 @@ fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint]) -> OpOut {
             }
         }
     }
-    OpOut { mesh: m, ..Default::default() }
+    let cut_edges = finish_cut_edges(&mut m, &cut_edges, opts, &free_pts);
+    OpOut { mesh: m, select_edges: Some(cut_edges), ..Default::default() }
 }
 
 /// Split every face crossed by the plane through `point` with normal `normal`. Crossing points
@@ -4838,6 +5008,87 @@ mod chamfer_split_tests {
             }
         }
         assert_eq!(seen, [true, true], "both split vertices must appear with their interpolated UVs");
+    }
+
+    #[test]
+    fn cut_subdivisions_split_new_cut_edge_with_uvs() {
+        let pm = cube();
+        let f = pm.f[0].clone();
+        let opts = CutOptions { smoothing_angle: 180.0, subdivisions: 3 };
+        let r = op_split_with(&pm, &[SplitPoint::Edge(f[0], f[1], 0.5), SplitPoint::Edge(f[2], f[3], 0.5)], &opts);
+        assert_eq!(r.mesh.f.len(), pm.f.len() + 1, "subdivisions do not add faces");
+        assert_eq!(r.mesh.v.len(), pm.v.len() + 4, "two edge points + two interior cut-edge vertices");
+        assert_eq!(r.select_edges.as_ref().unwrap().len(), 3, "the cut edge is split into 3 segments");
+        let p0 = pm.v[f[0] as usize].lerp(pm.v[f[1] as usize], 0.5);
+        let p1 = pm.v[f[2] as usize].lerp(pm.v[f[3] as usize], 0.5);
+        for k in [1, 2] {
+            let want = p0.lerp(p1, k as f64 / 3.0);
+            assert!(r.mesh.v.iter().any(|v| v.distance(want) < 1e-9), "missing subdivision vertex at {k}/3");
+        }
+        for fi in 0..r.mesh.f.len() {
+            assert_eq!(r.mesh.face_uv(fi).expect("cube UVs survive").len(), r.mesh.f[fi].len());
+        }
+        assert!(r.mesh.boundary_loops().is_empty());
+        let topo = r.mesh.topo();
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2));
+        assert_eq!(r.mesh.v.len() as i64 - topo.edges.len() as i64 + r.mesh.f.len() as i64, 2);
+    }
+
+    #[test]
+    fn subdivisions_skip_cut_edges_touching_face_points() {
+        let pm = cube();
+        let f = pm.f[0].clone();
+        let p = f.iter().map(|&v| pm.v[v as usize]).sum::<DVec3>() * 0.25;
+        let opts = CutOptions { smoothing_angle: 0.0, subdivisions: 3 };
+        let r = op_split_with(
+            &pm,
+            &[SplitPoint::Vertex(f[0]), SplitPoint::Face(0, p), SplitPoint::Edge(f[1], f[2], 0.5)],
+            &opts,
+        );
+        assert_eq!(r.mesh.v.len(), pm.v.len() + 2, "free face point + edge point, no subdivision along free-point edges");
+        let edges = r.select_edges.as_ref().unwrap();
+        assert_eq!(edges.len(), 2, "cut edges touching the face point stay single segments");
+        let eh = r.mesh.edge_hard.as_ref().expect("smoothingAngle still applies");
+        assert!(edges.iter().all(|&(a, b)| eh.get(&ekey(a, b).to_string()) == Some(&true)));
+    }
+
+    #[test]
+    fn smoothing_angle_sets_hard_soft_on_new_cut_edges() {
+        let pm = cube();
+        let f = pm.f[0].clone();
+        for (angle, expected_hard) in [(180.0, false), (90.0, false), (0.0, true)] {
+            let opts = CutOptions { smoothing_angle: angle, subdivisions: 1 };
+            let r = op_split_with(&pm, &[SplitPoint::Edge(f[0], f[1], 0.5), SplitPoint::Edge(f[2], f[3], 0.5)], &opts);
+            let eh = r.mesh.edge_hard.as_ref().expect("new edge smoothing override");
+            for &(a, b) in r.select_edges.as_ref().unwrap() {
+                assert_eq!(eh.get(&ekey(a, b).to_string()), Some(&expected_hard), "angle {angle} edge {a}-{b}");
+            }
+        }
+    }
+
+    #[test]
+    fn edge_loop_subdivisions_and_smoothing() {
+        let pm = cube();
+        let f0 = pm.f[0].clone();
+        let base = op_insert_edge_loop(&pm, f0[0], f0[1], 0.5, 1);
+        let base_edges = base.select_edges.as_ref().unwrap().len();
+        let opts = CutOptions { smoothing_angle: 0.0, subdivisions: 2 };
+        let r = op_insert_edge_loop_with(&pm, f0[0], f0[1], 0.5, 1, &opts);
+        assert_eq!(r.mesh.f.len(), base.mesh.f.len(), "subdivisions do not add faces");
+        assert_eq!(r.mesh.v.len(), base.mesh.v.len() + base_edges, "one subdivision vertex per new loop edge");
+        assert_eq!(r.select_edges.as_ref().unwrap().len(), base_edges * 2);
+        let eh = r.mesh.edge_hard.as_ref().expect("loop smoothing override");
+        for &(a, b) in r.select_edges.as_ref().unwrap() {
+            assert_eq!(eh.get(&ekey(a, b).to_string()), Some(&true), "0° smoothing should make new loop edges hard");
+        }
+        assert!(r.mesh.boundary_loops().is_empty());
+        let topo = r.mesh.topo();
+        assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2));
+        let soft = op_insert_edge_loop_with(&pm, f0[0], f0[1], 0.5, 1, &CutOptions { smoothing_angle: 180.0, subdivisions: 1 });
+        let eh = soft.mesh.edge_hard.as_ref().expect("loop smoothing override");
+        for &(a, b) in soft.select_edges.as_ref().unwrap() {
+            assert_eq!(eh.get(&ekey(a, b).to_string()), Some(&false));
+        }
     }
 
     fn assert_closed_manifold(m: &PolyMesh, what: &str) {

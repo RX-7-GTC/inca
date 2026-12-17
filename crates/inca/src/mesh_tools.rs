@@ -18,7 +18,15 @@ fn default_cut_snap_step() -> u32 {
     10
 }
 
-/// Maya Color Settings defaults for the Multi-Cut line and point types (linear 0..1 RGB swatches).
+fn default_cut_smoothing_angle() -> f64 {
+    180.0
+}
+
+fn default_cut_subdivisions() -> u32 {
+    1
+}
+
+/// Maya Color Settings defaults from mtk_initToolOptions.mel.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CutColors {
     pub line: [f32; 3],
@@ -30,9 +38,9 @@ pub struct CutColors {
 impl Default for CutColors {
     fn default() -> Self {
         CutColors {
-            line: [255.0 / 255.0, 165.0 / 255.0, 40.0 / 255.0],
-            edge: [63.0 / 255.0, 169.0 / 255.0, 255.0 / 255.0],
-            vertex: [255.0 / 255.0, 225.0 / 255.0, 74.0 / 255.0],
+            line: [1.0, 0.5, 0.0],
+            edge: [0.0, 0.0, 1.0],
+            vertex: [1.0, 1.0, 0.0],
             face: [1.0, 1.0, 1.0],
         }
     }
@@ -44,6 +52,12 @@ pub struct MeshToolOpts {
     /// Maya's Multi-Cut "Snap Step %" (default 10 in Maya 2020's mtk_initToolOptions.mel).
     #[serde(default = "default_cut_snap_step")]
     pub cut_snap_step: u32,
+    /// Cut / Insert Edge Loop Tool: Smoothing Angle (default 180, 0 = hard).
+    #[serde(default = "default_cut_smoothing_angle")]
+    pub cut_smoothing_angle: f64,
+    /// Cut / Insert Edge Loop Tool: Subdivisions along each new edge (default 1).
+    #[serde(default = "default_cut_subdivisions")]
+    pub cut_subdivisions: u32,
     #[serde(default)]
     pub cut_colors: CutColors,
     pub brush: usize,
@@ -54,7 +68,17 @@ pub struct MeshToolOpts {
 
 impl Default for MeshToolOpts {
     fn default() -> Self {
-        MeshToolOpts { edge_loops: 1, cut_snap_step: default_cut_snap_step(), cut_colors: CutColors::default(), brush: 0, size: 1.0, strength: 0.3, mirror: false }
+        MeshToolOpts {
+            edge_loops: 1,
+            cut_snap_step: default_cut_snap_step(),
+            cut_smoothing_angle: default_cut_smoothing_angle(),
+            cut_subdivisions: default_cut_subdivisions(),
+            cut_colors: CutColors::default(),
+            brush: 0,
+            size: 1.0,
+            strength: 0.3,
+            mirror: false,
+        }
     }
 }
 
@@ -340,6 +364,24 @@ fn snap_mark(p: &egui::Painter, cv: &CamView, rect: Rect, w: DVec3, size: f32) {
     }
 }
 
+/// Black preview marks at Subdivisions along each newly inserted cut / loop edge.
+fn subdivision_marks(p: &egui::Painter, cv: &CamView, rect: Rect, pts: &[DVec3], free: &[bool], closed: bool, parts: u32) {
+    if parts <= 1 || pts.len() < 2 {
+        return;
+    }
+    let segs = if closed { pts.len() } else { pts.len() - 1 };
+    for i in 0..segs {
+        let j = (i + 1) % pts.len();
+        if free.get(i).copied().unwrap_or(false) || free.get(j).copied().unwrap_or(false) {
+            continue;
+        }
+        let (a, b) = (pts[i], pts[j]);
+        for k in 1..parts {
+            snap_mark(p, cv, rect, a.lerp(b, k as f64 / parts as f64), 4.0);
+        }
+    }
+}
+
 const GREEN: Color32 = Color32::from_rgb(92, 255, 92);
 const YELLOW: Color32 = Color32::from_rgb(255, 225, 74);
 const ORANGE: Color32 = Color32::from_rgb(255, 165, 40);
@@ -384,10 +426,11 @@ fn ring_of(app: &IncaApp, h: &EdgeHit) -> (Vec<(DVec3, DVec3)>, bool) {
     (ring.iter().map(|&(a, b)| (h.w[a as usize], h.w[b as usize])).collect(), closed)
 }
 
-fn draw_loops(painter: &egui::Painter, cv: &CamView, rect: Rect, ring: &(Vec<(DVec3, DVec3)>, bool), ts: &[f64]) {
+fn draw_loops(painter: &egui::Painter, cv: &CamView, rect: Rect, ring: &(Vec<(DVec3, DVec3)>, bool), ts: &[f64], sub: u32) {
     for &t in ts {
         let pts: Vec<DVec3> = ring.0.iter().map(|(a, b)| a.lerp(*b, t)).collect();
         line(painter, cv, rect, &pts, ring.1, GREEN);
+        subdivision_marks(painter, cv, rect, &pts, &[], ring.1, sub);
     }
 }
 
@@ -404,11 +447,13 @@ fn edge_loop(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
         if let Some(ring) = &app.mesh_tool.loop_ring {
             let t = app.s.history_node(&id, hi).and_then(|h| h.params.get("t").and_then(|v| v.as_f64())).unwrap_or(0.5);
-            draw_loops(painter, cv, rect, ring, &loop_ts(n, t));
+            draw_loops(painter, cv, rect, ring, &loop_ts(n, t), app.mesh_opts.cut_subdivisions);
         }
         if resp.drag_stopped() || resp.clicked() || !resp.is_pointer_button_down_on() {
             let t = app.s.history_node(&id, hi).and_then(|h| h.params.get("t").and_then(|v| v.as_f64())).unwrap_or(0.5);
-            app.echo(format!("polySplitRing -ch on -splitType 1 -weight {t:.4} -smoothingAngle 30 -fixQuads 1 -insertWithEdgeFlow 0;"));
+            let sma = app.mesh_opts.cut_smoothing_angle;
+            let sub = app.mesh_opts.cut_subdivisions;
+            app.echo(format!("polySplitRing -ch on -splitType 1 -weight {t:.4} -smoothingAngle {sma:.0} -subdivision {sub} -fixQuads 1 -insertWithEdgeFlow 0;"));
             app.mesh_tool.loop_drag = None;
             app.mesh_tool.loop_ring = None;
         }
@@ -417,7 +462,7 @@ fn edge_loop(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     let objs = meshes(app);
     let hover = resp.hover_pos().and_then(|p| pick_edge(app, idx, cv, rect, p, &objs));
     if let Some(h) = &hover {
-        draw_loops(painter, cv, rect, &ring_of(app, h), &loop_ts(n, h.t));
+        draw_loops(painter, cv, rect, &ring_of(app, h), &loop_ts(n, h.t), app.mesh_opts.cut_subdivisions);
     }
     let press = resp.drag_started_by(egui::PointerButton::Primary) || resp.clicked_by(egui::PointerButton::Primary);
     // the edge under the press, not where the drag has already moved to
@@ -428,10 +473,14 @@ fn edge_loop(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         if !app.s.comp_editing() && !app.s.sel.contains(&h.id) {
             app.select_names(std::slice::from_ref(&h.id), SelMode::Replace);
         }
+        let sma = app.mesh_opts.cut_smoothing_angle;
+        let sub = app.mesh_opts.cut_subdivisions;
         let mut p = Params::new();
         p.insert("edge".into(), json!([h.a, h.b]));
         p.insert("t".into(), json!(h.t.clamp(0.01, 0.99)));
         p.insert("multiple".into(), json!(n));
+        p.insert("smoothingAngle".into(), json!(sma));
+        p.insert("subdivision".into(), json!(sub));
         app.s.apply_op(&h.id, "polySplitRing", p, app.history_on);
         let hi = app.s.node(&h.id).and_then(|n| n.mesh()).map(|m| m.history.len().saturating_sub(1)).unwrap_or(0);
         let (sa, sb) = (cv.project(h.w[h.a as usize], rect), cv.project(h.w[h.b as usize], rect));
@@ -439,7 +488,7 @@ fn edge_loop(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
             app.mesh_tool.loop_drag = Some((h.id.clone(), hi, sa, sb));
         }
         if resp.clicked() || !app.history_on {
-            app.echo(format!("polySplitRing -ch on -splitType 1 -weight {:.4} -smoothingAngle 30 -fixQuads 1 -insertWithEdgeFlow 0;", h.t));
+            app.echo(format!("polySplitRing -ch on -splitType 1 -weight {:.4} -smoothingAngle {:.0} -subdivision {sub} -fixQuads 1 -insertWithEdgeFlow 0;", h.t, sma));
             app.mesh_tool.loop_drag = None;
             app.mesh_tool.loop_ring = None;
         }
@@ -1077,11 +1126,15 @@ pub fn multi_cut_complete(app: &mut IncaApp) {
             SplitPoint::Face(fi, p) => json!({ "face": fi, "point": [p.x, p.y, p.z] }),
         })
         .collect();
+    let sma = app.mesh_opts.cut_smoothing_angle;
+    let sub = app.mesh_opts.cut_subdivisions;
     let mut p = Params::new();
     p.insert("points".into(), serde_json::Value::Array(list));
+    p.insert("smoothingAngle".into(), json!(sma));
+    p.insert("subdivisions".into(), json!(sub));
     app.s.apply_op(&id, "polySplit", p, app.history_on);
     app.s.comp.remove(&id);
-    app.echo("polySplit -ch 1 -sma 180 -ep ...;");
+    app.echo(format!("polySplit -ch 1 -sma {sma:.0} -subdivision {sub} -ep ...;"));
 }
 
 fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView, rect: Rect, painter: &egui::Painter) {
@@ -1416,6 +1469,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
                     let w = world_verts_of(&app.s, id);
                     if let Some(a) = w.get(anchor as usize).copied() {
                         line(painter, cv, rect, &[a, c.w], false, line_color);
+                        subdivision_marks(painter, cv, rect, &[a, c.w], &[false, c.face.is_some()], false, app.mesh_opts.cut_subdivisions);
                         if let Some(q) = cv.project(a, rect) {
                             painter.rect_filled(Rect::from_center_size(q, vec2(7.0, 7.0)), 0.0, vertex_color);
                         }
@@ -1450,7 +1504,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
             if mods.shift {
                 t = snap_fraction(t, snap_step);
             }
-            draw_loops(painter, cv, rect, &ring_of(app, &h), &[t]);
+            draw_loops(painter, cv, rect, &ring_of(app, &h), &[t], app.mesh_opts.cut_subdivisions);
         }
     }
     if let Some(lp) = &loop_path {
@@ -1463,8 +1517,10 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
     }
     let mut pts: Vec<DVec3> = app.mesh_tool.cut.iter().map(|c| c.w).collect();
+    let mut pts_free: Vec<bool> = app.mesh_tool.cut.iter().map(|c| c.face.is_some()).collect();
     if let Some((_, h)) = hover.as_ref().filter(|_| !ctrl || loop_mode) {
         pts.push(h.w);
+        pts_free.push(h.face.is_some());
     }
     // Shift snap presentation: the midpoint dot before dragging, the full step marks while
     // dragging the point along the edge. Maya shows no snap marks for Ctrl+Shift loop previews.
@@ -1485,11 +1541,18 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
     }
     line(painter, cv, rect, &pts, false, line_color);
+    subdivision_marks(painter, cv, rect, &pts, &pts_free, false, app.mesh_opts.cut_subdivisions);
     if let (Some(lp), Some(hit)) = (&loop_path, &loop_at_cursor) {
         if point_hover.is_none() {
-            let arc: Vec<Pos2> = loop_arc(lp, hit).iter().filter_map(|p| cv.project(*p, rect)).collect();
+            let arc_w = loop_arc(lp, hit);
+            let arc: Vec<Pos2> = arc_w.iter().filter_map(|p| cv.project(*p, rect)).collect();
             if arc.len() >= 2 {
                 painter.add(egui::Shape::dashed_line(&arc, Stroke::new(1.5, GREEN), 5.0, 3.0));
+                let mut arc_free = vec![false; arc_w.len()];
+                if let Some(last) = arc_free.last_mut() {
+                    *last = hit.pt.face.is_some();
+                }
+                subdivision_marks(painter, cv, rect, &arc_w, &arc_free, false, app.mesh_opts.cut_subdivisions);
             }
             painter.rect_filled(Rect::from_center_size(hit.pos, vec2(8.0, 8.0)), 0.0, GREEN);
         }
@@ -1532,6 +1595,8 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
                     p.insert("edge".into(), json!([a, b]));
                     p.insert("t".into(), json!(0.5));
                     p.insert("multiple".into(), json!(1));
+                    p.insert("smoothingAngle".into(), json!(app.mesh_opts.cut_smoothing_angle));
+                    p.insert("subdivision".into(), json!(app.mesh_opts.cut_subdivisions));
                     app.s.apply_op(&id, "polySplitRing", p, app.history_on);
                 }
             } else if !app.mesh_tool.cut_obj.as_ref().is_some_and(|o| *o != id) {
@@ -1592,6 +1657,8 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
             p.insert("edge".into(), json!([a, b]));
             p.insert("t".into(), json!(t));
             p.insert("multiple".into(), json!(1));
+            p.insert("smoothingAngle".into(), json!(app.mesh_opts.cut_smoothing_angle));
+            p.insert("subdivision".into(), json!(app.mesh_opts.cut_subdivisions));
             app.s.apply_op(&id, "polySplitRing", p, app.history_on);
         }
         return;
@@ -2120,6 +2187,38 @@ fn slider_width(w: f32, reserved: f32) -> f32 {
     (w - reserved).max(36.0)
 }
 
+/// Maya's Cut / Insert Edge Loop Tool options shared by Multi-Cut and Insert Edge Loop.
+fn cut_tool_options(ui: &mut egui::Ui, o: &mut MeshToolOpts) {
+    setting_row(ui, "Smoothing Angle", |ui, w| {
+        let vw = 46.0;
+        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut o.cut_smoothing_angle).range(0.0..=180.0).speed(1.0).max_decimals(0));
+        ui.spacing_mut().slider_width = slider_width(w, vw + 6.0);
+        ui.add(egui::Slider::new(&mut o.cut_smoothing_angle, 0.0..=180.0).show_value(false));
+    });
+    unsupported(ui, |ui| {
+        setting_row(ui, "Edge Flow", |ui, _| {
+            let mut v = false;
+            ui.checkbox(&mut v, "");
+        });
+        setting_row(ui, "", |ui, w| {
+            let mut v = 1.0;
+            let vw = 52.0;
+            ui.add_sized([vw, 18.0], egui::DragValue::new(&mut v).range(0.0..=1.0).fixed_decimals(4));
+            ui.spacing_mut().slider_width = slider_width(w, vw + 6.0);
+            ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false));
+        });
+    });
+    setting_row(ui, "Subdivisions", |ui, w| {
+        let vw = 42.0;
+        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut o.cut_subdivisions).range(1..=100000).speed(1.0));
+        let mut s = o.cut_subdivisions.min(10) as i32;
+        ui.spacing_mut().slider_width = slider_width(w, vw + 6.0);
+        if ui.add(egui::Slider::new(&mut s, 1..=10).show_value(false)).changed() {
+            o.cut_subdivisions = s.max(1) as u32;
+        }
+    });
+}
+
 /// Tool Settings rows for the mesh tools.
 pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
     let o = &mut app.mesh_opts;
@@ -2129,6 +2228,9 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 ui.label("Number of edge loops");
                 ui.add(egui::Slider::new(&mut o.edge_loops, 1..=20));
             });
+            if crate::theme::fold(ui, "Cut / Insert Edge Loop Tool") {
+                cut_tool_options(ui, o);
+            }
         }
         Tool::Sculpt => {
             ui.horizontal(|ui| {
@@ -2160,6 +2262,8 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
             });
             if reset {
                 o.cut_snap_step = default_cut_snap_step();
+                o.cut_smoothing_angle = default_cut_smoothing_angle();
+                o.cut_subdivisions = default_cut_subdivisions();
                 o.cut_colors = CutColors::default();
             }
             setting_row(ui, "Snap Step %", |ui, w| {
@@ -2169,33 +2273,7 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90).show_value(false));
             });
             if crate::theme::fold(ui, "Cut / Insert Edge Loop Tool") {
-                unsupported(ui, |ui| {
-                    setting_row(ui, "Smoothing Angle", |ui, w| {
-                        let mut v = 180.0;
-                        let vw = 46.0;
-                        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut v).range(0.0..=180.0).speed(1.0));
-                        ui.spacing_mut().slider_width = slider_width(w, vw + 6.0);
-                        ui.add(egui::Slider::new(&mut v, 0.0..=180.0).show_value(false));
-                    });
-                    setting_row(ui, "Edge Flow", |ui, _| {
-                        let mut v = false;
-                        ui.checkbox(&mut v, "");
-                    });
-                    setting_row(ui, "", |ui, w| {
-                        let mut v = 1.0;
-                        let vw = 52.0;
-                        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut v).range(0.0..=1.0).fixed_decimals(4));
-                        ui.spacing_mut().slider_width = slider_width(w, vw + 6.0);
-                        ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false));
-                    });
-                    setting_row(ui, "Subdivisions", |ui, w| {
-                        let mut v = 1i32;
-                        let vw = 42.0;
-                        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut v).range(1..=50));
-                        ui.spacing_mut().slider_width = slider_width(w, vw + 6.0);
-                        ui.add(egui::Slider::new(&mut v, 1..=50).show_value(false));
-                    });
-                });
+                cut_tool_options(ui, o);
             }
             if crate::theme::fold(ui, "Slice Tool") {
                 unsupported(ui, |ui| {
@@ -2851,6 +2929,8 @@ mod tests {
         let old = r#"{"edge_loops":1,"brush":0,"size":1.0,"strength":0.3,"mirror":false}"#;
         let o: MeshToolOpts = serde_json::from_str(old).unwrap();
         assert_eq!(o.cut_snap_step, 10);
+        assert_eq!(o.cut_smoothing_angle, 180.0);
+        assert_eq!(o.cut_subdivisions, 1);
         assert_eq!(o.cut_colors, CutColors::default());
     }
 
