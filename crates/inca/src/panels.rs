@@ -1329,9 +1329,8 @@ pub fn right_panel(app: &mut IncaApp, ui: &mut egui::Ui) {
         }
         RightTab::AttributeEditor => attribute_editor(app, ui),
         RightTab::ToolSettings => {
-            let w = ui.available_width();
             egui::ScrollArea::vertical().id_salt("toolsettings_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                ui.set_min_width(w);
+                ui.set_min_width(ui.available_width());
                 tool_settings(app, ui);
             });
         }

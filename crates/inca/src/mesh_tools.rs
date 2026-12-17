@@ -2095,18 +2095,20 @@ pub fn live_point(app: &IncaApp, cv: &CamView, rect: Rect, p: Pos2) -> Option<DV
     hit_mesh(app, cv, rect, p, std::slice::from_ref(l)).map(|h| h.1)
 }
 
-const SETTING_LABEL_W: f32 = 118.0;
-
-fn setting_label(ui: &mut egui::Ui, text: &str) {
-    ui.allocate_ui_with_layout(egui::vec2(SETTING_LABEL_W, 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.add(egui::Label::new(text).selectable(false));
-    });
-}
-
-fn setting_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+/// One labeled row inside the narrow Tool Settings dock. The control area gets an explicit
+/// width so sliders and buttons do not widen the dock or clip at its right edge.
+fn setting_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
+    let row_w = ui.available_width();
+    let label_w = (row_w * 0.40).clamp(76.0, 108.0);
+    let ctl_w = (row_w - label_w - 10.0).max(60.0);
     ui.horizontal(|ui| {
-        setting_label(ui, label);
-        add(ui);
+        ui.allocate_ui_with_layout(egui::vec2(label_w, 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(label).selectable(false));
+        });
+        ui.allocate_ui_with_layout(egui::vec2(ctl_w, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_max_width(ctl_w);
+            add(ui, ctl_w);
+        });
     });
 }
 
@@ -2114,8 +2116,8 @@ fn unsupported(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_enabled_ui(false, add).response.on_disabled_hover_text("Not yet supported in Inca");
 }
 
-fn slider_width(ui: &mut egui::Ui, reserved: f32) {
-    ui.spacing_mut().slider_width = (ui.available_width() - reserved).max(50.0);
+fn slider_width(w: f32, reserved: f32) -> f32 {
+    (w - reserved).max(36.0)
 }
 
 /// Tool Settings rows for the mesh tools.
@@ -2150,7 +2152,8 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
         }
         Tool::MultiCut => {
             let mut reset = false;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let head_w = ui.available_width();
+            ui.allocate_ui_with_layout(egui::vec2(head_w, 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Reset Tool").on_hover_text("Reset Multi-Cut settings").clicked() {
                     reset = true;
                 }
@@ -2159,110 +2162,118 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 o.cut_snap_step = default_cut_snap_step();
                 o.cut_colors = CutColors::default();
             }
-            setting_row(ui, "Snap Step %", |ui| {
-                ui.add(egui::DragValue::new(&mut o.cut_snap_step).range(1..=90).speed(1.0));
-                slider_width(ui, 64.0);
+            setting_row(ui, "Snap Step %", |ui, w| {
+                let vw = 42.0;
+                ui.add_sized([vw, 18.0], egui::DragValue::new(&mut o.cut_snap_step).range(1..=90).speed(1.0));
+                ui.spacing_mut().slider_width = slider_width(w, vw + 6.0);
                 ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90).show_value(false));
             });
             if crate::theme::fold(ui, "Cut / Insert Edge Loop Tool") {
                 unsupported(ui, |ui| {
-                    setting_row(ui, "Smoothing Angle", |ui| {
+                    setting_row(ui, "Smoothing Angle", |ui, w| {
                         let mut v = 180.0;
-                        ui.add(egui::DragValue::new(&mut v).range(0.0..=180.0).speed(1.0));
-                        slider_width(ui, 64.0);
+                        let vw = 46.0;
+                        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut v).range(0.0..=180.0).speed(1.0));
+                        ui.spacing_mut().slider_width = slider_width(w, vw + 6.0);
                         ui.add(egui::Slider::new(&mut v, 0.0..=180.0).show_value(false));
                     });
-                    setting_row(ui, "Edge Flow", |ui| {
+                    setting_row(ui, "Edge Flow", |ui, _| {
                         let mut v = false;
                         ui.checkbox(&mut v, "");
                     });
-                    setting_row(ui, "", |ui| {
+                    setting_row(ui, "", |ui, w| {
                         let mut v = 1.0;
-                        ui.add(egui::DragValue::new(&mut v).range(0.0..=1.0).fixed_decimals(4));
-                        slider_width(ui, 64.0);
+                        let vw = 52.0;
+                        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut v).range(0.0..=1.0).fixed_decimals(4));
+                        ui.spacing_mut().slider_width = slider_width(w, vw + 6.0);
                         ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false));
                     });
-                    setting_row(ui, "Subdivisions", |ui| {
+                    setting_row(ui, "Subdivisions", |ui, w| {
                         let mut v = 1i32;
-                        ui.add(egui::DragValue::new(&mut v).range(1..=50));
-                        slider_width(ui, 64.0);
+                        let vw = 42.0;
+                        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut v).range(1..=50));
+                        ui.spacing_mut().slider_width = slider_width(w, vw + 6.0);
                         ui.add(egui::Slider::new(&mut v, 1..=50).show_value(false));
                     });
                 });
             }
             if crate::theme::fold(ui, "Slice Tool") {
                 unsupported(ui, |ui| {
-                    setting_row(ui, "Ignore Backfaces", |ui| {
+                    setting_row(ui, "Ignore Backfaces", |ui, _| {
                         let mut v = false;
                         ui.checkbox(&mut v, "");
                     });
-                    setting_row(ui, "Delete Faces", |ui| {
+                    setting_row(ui, "Delete Faces", |ui, _| {
                         let mut v = false;
                         ui.checkbox(&mut v, "");
                     });
-                    setting_row(ui, "Extract Faces", |ui| {
+                    setting_row(ui, "Extract Faces", |ui, _| {
                         let mut v = false;
                         ui.checkbox(&mut v, "");
                     });
-                    setting_row(ui, "", |ui| {
+                    setting_row(ui, "", |ui, w| {
+                        let fw = ((w - 8.0) / 3.0).max(30.0);
                         for _ in 0..3 {
                             let mut v = 0.5;
-                            ui.add_sized([52.0, 18.0], egui::DragValue::new(&mut v).range(0.0..=1.0).fixed_decimals(4));
+                            ui.add_sized([fw, 18.0], egui::DragValue::new(&mut v).range(0.0..=1.0).fixed_decimals(4));
                         }
                     });
-                    setting_row(ui, "Slice Along Plane", |ui| {
+                    setting_row(ui, "Slice Along Plane", |ui, w| {
+                        let bw = ((w - 8.0) / 3.0).max(30.0);
                         for l in ["YZ", "ZX", "XY"] {
-                            let _ = ui.add_sized([52.0, 18.0], egui::Button::new(l));
+                            let _ = ui.add_sized([bw, 18.0], egui::Button::new(l));
                         }
                     });
                 });
-                ui.label(egui::RichText::new("Active: view-aligned slice line; Shift snaps angle to 10° steps.").small().color(crate::theme::TEXT_DIM));
+                ui.add(egui::Label::new(egui::RichText::new("Active: view-aligned slice line; Shift snaps angle to 10° steps.").small().color(crate::theme::TEXT_DIM)).wrap());
             }
             if crate::theme::fold(ui, "Color Settings") {
-                setting_row(ui, "Line", |ui| {
+                setting_row(ui, "Line", |ui, _| {
                     crate::panels::color_edit(ui, egui::Id::new("mc_color_line"), &mut o.cut_colors.line);
                 });
-                setting_row(ui, "Edge Point", |ui| {
+                setting_row(ui, "Edge Point", |ui, _| {
                     crate::panels::color_edit(ui, egui::Id::new("mc_color_edge"), &mut o.cut_colors.edge);
                 });
-                setting_row(ui, "Vertex Point", |ui| {
+                setting_row(ui, "Vertex Point", |ui, _| {
                     crate::panels::color_edit(ui, egui::Id::new("mc_color_vertex"), &mut o.cut_colors.vertex);
                 });
-                setting_row(ui, "Face Point", |ui| {
+                setting_row(ui, "Face Point", |ui, _| {
                     crate::panels::color_edit(ui, egui::Id::new("mc_color_face"), &mut o.cut_colors.face);
                 });
             }
             if crate::theme::fold(ui, "Live Constraint Options") {
                 unsupported(ui, |ui| {
-                    setting_row(ui, "Wireframe Overlay", |ui| {
+                    setting_row(ui, "Wireframe Overlay", |ui, _| {
                         let mut v = true;
                         ui.checkbox(&mut v, "");
                         let mut c = [0.0, 0.0, 0.0];
                         crate::panels::color_edit(ui, egui::Id::new("mc_lc_wire"), &mut c);
                     });
-                    setting_row(ui, "Mesh Color", |ui| {
+                    setting_row(ui, "Mesh Color", |ui, _| {
                         let mut v = true;
                         ui.checkbox(&mut v, "");
                         let mut c = [0.0, 0.65, 1.0];
                         crate::panels::color_edit(ui, egui::Id::new("mc_lc_mesh"), &mut c);
                     });
-                    setting_row(ui, "Mesh Alpha", |ui| {
+                    setting_row(ui, "Mesh Alpha", |ui, w| {
                         let mut v = true;
                         ui.checkbox(&mut v, "");
                         let mut a = 0.75;
-                        ui.add(egui::DragValue::new(&mut a).range(0.0..=1.0).fixed_decimals(4));
-                        slider_width(ui, 70.0);
+                        let vw = 52.0;
+                        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut a).range(0.0..=1.0).fixed_decimals(4));
+                        ui.spacing_mut().slider_width = slider_width(w, vw + 26.0);
                         ui.add(egui::Slider::new(&mut a, 0.0..=1.0).show_value(false));
                     });
-                    setting_row(ui, "Surface Offset", |ui| {
+                    setting_row(ui, "Surface Offset", |ui, w| {
                         let mut v = false;
                         ui.checkbox(&mut v, "");
                         let mut a = 0.0;
-                        ui.add(egui::DragValue::new(&mut a).range(0.0..=1.0).fixed_decimals(4));
-                        slider_width(ui, 70.0);
+                        let vw = 52.0;
+                        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut a).range(0.0..=1.0).fixed_decimals(4));
+                        ui.spacing_mut().slider_width = slider_width(w, vw + 26.0);
                         ui.add(egui::Slider::new(&mut a, 0.0..=1.0).show_value(false));
                     });
-                    setting_row(ui, "Snap to Backfaces", |ui| {
+                    setting_row(ui, "Snap to Backfaces", |ui, _| {
                         let mut v = false;
                         ui.checkbox(&mut v, "");
                     });
@@ -2285,15 +2296,9 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                     ("Esc:", "Cancel the tool"),
                     ("Ctrl + Shift + RMB:", "Open the Multi-Cut marking menu"),
                 ];
-                egui::Grid::new("multicut_shortcuts").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-                    for (key, desc) in shortcuts {
-                        ui.allocate_ui_with_layout(egui::vec2(128.0, 16.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(*key).strong()).selectable(false));
-                        });
-                        ui.add(egui::Label::new(*desc).wrap());
-                        ui.end_row();
-                    }
-                });
+                for (key, desc) in shortcuts {
+                    ui.add(egui::Label::new(format!("{key}  {desc}")).wrap());
+                }
             }
         }
         Tool::QuadDraw => {
