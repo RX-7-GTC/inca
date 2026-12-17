@@ -3633,7 +3633,12 @@ pub fn op_insert_edge_loop_with(pm: &PolyMesh, a: u32, b: u32, t: f64, multiple:
         let mut ids = vec![];
         for i in 0..k {
             let w = if k == 1 { t } else { (i + 1) as f64 / (k + 1) as f64 };
-            m.v.push(pm.v[x as usize].lerp(pm.v[y as usize], w));
+            let p = if opts.edge_flow && k == 1 {
+                edge_flow_position(pm, &topo, x, y, w, opts.edge_flow_value)
+            } else {
+                pm.v[x as usize].lerp(pm.v[y as usize], w)
+            };
+            m.v.push(p);
             ids.push((m.v.len() - 1) as u32);
         }
         if let Some(hard) = m.edge_hard.as_ref().and_then(|h| h.get(&ekey(x, y).to_string()).copied()) {
@@ -3818,11 +3823,75 @@ pub struct CutOptions {
     pub smoothing_angle: f64,
     /// Number of segments each new cut/loop edge is split into (1 = no extra vertices).
     pub subdivisions: u32,
+    /// Insert with Edge Flow: shift new edge-loop vertices along the surrounding curve.
+    pub edge_flow: bool,
+    /// Adjust Edge Flow weight (0 = linear midpoint, 1 = curvature continuity).
+    pub edge_flow_value: f64,
 }
 
 impl Default for CutOptions {
     fn default() -> Self {
-        CutOptions { smoothing_angle: 180.0, subdivisions: 1 }
+        CutOptions { smoothing_angle: 180.0, subdivisions: 1, edge_flow: false, edge_flow_value: 1.0 }
+    }
+}
+
+/// Continued edge-loop direction through `other -> v`: the incident edge at `v` that shares
+/// no face with edge `(v, other)`. On irregular vertices pick the one closest to straight on.
+fn edge_loop_neighbor(pm: &PolyMesh, topo: &Topo, v: u32, other: u32) -> Option<u32> {
+    let e = topo.edge(v, other)?;
+    let adj = &topo.edge_faces[e];
+    let mut cands = Vec::new();
+    for &ve in topo.vert_edges.get(v as usize)? {
+        let (a, b) = topo.edges[ve];
+        let n = if a == v { b } else { a };
+        if n == other {
+            continue;
+        }
+        if !topo.edge_faces[ve].iter().any(|f| adj.contains(f)) {
+            cands.push(n);
+        }
+    }
+    if cands.len() == 1 {
+        return Some(cands[0]);
+    }
+    let d = pm.v[other as usize] - pm.v[v as usize];
+    cands.into_iter().min_by(|&x, &y| {
+        let vx = pm.v[x as usize] - pm.v[v as usize];
+        let vy = pm.v[y as usize] - pm.v[v as usize];
+        vx.dot(d).total_cmp(&vy.dot(d))
+    })
+}
+
+/// Maya's Edge Flow placement for a new vertex at parameter `t` on edge `a -> b`.
+/// The inserted point starts at the linear split and receives a curvature bubble toward
+/// the intersection of the surrounding edge-loop tangents; 0 gives the plain linear point.
+fn edge_flow_position(pm: &PolyMesh, topo: &Topo, a: u32, b: u32, t: f64, value: f64) -> DVec3 {
+    let base = pm.v[a as usize].lerp(pm.v[b as usize], t);
+    if value == 0.0 || !value.is_finite() || a == b {
+        return base;
+    }
+    let ab = pm.v[b as usize] - pm.v[a as usize];
+    let len = ab.length();
+    if len < 1e-12 {
+        return base;
+    }
+    let dir = ab / len;
+    let u0 = edge_loop_neighbor(pm, topo, a, b)
+        .map(|p| pm.v[a as usize] - pm.v[p as usize])
+        .filter(|v| v.length_squared() > 1e-18)
+        .map(|v| v.normalize())
+        .unwrap_or(dir);
+    let u1 = edge_loop_neighbor(pm, topo, b, a)
+        .map(|p| pm.v[p as usize] - pm.v[b as usize])
+        .filter(|v| v.length_squared() > 1e-18)
+        .map(|v| v.normalize())
+        .unwrap_or(dir);
+    base + (u0 - u1) * (0.35 * value * t * (1.0 - t) * len)
+}
+
+fn apply_edge_flow_points(pm: &PolyMesh, topo: &Topo, m: &mut PolyMesh, pts: &[(u32, u32, f64)], ids: &[u32], value: f64) {
+    for (&(a, b, t), &id) in pts.iter().zip(ids) {
+        m.v[id as usize] = edge_flow_position(pm, topo, a, b, t, value);
     }
 }
 
@@ -4069,6 +4138,10 @@ pub fn op_split_with(pm: &PolyMesh, points: &[SplitPoint], opts: &CutOptions) ->
         })
         .collect();
     let edge_ids = insert_edge_points(&mut m, pm, &edge_pts);
+    if opts.edge_flow {
+        let topo = pm.topo();
+        apply_edge_flow_points(pm, &topo, &mut m, &edge_pts, &edge_ids, opts.edge_flow_value);
+    }
     let mut edge_of: HashMap<u32, (u32, u32)> = HashMap::new();
     for (&(a, b, _), &id) in edge_pts.iter().zip(&edge_ids) {
         edge_of.insert(id, epair(a, b));
@@ -4122,6 +4195,10 @@ fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint], opts: &CutOptions) -> Op
         })
         .collect();
     let edge_ids = insert_edge_points(&mut m, pm, &edge_pts);
+    if opts.edge_flow {
+        let topo = pm.topo();
+        apply_edge_flow_points(pm, &topo, &mut m, &edge_pts, &edge_ids, opts.edge_flow_value);
+    }
     let mut edge_of: HashMap<u32, (u32, u32)> = HashMap::new();
     for (&(a, b, _), &id) in edge_pts.iter().zip(&edge_ids) {
         edge_of.insert(id, epair(a, b));
@@ -5112,7 +5189,7 @@ mod chamfer_split_tests {
     fn cut_subdivisions_split_new_cut_edge_with_uvs() {
         let pm = cube();
         let f = pm.f[0].clone();
-        let opts = CutOptions { smoothing_angle: 180.0, subdivisions: 3 };
+        let opts = CutOptions { smoothing_angle: 180.0, subdivisions: 3, ..CutOptions::default() };
         let r = op_split_with(&pm, &[SplitPoint::Edge(f[0], f[1], 0.5), SplitPoint::Edge(f[2], f[3], 0.5)], &opts);
         assert_eq!(r.mesh.f.len(), pm.f.len() + 1, "subdivisions do not add faces");
         assert_eq!(r.mesh.v.len(), pm.v.len() + 4, "two edge points + two interior cut-edge vertices");
@@ -5137,7 +5214,7 @@ mod chamfer_split_tests {
         let pm = cube();
         let f = pm.f[0].clone();
         let p = f.iter().map(|&v| pm.v[v as usize]).sum::<DVec3>() * 0.25;
-        let opts = CutOptions { smoothing_angle: 0.0, subdivisions: 3 };
+        let opts = CutOptions { smoothing_angle: 0.0, subdivisions: 3, ..CutOptions::default() };
         let r = op_split_with(
             &pm,
             &[SplitPoint::Vertex(f[0]), SplitPoint::Face(0, p), SplitPoint::Edge(f[1], f[2], 0.5)],
@@ -5155,7 +5232,7 @@ mod chamfer_split_tests {
         let pm = cube();
         let f = pm.f[0].clone();
         for (angle, expected_hard) in [(180.0, false), (90.0, false), (0.0, true)] {
-            let opts = CutOptions { smoothing_angle: angle, subdivisions: 1 };
+            let opts = CutOptions { smoothing_angle: angle, subdivisions: 1, ..CutOptions::default() };
             let r = op_split_with(&pm, &[SplitPoint::Edge(f[0], f[1], 0.5), SplitPoint::Edge(f[2], f[3], 0.5)], &opts);
             let eh = r.mesh.edge_hard.as_ref().expect("new edge smoothing override");
             for &(a, b) in r.select_edges.as_ref().unwrap() {
@@ -5170,7 +5247,7 @@ mod chamfer_split_tests {
         let f0 = pm.f[0].clone();
         let base = op_insert_edge_loop(&pm, f0[0], f0[1], 0.5, 1);
         let base_edges = base.select_edges.as_ref().unwrap().len();
-        let opts = CutOptions { smoothing_angle: 0.0, subdivisions: 2 };
+        let opts = CutOptions { smoothing_angle: 0.0, subdivisions: 2, ..CutOptions::default() };
         let r = op_insert_edge_loop_with(&pm, f0[0], f0[1], 0.5, 1, &opts);
         assert_eq!(r.mesh.f.len(), base.mesh.f.len(), "subdivisions do not add faces");
         assert_eq!(r.mesh.v.len(), base.mesh.v.len() + base_edges, "one subdivision vertex per new loop edge");
@@ -5182,7 +5259,7 @@ mod chamfer_split_tests {
         assert!(r.mesh.boundary_loops().is_empty());
         let topo = r.mesh.topo();
         assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2));
-        let soft = op_insert_edge_loop_with(&pm, f0[0], f0[1], 0.5, 1, &CutOptions { smoothing_angle: 180.0, subdivisions: 1 });
+        let soft = op_insert_edge_loop_with(&pm, f0[0], f0[1], 0.5, 1, &CutOptions { smoothing_angle: 180.0, subdivisions: 1, ..CutOptions::default() });
         let eh = soft.mesh.edge_hard.as_ref().expect("loop smoothing override");
         for &(a, b) in soft.select_edges.as_ref().unwrap() {
             assert_eq!(eh.get(&ekey(a, b).to_string()), Some(&false));
@@ -5306,6 +5383,67 @@ mod chamfer_split_tests {
         let zero = op_slice_plane_opts(&pm, DVec3::ZERO, DVec3::X, SliceMode::Extract, DVec3::ZERO, None);
         assert_eq!(zero.mesh.v.len(), 16, "zero offset still disconnects the shells");
         assert_eq!(zero.mesh.boundary_loops().len(), 2);
+    }
+
+    fn profile_tube(radii: &[f64], ys: &[f64], sides: usize) -> PolyMesh {
+        let mut v = Vec::new();
+        for (&r, &y) in radii.iter().zip(ys) {
+            for k in 0..sides {
+                let a = k as f64 / sides as f64 * std::f64::consts::TAU;
+                v.push(DVec3::new(r * a.cos(), y, r * a.sin()));
+            }
+        }
+        let mut f = Vec::new();
+        for i in 0..ys.len() - 1 {
+            for k in 0..sides {
+                let k1 = (k + 1) % sides;
+                f.push(vec![
+                    (i * sides + k) as u32,
+                    (i * sides + k1) as u32,
+                    ((i + 1) * sides + k1) as u32,
+                    ((i + 1) * sides + k) as u32,
+                ]);
+            }
+        }
+        PolyMesh::new(v, f)
+    }
+
+    #[test]
+    fn edge_flow_moves_inserted_loop_to_surface_curvature() {
+        let pm = profile_tube(&[1.0, 1.2, 1.4, 1.2, 1.0], &[-2.0, -1.0, 0.0, 1.0, 2.0], 4);
+        let a = (2 * 4) as u32;
+        let b = (3 * 4) as u32;
+        let lin = op_insert_edge_loop_with(&pm, a, b, 0.5, 1, &CutOptions::default());
+        let find = |m: &PolyMesh| {
+            m.v[pm.v.len()..].iter().copied().find(|p| p.z.abs() < 1e-9 && p.x > 0.0).expect("angle-0 loop vertex")
+        };
+        let lp = find(&lin.mesh);
+        assert!((lp.x - 1.3).abs() < 1e-9 && (lp.y - 0.5).abs() < 1e-9, "linear midpoint {lp:?}");
+        let flow = op_insert_edge_loop_with(&pm, a, b, 0.5, 1, &CutOptions { edge_flow: true, edge_flow_value: 1.0, ..CutOptions::default() });
+        let fp = find(&flow.mesh);
+        assert!((fp.x - 1.335).abs() < 1e-9 && (fp.y - 0.5).abs() < 1e-9, "edge flow position {fp:?}");
+        let flow2 = op_insert_edge_loop_with(&pm, a, b, 0.5, 1, &CutOptions { edge_flow: true, edge_flow_value: 2.0, ..CutOptions::default() });
+        let f2 = find(&flow2.mesh);
+        assert!((f2.x - 1.37).abs() < 1e-9, "adjustEdgeFlow scales linearly {f2:?}");
+        let multi = op_insert_edge_loop_with(&pm, a, b, 0.5, 2, &CutOptions { edge_flow: true, edge_flow_value: 1.0, ..CutOptions::default() });
+        let multi_lin = op_insert_edge_loop_with(&pm, a, b, 0.5, 2, &CutOptions::default());
+        assert_eq!(multi.mesh.v, multi_lin.mesh.v, "Maya disables Edge Flow for multiple edge loops");
+    }
+
+    #[test]
+    fn edge_flow_moves_split_edge_points_off_the_cut_edges() {
+        let pm = profile_tube(&[1.0, 1.2, 1.4, 1.2, 1.0], &[-2.0, -1.0, 0.0, 1.0, 2.0], 4);
+        let pts = [SplitPoint::Edge(8, 12, 0.5), SplitPoint::Edge(9, 13, 0.5)];
+        let lin = op_split_with(&pm, &pts, &CutOptions::default());
+        let flow = op_split_with(&pm, &pts, &CutOptions { edge_flow: true, edge_flow_value: 1.0, ..CutOptions::default() });
+        assert_eq!(lin.mesh.f.len(), flow.mesh.f.len());
+        assert_eq!(lin.mesh.v.len(), flow.mesh.v.len());
+        let a0 = |m: &PolyMesh| m.v[pm.v.len()..].iter().copied().min_by(|a, b| a.z.total_cmp(&b.z)).unwrap();
+        let l0 = a0(&lin.mesh);
+        let f0 = a0(&flow.mesh);
+        assert!((l0.x - 1.3).abs() < 1e-9 && (l0.y - 0.5).abs() < 1e-9, "linear cut point {l0:?}");
+        assert!((f0.x - 1.335).abs() < 1e-9 && (f0.y - 0.5).abs() < 1e-9, "edge-flow cut point {f0:?}");
+        assert_eq!(flow.mesh.f.len(), pm.f.len() + 1, "the face still splits across the flow-adjusted edge points");
     }
 
     #[test]

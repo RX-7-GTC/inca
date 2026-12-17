@@ -85,12 +85,12 @@ pub static OPS: &[OpInfo] = &[
         ],
     },
     OpInfo { ty: "skinCluster", base: "skinCluster", hidden: false, channels: &[] },
-    OpInfo { ty: "polySplitRing", base: "polySplitRing", hidden: false, channels: &[Channel { key: "t", kind: F, min: Some(0.001), max: Some(0.999), label: Some("Weight") }, Channel { key: "multiple", kind: I, min: Some(1.0), max: Some(50.0), label: Some("Number Of Edge Loops") }, ch("smoothingAngle", F, Some(0.0), Some(180.0)), ch("subdivision", I, Some(1.0), Some(100000.0))] },
+    OpInfo { ty: "polySplitRing", base: "polySplitRing", hidden: false, channels: &[Channel { key: "t", kind: F, min: Some(0.001), max: Some(0.999), label: Some("Weight") }, Channel { key: "multiple", kind: I, min: Some(1.0), max: Some(50.0), label: Some("Number Of Edge Loops") }, ch("smoothingAngle", F, Some(0.0), Some(180.0)), ch("subdivision", I, Some(1.0), Some(100000.0)), ch("insertWithEdgeFlow", B, None, None), ch("adjustEdgeFlow", F, None, None)] },
     OpInfo { ty: "deleteComponent", base: "deleteComponent", hidden: false, channels: &[] },
     OpInfo { ty: "polyMergeVert", base: "polyMergeVert", hidden: false, channels: &[ch("threshold", F, Some(0.0), None)] },
     OpInfo { ty: "polyMergeCenter", base: "polyMergeVert", hidden: false, channels: &[] },
     OpInfo { ty: "polyChamferVtx", base: "polyChamfer", hidden: false, channels: &[ch("width", F, Some(0.001), None)] },
-    OpInfo { ty: "polySplit", base: "polySplit", hidden: false, channels: &[ch("smoothingAngle", F, Some(0.0), Some(180.0)), ch("subdivision", I, Some(1.0), Some(100000.0))] },
+    OpInfo { ty: "polySplit", base: "polySplit", hidden: false, channels: &[ch("smoothingAngle", F, Some(0.0), Some(180.0)), ch("subdivision", I, Some(1.0), Some(100000.0)), ch("insertWithEdgeFlow", B, None, None), ch("adjustEdgeFlow", F, None, None)] },
     OpInfo { ty: "polySlicePlane", base: "polySlicePlane", hidden: true, channels: &[] },
     OpInfo { ty: "polyUVSet", base: "polyUVSet", hidden: true, channels: &[] },
     OpInfo { ty: "cluster", base: "cluster", hidden: false, channels: &[ch("envelope", F, Some(0.0), Some(1.0))] },
@@ -218,6 +218,8 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
             let opts = mesh::CutOptions {
                 smoothing_angle: num_or(p, "smoothingAngle", 180.0).clamp(0.0, 180.0),
                 subdivisions: num_or(p, "subdivision", 1.0).round().clamp(1.0, 100000.0) as u32,
+                edge_flow: bool_or(p, "insertWithEdgeFlow", false),
+                edge_flow_value: num_or(p, "adjustEdgeFlow", 1.0),
             };
             mesh::op_insert_edge_loop_with(pm, a, b, num_or(p, "t", 0.5), num_or(p, "multiple", 1.0) as u32, &opts)
         }
@@ -266,6 +268,8 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
             let opts = mesh::CutOptions {
                 smoothing_angle: num_or(p, "smoothingAngle", 180.0).clamp(0.0, 180.0),
                 subdivisions: num_or(p, "subdivision", 1.0).round().clamp(1.0, 100000.0) as u32,
+                edge_flow: bool_or(p, "insertWithEdgeFlow", false),
+                edge_flow_value: num_or(p, "adjustEdgeFlow", 1.0),
             };
             mesh::op_split_with(pm, &pts, &opts)
         }
@@ -411,6 +415,8 @@ mod tests {
             let keys: Vec<&str> = chans.iter().map(|c| c.key).collect();
             assert!(keys.contains(&"smoothingAngle"), "{ty} channels {keys:?}");
             assert!(keys.contains(&"subdivision"), "{ty} channels {keys:?}");
+            assert!(keys.contains(&"insertWithEdgeFlow"), "{ty} channels {keys:?}");
+            assert!(keys.contains(&"adjustEdgeFlow"), "{ty} channels {keys:?}");
         }
         let pm = primitives::generate("polyCube", &Params::new()).unwrap();
         let f = pm.f[0].clone();
@@ -418,6 +424,8 @@ mod tests {
         p.insert("points".into(), serde_json::json!([{"edge": [f[0], f[1]], "t": 0.5}, {"edge": [f[2], f[3]], "t": 0.5}]));
         p.insert("smoothingAngle".into(), serde_json::json!(0.0));
         p.insert("subdivision".into(), serde_json::json!(3));
+        p.insert("insertWithEdgeFlow".into(), serde_json::json!(true));
+        p.insert("adjustEdgeFlow".into(), serde_json::json!(1.5));
         let r = apply("polySplit", &pm, &p, &NoCtx).unwrap();
         let edges = r.select_edges.as_ref().unwrap();
         assert_eq!(edges.len(), 3, "subdivision should split the new cut edge into 3");
@@ -428,6 +436,8 @@ mod tests {
         p.insert("edge".into(), serde_json::json!([f[0], f[1]]));
         p.insert("smoothingAngle".into(), serde_json::json!(0.0));
         p.insert("subdivision".into(), serde_json::json!(2));
+        p.insert("insertWithEdgeFlow".into(), serde_json::json!(true));
+        p.insert("adjustEdgeFlow".into(), serde_json::json!(1.5));
         let r = apply("polySplitRing", &pm, &p, &NoCtx).unwrap();
         let edges = r.select_edges.as_ref().unwrap();
         let base = mesh::op_insert_edge_loop(&pm, f[0], f[1], 0.5, 1);
