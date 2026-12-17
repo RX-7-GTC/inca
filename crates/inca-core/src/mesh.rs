@@ -4234,9 +4234,34 @@ fn op_split_faces(pm: &PolyMesh, points: &[SplitPoint], opts: &CutOptions) -> Op
     OpOut { mesh: m, select_edges: Some(cut_edges), ..Default::default() }
 }
 
+/// How `op_slice_plane_opts` handles the positive side of the slice plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceMode {
+    /// Split crossed faces and keep both sides.
+    Split,
+    /// Delete faces on the positive side.
+    Delete,
+    /// Disconnect and offset the positive-side faces as a separate shell.
+    Extract,
+}
+
 /// Split every face crossed by the plane through `point` with normal `normal`. Crossing points
 /// on edges become shared vertices and the plane intersection becomes shared cut edges.
 pub fn op_slice_plane(pm: &PolyMesh, point: DVec3, normal: DVec3) -> OpOut {
+    op_slice_plane_opts(pm, point, normal, SliceMode::Split, DVec3::ZERO, None)
+}
+
+/// Slice with delete/extract modes. `allowed[fi] == false` leaves that face unsliced and
+/// untouched (used by Ignore Backfaces); split edges shared with allowed faces still receive
+/// their crossing vertex so the sliced front face stays manifold.
+pub fn op_slice_plane_opts(
+    pm: &PolyMesh,
+    point: DVec3,
+    normal: DVec3,
+    mode: SliceMode,
+    extract_offset: DVec3,
+    allowed: Option<&[bool]>,
+) -> OpOut {
     let mut m = pm.clone();
     let n = normal.normalize_or_zero();
     if pm.f.is_empty() || pm.v.is_empty() || n.length_squared() < 0.5 {
@@ -4259,9 +4284,13 @@ pub fn op_slice_plane(pm: &PolyMesh, point: DVec3, normal: DVec3) -> OpOut {
     if !dist.iter().any(|&d| d > 0.0) || !dist.iter().any(|&d| d < 0.0) {
         return OpOut { mesh: m, ..Default::default() };
     }
+    let allowed_face = |fi: usize| allowed.map_or(true, |a| a.get(fi).copied().unwrap_or(false));
     let mut edge_pts: Vec<(u32, u32, f64)> = vec![];
     let mut face_cross: Vec<Vec<Option<(usize, f64)>>> = pm.f.iter().map(|f| vec![None; f.len()]).collect();
     for (fi, f) in pm.f.iter().enumerate() {
+        if !allowed_face(fi) {
+            continue;
+        }
         let nf = f.len();
         for i in 0..nf {
             let (a, b) = (f[i], f[(i + 1) % nf]);
@@ -4274,10 +4303,12 @@ pub fn op_slice_plane(pm: &PolyMesh, point: DVec3, normal: DVec3) -> OpOut {
         }
     }
     let edge_ids = insert_edge_points(&mut m, pm, &edge_pts);
-    for fi in 0..pm.f.len() {
+    let old_n = pm.f.len();
+    let mut neg_idx: Vec<Option<usize>> = vec![None; old_n];
+    for fi in 0..old_n {
         let f = &pm.f[fi];
         let nf = f.len();
-        if !f.iter().any(|&v| dist[v as usize] > 0.0) || !f.iter().any(|&v| dist[v as usize] < 0.0) {
+        if !allowed_face(fi) || !f.iter().any(|&v| dist[v as usize] > 0.0) || !f.iter().any(|&v| dist[v as usize] < 0.0) {
             continue;
         }
         let fuv = pm.face_uv(fi);
@@ -4305,7 +4336,74 @@ pub fn op_slice_plane(pm: &PolyMesh, point: DVec3, normal: DVec3) -> OpOut {
                 *slot = pos_uv;
             }
         }
+        let add_idx = m.f.len();
         m.add_face(neg_ids, neg_uv, mat);
+        neg_idx[fi] = Some(add_idx);
+    }
+    match mode {
+        SliceMode::Split => {}
+        SliceMode::Delete => {
+            let mut keep = vec![true; m.f.len()];
+            for fi in 0..old_n {
+                if let Some(ni) = neg_idx[fi] {
+                    keep[fi] = false;
+                    keep[ni] = true;
+                } else if allowed_face(fi) {
+                    let has_pos = pm.f[fi].iter().any(|&v| dist[v as usize] > 0.0);
+                    let has_neg = pm.f[fi].iter().any(|&v| dist[v as usize] < 0.0);
+                    if has_pos && !has_neg {
+                        keep[fi] = false;
+                    }
+                }
+            }
+            m.retain_faces(&keep);
+            m.compact();
+        }
+        SliceMode::Extract => {
+            let mut pos_face = vec![false; m.f.len()];
+            for fi in 0..old_n {
+                if let Some(ni) = neg_idx[fi] {
+                    pos_face[fi] = true;
+                    pos_face[ni] = false;
+                } else if allowed_face(fi) {
+                    let has_pos = pm.f[fi].iter().any(|&v| dist[v as usize] > 0.0);
+                    let has_neg = pm.f[fi].iter().any(|&v| dist[v as usize] < 0.0);
+                    pos_face[fi] = has_pos && !has_neg;
+                }
+            }
+            let old_v = m.v.len();
+            let mut used_pos = vec![false; old_v];
+            let mut used_other = vec![false; old_v];
+            for (fi, f) in m.f.iter().enumerate() {
+                for &v in f {
+                    if pos_face[fi] {
+                        used_pos[v as usize] = true;
+                    } else {
+                        used_other[v as usize] = true;
+                    }
+                }
+            }
+            let mut dup: Vec<Option<u32>> = vec![None; old_v];
+            for i in 0..old_v {
+                if used_pos[i] && used_other[i] {
+                    let ni = m.v.len() as u32;
+                    m.v.push(m.v[i] + extract_offset);
+                    dup[i] = Some(ni);
+                } else if used_pos[i] {
+                    m.v[i] += extract_offset;
+                }
+            }
+            for fi in 0..m.f.len() {
+                if !pos_face[fi] {
+                    continue;
+                }
+                for v in &mut m.f[fi] {
+                    if let Some(d) = dup[*v as usize] {
+                        *v = d;
+                    }
+                }
+            }
+        }
     }
     OpOut { mesh: m, ..Default::default() }
 }
@@ -5166,6 +5264,63 @@ mod chamfer_split_tests {
                 assert!(uv[i].distance(DVec2::new(p.x, p.y)) < 1e-9, "UV at vertex {v} of face {fi}");
             }
         }
+    }
+
+    #[test]
+    fn plane_slice_delete_removes_positive_side() {
+        let pm = cube();
+        let r = op_slice_plane_opts(&pm, DVec3::ZERO, DVec3::X, SliceMode::Delete, DVec3::ZERO, None);
+        assert_eq!(r.mesh.f.len(), 5, "four negative side halves and the negative cap");
+        assert_eq!(r.mesh.v.len(), 8, "positive-only vertices are compacted away");
+        assert!(r.mesh.v.iter().all(|v| v.x <= 1e-9), "no vertex remains on the positive side");
+        assert!(r.mesh.v.iter().any(|v| v.x.abs() < 1e-9), "cut boundary vertices remain");
+        assert!(!r.mesh.boundary_loops().is_empty(), "deleting a side opens the mesh");
+        for fi in 0..r.mesh.f.len() {
+            assert_eq!(r.mesh.face_uv(fi).expect("UVs survive delete").len(), r.mesh.f[fi].len());
+        }
+    }
+
+    #[test]
+    fn plane_slice_extract_disconnects_and_offsets_positive_side() {
+        let pm = cube();
+        let offset = DVec3::new(0.5, 0.0, 0.0);
+        let r = op_slice_plane_opts(&pm, DVec3::ZERO, DVec3::X, SliceMode::Extract, offset, None);
+        assert_eq!(r.mesh.f.len(), 10, "all crossed faces split, both sides kept");
+        assert_eq!(r.mesh.v.len(), 16, "the four shared cut vertices are duplicated");
+        assert_eq!(r.mesh.boundary_loops().len(), 2, "extract leaves two disconnected shells");
+        let mut pos = HashSet::new();
+        let mut neg = HashSet::new();
+        for (fi, f) in r.mesh.f.iter().enumerate() {
+            let center = r.mesh.face_center(fi);
+            let set = if center.x > 0.0 { &mut pos } else { &mut neg };
+            set.extend(f.iter().copied());
+        }
+        assert!(pos.is_disjoint(&neg), "extracted shell shares no vertex with the remaining mesh");
+        assert!(pos.iter().all(|&v| r.mesh.v[v as usize].x >= 0.5 - 1e-9), "cut vertices of the positive shell moved by the offset");
+        assert!(neg.iter().all(|&v| r.mesh.v[v as usize].x <= 1e-9), "negative shell stayed in place");
+        let max_x = pm.v.iter().map(|v| v.x).fold(f64::NEG_INFINITY, f64::max);
+        assert!(r.mesh.v.iter().any(|v| (v.x - (max_x + 0.5)).abs() < 1e-9), "positive-only vertices moved by the offset");
+        for fi in 0..r.mesh.f.len() {
+            assert_eq!(r.mesh.face_uv(fi).expect("UVs survive extract").len(), r.mesh.f[fi].len());
+        }
+        let zero = op_slice_plane_opts(&pm, DVec3::ZERO, DVec3::X, SliceMode::Extract, DVec3::ZERO, None);
+        assert_eq!(zero.mesh.v.len(), 16, "zero offset still disconnects the shells");
+        assert_eq!(zero.mesh.boundary_loops().len(), 2);
+    }
+
+    #[test]
+    fn plane_slice_ignore_backfaces_slices_only_allowed_faces() {
+        let pm = cube();
+        let fi = (0..pm.f.len()).find(|&i| pm.face_normal(i).z > 0.5).expect("front face");
+        let mut allow = vec![false; pm.f.len()];
+        allow[fi] = true;
+        let r = op_slice_plane_opts(&pm, DVec3::ZERO, DVec3::X, SliceMode::Split, DVec3::ZERO, Some(&allow));
+        assert_eq!(r.mesh.f.len(), pm.f.len() + 1, "only the allowed face splits");
+        assert_eq!(r.mesh.v.len(), pm.v.len() + 2, "the cut meets the allowed face's two crossed edges");
+        assert!(r.mesh.boundary_loops().is_empty(), "unsplit neighbours keep the mesh closed");
+        assert!(r.mesh.topo().edge_faces.iter().all(|fs| fs.len() == 2), "splitting one face keeps manifold edges");
+        let full = op_slice_plane(&pm, DVec3::ZERO, DVec3::X);
+        assert!(r.mesh.f.len() < full.mesh.f.len(), "other crossed faces stay unsplit");
     }
 }
 

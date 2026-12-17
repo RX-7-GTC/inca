@@ -26,6 +26,10 @@ fn default_cut_subdivisions() -> u32 {
     1
 }
 
+fn default_cut_extract_offset() -> [f64; 3] {
+    [0.5, 0.5, 0.5]
+}
+
 /// Maya Color Settings defaults from mtk_initToolOptions.mel.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CutColors {
@@ -59,6 +63,14 @@ pub struct MeshToolOpts {
     #[serde(default = "default_cut_subdivisions")]
     pub cut_subdivisions: u32,
     #[serde(default)]
+    pub cut_ignore_backfaces: bool,
+    #[serde(default)]
+    pub cut_delete_faces: bool,
+    #[serde(default)]
+    pub cut_extract_faces: bool,
+    #[serde(default = "default_cut_extract_offset")]
+    pub cut_extract_offset: [f64; 3],
+    #[serde(default)]
     pub cut_colors: CutColors,
     pub brush: usize,
     pub size: f64,
@@ -73,6 +85,10 @@ impl Default for MeshToolOpts {
             cut_snap_step: default_cut_snap_step(),
             cut_smoothing_angle: default_cut_smoothing_angle(),
             cut_subdivisions: default_cut_subdivisions(),
+            cut_ignore_backfaces: false,
+            cut_delete_faces: false,
+            cut_extract_faces: false,
+            cut_extract_offset: default_cut_extract_offset(),
             cut_colors: CutColors::default(),
             brush: 0,
             size: 1.0,
@@ -1062,36 +1078,138 @@ fn slice_plane(cv: &CamView, rect: Rect, a: Pos2, b: Pos2) -> Option<(DVec3, DVe
     }
 }
 
+/// Orient the slice plane normal toward the left side of the screen drag (y-down screen
+/// coordinates). That is Maya's dotted-line side: the side Delete/Extract acts on.
+fn orient_slice_normal(cv: &CamView, a: Pos2, b: Pos2, n: DVec3) -> DVec3 {
+    let d = b - a;
+    let left_screen = egui::vec2(d.y, -d.x);
+    let on_screen = egui::vec2(n.dot(cv.right) as f32, -n.dot(cv.up) as f32);
+    if on_screen.dot(left_screen) < 0.0 {
+        -n
+    } else {
+        n
+    }
+}
+
+/// Screen-space direction of Maya's dotted perpendicular Delete/Extract indicator.
+fn slice_side_dir(start: Pos2, cur: Pos2) -> Option<egui::Vec2> {
+    let d = cur - start;
+    let len = d.length();
+    (len > 1e-3).then(|| egui::vec2(d.y / len, -d.x / len))
+}
+
+fn draw_slice_side(painter: &egui::Painter, start: Pos2, cur: Pos2, color: Color32) {
+    if let Some(dir) = slice_side_dir(start, cur) {
+        let mid = start + (cur - start) * 0.5;
+        painter.add(egui::Shape::dashed_line(&[mid, mid + dir * 48.0], Stroke::new(1.5, color), 2.0, 4.0));
+    }
+}
+
+fn active_slice_cam(app: &IncaApp) -> Option<CamView> {
+    let vp = app.vps.get(app.active_vp).or_else(|| app.vps.first())?;
+    Some(viewport::cam_view(&app.s, &vp.camera, [vp.rect.width(), vp.rect.height()]))
+}
+
+/// Apply one Slice Tool operation to a mesh using the current Tool Settings options.
+fn apply_slice_to_mesh(
+    app: &mut IncaApp,
+    id: &str,
+    point: DVec3,
+    normal: DVec3,
+    cam: Option<&CamView>,
+    checkpointed: &mut bool,
+) -> bool {
+    let Some(pm) = app.s.node(id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { return false };
+    let wm = app.s.world_matrix(id);
+    let inv = wm.inverse();
+    let lp = inv.transform_point3(point);
+    let ln = wm.transpose().transform_vector3(normal);
+    let ignore_backfaces = app.mesh_opts.cut_ignore_backfaces;
+    let mode = if app.mesh_opts.cut_delete_faces {
+        inca_core::mesh::SliceMode::Delete
+    } else if app.mesh_opts.cut_extract_faces {
+        inca_core::mesh::SliceMode::Extract
+    } else {
+        inca_core::mesh::SliceMode::Split
+    };
+    let offset_world = DVec3::from_array(app.mesh_opts.cut_extract_offset);
+    let offset_local = inv.transform_vector3(offset_world);
+    let allow: Option<Vec<bool>> = ignore_backfaces.then(|| match cam {
+        Some(c) => (0..pm.f.len()).map(|fi| face_front(c, wm, &pm, fi) > 0.0).collect(),
+        None => vec![true; pm.f.len()],
+    });
+    let out = inca_core::mesh::op_slice_plane_opts(&pm, lp, ln, mode, offset_local, allow.as_deref());
+    if out.mesh == pm {
+        return false;
+    }
+    if !*checkpointed {
+        app.s.checkpoint("slice plane");
+        *checkpointed = true;
+    }
+    let mut p = Params::new();
+    p.insert("point".into(), json!([lp.x, lp.y, lp.z]));
+    p.insert("normal".into(), json!([ln.x, ln.y, ln.z]));
+    if let Some(allow) = &allow {
+        p.insert("ignoreBackfaces".into(), json!(true));
+        let visible: Vec<usize> = allow.iter().enumerate().filter_map(|(i, &ok)| ok.then_some(i)).collect();
+        p.insert("visibleFaces".into(), json!(visible));
+    }
+    match mode {
+        inca_core::mesh::SliceMode::Delete => {
+            p.insert("deleteFaces".into(), json!(true));
+        }
+        inca_core::mesh::SliceMode::Extract => {
+            p.insert("extractFaces".into(), json!(true));
+            p.insert("extractOffset".into(), json!([offset_local.x, offset_local.y, offset_local.z]));
+        }
+        inca_core::mesh::SliceMode::Split => {}
+    }
+    app.s.apply_op(id, "polySlicePlane", p, app.history_on);
+    true
+}
+
 fn commit_slice(app: &mut IncaApp, draft: &SliceDraft) -> bool {
     let Some((point, normal)) = slice_plane(&draft.cam, draft.rect, draft.start, draft.cur) else {
         app.warn("Drag a longer line to define the slice plane.");
         return false;
     };
-    let ids = meshes(app);
-    let mut changed = false;
-    for id in ids {
-        let Some(pm) = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { continue };
-        let wm = app.s.world_matrix(&id);
-        let inv = wm.inverse();
-        let lp = inv.transform_point3(point);
-        let ln = wm.transpose().transform_vector3(normal);
-        let out = inca_core::mesh::op_slice_plane(&pm, lp, ln);
-        if out.mesh.v.len() == pm.v.len() && out.mesh.f.len() == pm.f.len() {
-            continue;
-        }
-        if !changed {
-            app.s.checkpoint("slice plane");
-            changed = true;
-        }
-        let mut p = Params::new();
-        p.insert("point".into(), json!([lp.x, lp.y, lp.z]));
-        p.insert("normal".into(), json!([ln.x, ln.y, ln.z]));
-        app.s.apply_op(&id, "polySlicePlane", p, app.history_on);
+    let normal = orient_slice_normal(&draft.cam, draft.start, draft.cur, normal);
+    let mut checkpointed = false;
+    for id in meshes(app) {
+        apply_slice_to_mesh(app, &id, point, normal, Some(&draft.cam), &mut checkpointed);
     }
-    if changed {
+    if checkpointed {
         app.echo("polySlicePlane;");
     }
-    changed
+    checkpointed
+}
+
+/// Slice selected meshes through the center of each mesh's world bounding box along a world
+/// axis plane: 0 = YZ (X normal), 1 = ZX (Y normal), 2 = XY (Z normal).
+fn slice_along_axis(app: &mut IncaApp, axis: usize) -> bool {
+    let normal = match axis {
+        0 => DVec3::X,
+        1 => DVec3::Y,
+        _ => DVec3::Z,
+    };
+    let cam = active_slice_cam(app);
+    let mut checkpointed = false;
+    for id in meshes(app) {
+        let Some(pm) = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { continue };
+        let wm = app.s.world_matrix(&id);
+        let mut pts = pm.v.iter().map(|&p| wm.transform_point3(p));
+        let Some(first) = pts.next() else { continue };
+        let (mut lo, mut hi) = (first, first);
+        for p in pts {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        apply_slice_to_mesh(app, &id, (lo + hi) * 0.5, normal, cam.as_ref(), &mut checkpointed);
+    }
+    if checkpointed {
+        app.echo("polySlicePlane;");
+    }
+    checkpointed
 }
 
 pub fn multi_cut_complete(app: &mut IncaApp) {
@@ -1322,6 +1440,9 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
         app.mesh_tool.slice = Some(draft);
         painter.line_segment([draft.start, draft.cur], Stroke::new(1.5, line_color));
+        if app.mesh_opts.cut_delete_faces || app.mesh_opts.cut_extract_faces {
+            draw_slice_side(painter, draft.start, draft.cur, line_color);
+        }
         for p in [draft.start, draft.cur] {
             painter.rect_filled(Rect::from_center_size(p, vec2(7.0, 7.0)), 0.0, line_color);
         }
@@ -2248,6 +2369,7 @@ fn cut_tool_options(ui: &mut egui::Ui, o: &mut MeshToolOpts) {
 
 /// Tool Settings rows for the mesh tools.
 pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
+    let mut slice_axis: Option<usize> = None;
     let o = &mut app.mesh_opts;
     match app.tool {
         Tool::EdgeLoop => {
@@ -2291,6 +2413,10 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 o.cut_snap_step = default_cut_snap_step();
                 o.cut_smoothing_angle = default_cut_smoothing_angle();
                 o.cut_subdivisions = default_cut_subdivisions();
+                o.cut_ignore_backfaces = false;
+                o.cut_delete_faces = false;
+                o.cut_extract_faces = false;
+                o.cut_extract_offset = default_cut_extract_offset();
                 o.cut_colors = CutColors::default();
             }
             setting_row(ui, "Snap Step %", |ui, w| {
@@ -2303,32 +2429,34 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 cut_tool_options(ui, o);
             }
             if crate::theme::fold(ui, "Slice Tool") {
-                unsupported(ui, |ui| {
-                    setting_row(ui, "Ignore Backfaces", |ui, _| {
-                        let mut v = false;
-                        ui.checkbox(&mut v, "");
-                    });
-                    setting_row(ui, "Delete Faces", |ui, _| {
-                        let mut v = false;
-                        ui.checkbox(&mut v, "");
-                    });
-                    setting_row(ui, "Extract Faces", |ui, _| {
-                        let mut v = false;
-                        ui.checkbox(&mut v, "");
-                    });
-                    setting_row(ui, "", |ui, w| {
-                        let fw = ((w - 8.0) / 3.0).max(30.0);
-                        for _ in 0..3 {
-                            let mut v = 0.5;
-                            ui.add_sized([fw, 18.0], egui::DragValue::new(&mut v).range(0.0..=1.0).fixed_decimals(4));
+                setting_row(ui, "Ignore Backfaces", |ui, _| {
+                    ui.checkbox(&mut o.cut_ignore_backfaces, "");
+                });
+                setting_row(ui, "Delete Faces", |ui, _| {
+                    if ui.checkbox(&mut o.cut_delete_faces, "").changed() && o.cut_delete_faces {
+                        o.cut_extract_faces = false;
+                    }
+                });
+                setting_row(ui, "Extract Faces", |ui, _| {
+                    if ui.checkbox(&mut o.cut_extract_faces, "").changed() && o.cut_extract_faces {
+                        o.cut_delete_faces = false;
+                    }
+                });
+                setting_row(ui, "", |ui, w| {
+                    let fw = ((w - 16.0) / 3.0).max(24.0);
+                    ui.add_enabled_ui(o.cut_extract_faces, |ui| {
+                        for i in 0..3 {
+                            ui.add_sized([fw, 18.0], egui::DragValue::new(&mut o.cut_extract_offset[i]).speed(0.01).fixed_decimals(4));
                         }
                     });
-                    setting_row(ui, "Slice Along Plane", |ui, w| {
-                        let bw = ((w - 8.0) / 3.0).max(30.0);
-                        for l in ["YZ", "ZX", "XY"] {
-                            let _ = ui.add_sized([bw, 18.0], egui::Button::new(l));
+                });
+                setting_row(ui, "Slice Along Plane", |ui, w| {
+                    let bw = ((w - 16.0) / 3.0).max(24.0);
+                    for (i, l) in ["YZ", "ZX", "XY"].iter().enumerate() {
+                        if ui.add_sized([bw, 18.0], egui::Button::new(*l)).on_hover_text("Slice selected meshes through their center along this world plane").clicked() {
+                            slice_axis = Some(i);
                         }
-                    });
+                    }
                 });
                 ui.add(egui::Label::new(egui::RichText::new("Active: view-aligned slice line; Shift snaps angle to 10° steps.").small().color(crate::theme::TEXT_DIM)).wrap());
             }
@@ -2413,6 +2541,9 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
             }
         }
         _ => {}
+    }
+    if let Some(axis) = slice_axis {
+        slice_along_axis(app, axis);
     }
 }
 
@@ -2958,6 +3089,8 @@ mod tests {
         assert_eq!(o.cut_snap_step, 10);
         assert_eq!(o.cut_smoothing_angle, 180.0);
         assert_eq!(o.cut_subdivisions, 1);
+        assert!(!o.cut_ignore_backfaces && !o.cut_delete_faces && !o.cut_extract_faces);
+        assert_eq!(o.cut_extract_offset, [0.5, 0.5, 0.5]);
         assert_eq!(o.cut_colors, CutColors::default());
     }
 
@@ -3549,6 +3682,111 @@ mod tests {
         let topo = after.topo();
         assert!(topo.edge_faces.iter().all(|fs| fs.len() == 2));
         assert_eq!(after.v.len() as i64 - topo.edges.len() as i64 + after.f.len() as i64, 2);
+    }
+
+    /// Delete Faces removes the side to the left of the drag (Maya's dotted-line side).
+    #[test]
+    fn slice_delete_faces_removes_left_of_drag_side() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.active_vp = 0;
+        app.set_tool(Tool::MultiCut);
+        app.mesh_opts.cut_delete_faces = true;
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let (p1, p2) = screen_line_across_mesh(&app, &cube, &cv, rect);
+        let (point, raw) = slice_plane(&cv, rect, p1, p2).expect("slice plane");
+        let normal = orient_slice_normal(&cv, p1, p2, raw);
+        mmb_drag(&ctx, &mut app, &cv, rect, p1, p2, egui::Modifiers::NONE, 0.0);
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert!(after.f.len() < before.f.len(), "Delete Faces must remove one side: {} -> {}", before.f.len(), after.f.len());
+        assert!(!after.boundary_loops().is_empty(), "deleting one side opens the mesh at the slice");
+        let wm = app.s.world_matrix(&cube);
+        let eps = 1e-5;
+        assert!(
+            after.v.iter().all(|&v| (wm.transform_point3(v) - point).dot(normal) <= eps),
+            "kept geometry must stay on the negative side of the oriented plane"
+        );
+        assert!(
+            after.v.iter().any(|&v| (wm.transform_point3(v) - point).dot(normal) < -eps),
+            "the negative side should remain"
+        );
+        app.action("undo");
+        assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f, before.f, "undo restores the deleted side");
+    }
+
+    /// Extract Faces duplicates the cut seam and offsets the positive shell.
+    #[test]
+    fn slice_extract_faces_separates_and_offsets_shell() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, _cv, rect) = cube_scene(&ctx);
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.active_vp = 0;
+        app.set_tool(Tool::MultiCut);
+        app.mesh_opts.cut_extract_faces = true;
+        app.mesh_opts.cut_extract_offset = [0.5, 0.0, 0.0];
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert!(slice_along_axis(&mut app, 0), "YZ slice should change the cube");
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert_eq!(after.f.len(), before.f.len() + 4, "four crossed faces split");
+        assert_eq!(after.v.len(), before.v.len() + 8, "four cut vertices + four duplicated seam vertices");
+        assert_eq!(after.boundary_loops().len(), 2, "extract produces two disconnected shells");
+        let wm = app.s.world_matrix(&cube);
+        let max_before = before.v.iter().map(|&v| wm.transform_point3(v)).map(|v| v.x).fold(f64::NEG_INFINITY, f64::max);
+        let max_after = after.v.iter().map(|&v| wm.transform_point3(v)).map(|v| v.x).fold(f64::NEG_INFINITY, f64::max);
+        assert!((max_after - (max_before + 0.5)).abs() < 1e-6, "positive shell moved by the world X offset: {max_before} -> {max_after}");
+        assert!(after.v.iter().any(|&v| (wm.transform_point3(v).x - 0.5).abs() < 1e-6), "duplicated seam vertex moved by the offset");
+        assert!(after.v.iter().any(|&v| wm.transform_point3(v).x.abs() < 1e-6), "original seam vertex stayed");
+    }
+
+    /// Slice Along Plane deletes the positive world-axis side chosen by the button.
+    #[test]
+    fn slice_along_plane_delete_removes_positive_axis_side() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, _cv, rect) = cube_scene(&ctx);
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.active_vp = 0;
+        app.set_tool(Tool::MultiCut);
+        app.mesh_opts.cut_delete_faces = true;
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert!(slice_along_axis(&mut app, 1), "ZX slice should change the cube");
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert_eq!(after.f.len(), 5, "half cube with four side halves and one cap");
+        assert_eq!(after.v.len(), 8, "positive-only vertices compacted");
+        let wm = app.s.world_matrix(&cube);
+        assert!(after.v.iter().all(|&v| wm.transform_point3(v).y <= 1e-9), "positive Y side removed");
+        let max_before = before.v.iter().map(|&v| wm.transform_point3(v).y).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_before > 0.0 && after.v.iter().any(|&v| wm.transform_point3(v).y < -1e-9));
+    }
+
+    /// Ignore Backfaces passes the active camera's front-facing faces to the slice op.
+    #[test]
+    fn slice_ignore_backfaces_uses_active_camera() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.active_vp = 0;
+        app.set_tool(Tool::MultiCut);
+        app.mesh_opts.cut_ignore_backfaces = true;
+        let pm = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let wm = app.s.world_matrix(&cube);
+        let crossed_visible = (0..pm.f.len())
+            .filter(|&fi| {
+                let f = &pm.f[fi];
+                let has_pos = f.iter().any(|&v| wm.transform_point3(pm.v[v as usize]).x > 1e-9);
+                let has_neg = f.iter().any(|&v| wm.transform_point3(pm.v[v as usize]).x < -1e-9);
+                has_pos && has_neg && face_front(&cv, wm, &pm, fi) > 0.0
+            })
+            .count();
+        assert!(crossed_visible > 0 && crossed_visible < 4, "perspective camera sees only some of the four crossed faces");
+        assert!(slice_along_axis(&mut app, 0), "YZ slice should still cut visible faces");
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert_eq!(after.f.len(), pm.f.len() + crossed_visible, "only front-facing crossed faces split");
+        assert!(after.f.len() < pm.f.len() + 4, "back-facing faces were skipped");
     }
 
     /// A face point in the middle of a cut (and a cut started on a face) must split every

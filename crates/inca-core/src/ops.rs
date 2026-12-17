@@ -6,6 +6,7 @@ use crate::math::DVec3;
 use crate::mesh::{self, OpOut, PolyMesh};
 use crate::params::*;
 use crate::primitives::{self, ch, ChanKind, Channel};
+use std::collections::HashSet;
 
 /// Things an op may need from the scene (input curves / meshes in world space).
 pub trait OpCtx {
@@ -269,13 +270,31 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
             mesh::op_split_with(pm, &pts, &opts)
         }
         "polySlicePlane" => {
-            let vec3 = |k: &str| -> Option<DVec3> {
+            fn vec3(p: &Params, k: &str) -> Option<DVec3> {
                 let a = p.get(k)?.as_array()?;
                 Some(DVec3::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?))
+            }
+            let point = vec3(p, "point").ok_or("polySlicePlane needs a point")?;
+            let normal = vec3(p, "normal").ok_or("polySlicePlane needs a normal")?;
+            let delete = bool_or(p, "deleteFaces", false);
+            let extract = bool_or(p, "extractFaces", false);
+            let mode = if delete {
+                mesh::SliceMode::Delete
+            } else if extract {
+                mesh::SliceMode::Extract
+            } else {
+                mesh::SliceMode::Split
             };
-            let point = vec3("point").ok_or("polySlicePlane needs a point")?;
-            let normal = vec3("normal").ok_or("polySlicePlane needs a normal")?;
-            mesh::op_slice_plane(pm, point, normal)
+            let offset = vec3(p, "extractOffset").unwrap_or(DVec3::splat(0.5));
+            let allow: Option<Vec<bool>> = bool_or(p, "ignoreBackfaces", false).then(|| {
+                let set: HashSet<usize> = p
+                    .get("visibleFaces")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect())
+                    .unwrap_or_default();
+                (0..pm.f.len()).map(|i| set.contains(&i)).collect()
+            });
+            mesh::op_slice_plane_opts(pm, point, normal, mode, offset, allow.as_deref())
         }
         "polyUVSet" => {
             // a full per-face UV set written by the UV Editor
