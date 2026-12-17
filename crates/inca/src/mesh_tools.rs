@@ -936,6 +936,24 @@ fn expanded_cut(app: &mut IncaApp, id: &str, pts: &[CutPt], cams: &[CamView], cv
     out
 }
 
+/// Fixed screen-space angle increment for Shift-snapping MMB slice lines.
+const SLICE_SNAP_STEP_DEG: f32 = 15.0;
+
+/// Snap `cur` around `start` to the nearest angle increment, keeping its distance from `start`.
+fn snap_slice_end(start: Pos2, cur: Pos2, snap: bool) -> Pos2 {
+    if !snap {
+        return cur;
+    }
+    let v = cur - start;
+    let len = v.length();
+    if len < 1e-3 {
+        return cur;
+    }
+    let step = SLICE_SNAP_STEP_DEG.to_radians();
+    let ang = (v.y.atan2(v.x) / step).round() * step;
+    start + vec2(ang.cos(), ang.sin()) * len
+}
+
 /// View-aligned slice plane through the screen line from `a` to `b`. In perspective the plane
 /// contains the camera eye and both cursor rays; in ortho it contains the view direction.
 fn slice_plane(cv: &CamView, rect: Rect, a: Pos2, b: Pos2) -> Option<(DVec3, DVec3)> {
@@ -1096,6 +1114,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
                 // Shift-drag starting on an edge/vertex stays an edge cut-point gesture.
                 let blocked = !from_mmb && cut_pick(app, idx, cv, rect, origin, false, false).is_some_and(|(_, c)| c.edge.is_some() || c.vertex.is_some());
                 if !blocked {
+                    let cur = snap_slice_end(origin, cur, from_mmb && mods.shift);
                     app.mesh_tool.slice = Some(SliceDraft {
                         vp: idx,
                         start: origin,
@@ -1122,7 +1141,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
             // MMB drag previews the full line while held and cuts as soon as it is released.
             if draft.creating.is_some() {
                 if let Some(cur) = cursor {
-                    draft.cur = cur;
+                    draft.cur = snap_slice_end(draft.start, cur, mods.shift);
                 }
                 if !mid_down {
                     draft.creating = None;
@@ -1192,9 +1211,9 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
                             draft.start = draft.grab_start + d;
                             draft.cur = draft.grab_cur + d;
                         } else if g == 0 {
-                            draft.start = cur;
+                            draft.start = snap_slice_end(draft.cur, cur, mods.shift);
                         } else {
-                            draft.cur = cur;
+                            draft.cur = snap_slice_end(draft.start, cur, mods.shift);
                         }
                     }
                 } else {
@@ -1220,7 +1239,8 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         if v == idx {
             painter.rect_filled(Rect::from_center_size(start, vec2(7.0, 7.0)), 0.0, ORANGE);
             if let Some(cur) = cursor {
-                painter.line_segment([start, cur], Stroke::new(1.0, ORANGE));
+                let ghost = snap_slice_end(start, cur, mods.shift);
+                painter.line_segment([start, ghost], Stroke::new(1.0, ORANGE));
             }
             if resp.clicked_by(egui::PointerButton::Secondary) {
                 multi_cut_complete(app);
@@ -1229,10 +1249,11 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
             if mid_released && !ctrl {
                 if let Some(pos) = pointer.press_origin().or(cursor) {
                     if start.distance(pos) >= 4.0 {
+                        let end = snap_slice_end(start, pos, mods.shift);
                         app.mesh_tool.slice = Some(SliceDraft {
                             vp: idx,
                             start,
-                            cur: pos,
+                            cur: end,
                             cam: *cv,
                             rect,
                             creating: None,
@@ -1241,7 +1262,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
                             grab_mmb: false,
                             grab_cursor: start,
                             grab_start: start,
-                            grab_cur: pos,
+                            grab_cur: end,
                         });
                         app.mesh_tool.slice_click = None;
                         app.mesh_tool.mid_cut = None;
@@ -2073,7 +2094,7 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 ui.label("Snap Step %");
                 ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90));
             });
-            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %. Middle-drag quick-slices on release. Shift+drag or two middle-clicks draw an editable slice line; drag either end or the line, or hold the middle button to move the whole line, then Enter/RMB commits (Esc cancels). Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
+            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %. Middle-drag quick-slices on release. Shift+drag or two middle-clicks draw an editable slice line; drag either end or the line, or hold the middle button to move the whole line, then Enter/RMB commits (Esc cancels). Hold Shift during either MMB slice line to snap its angle to 15° steps. Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
         }
         Tool::QuadDraw => {
             ui.label("Click to place dots on the live surface, Shift+click fills the quad around the cursor, drag a dot or vertex to slide it, Ctrl+Shift+click deletes a dot. Enter selects the result.");
@@ -3004,6 +3025,58 @@ mod tests {
             let ray = cv.ray(p, rect);
             assert!(ray.dir.dot(normal).abs() < 1e-9, "screen drag line must lie in the slice plane");
         }
+    }
+
+    #[test]
+    fn snap_slice_end_snaps_to_angle_steps_and_keeps_length() {
+        let start = Pos2::new(100.0, 100.0);
+        let raw = start + vec2(200.0 * (37.0f32).to_radians().cos(), 200.0 * (37.0f32).to_radians().sin());
+        let snapped = snap_slice_end(start, raw, true);
+        let ang = (snapped.y - start.y).atan2(snapped.x - start.x).to_degrees();
+        assert!((ang - 30.0).abs() < 1e-3, "37° should snap to 30°, got {ang}");
+        assert!((snapped.distance(start) - 200.0).abs() < 1e-3, "snapping preserves length");
+        assert_eq!(snap_slice_end(start, raw, false), raw, "without Shift the raw endpoint stays");
+    }
+
+    #[test]
+    fn shift_snaps_mmb_quick_slice_line() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let before = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let center = cv.project(DVec3::ZERO, rect).expect("cube centre on screen");
+        let raw_end = center + vec2(150.0 * (37.0f32).to_radians().cos(), 150.0 * (37.0f32).to_radians().sin());
+        let snapped = snap_slice_end(center, raw_end, true);
+        let (point, normal) = slice_plane(&cv, rect, center, snapped).unwrap();
+        mmb_drag(&ctx, &mut app, &cv, rect, center, raw_end, egui::Modifiers::SHIFT, 0.0);
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert!(after.f.len() > before.f.len(), "Shift+MMB drag should slice");
+        let wm = app.s.world_matrix(&cube);
+        for v in &after.v[before.v.len()..] {
+            let w = wm.transform_point3(*v);
+            assert!((w.dot(normal) - point.dot(normal)).abs() < 1e-6, "Shift+MMB quick slice should use the snapped angle");
+        }
+    }
+
+    #[test]
+    fn shift_snaps_mmb_two_click_slice_line() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.active_vp = 0;
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.set_tool(Tool::MultiCut);
+        let center = cv.project(DVec3::ZERO, rect).expect("cube centre on screen");
+        let raw_end = center + vec2(150.0 * (37.0f32).to_radians().cos(), 150.0 * (37.0f32).to_radians().sin());
+        let snapped = snap_slice_end(center, raw_end, true);
+        click(&ctx, &mut app, &cv, rect, center, egui::PointerButton::Middle, egui::Modifiers::NONE, 0.0);
+        click(&ctx, &mut app, &cv, rect, raw_end, egui::PointerButton::Middle, egui::Modifiers::SHIFT, 1.0);
+        let draft = app.mesh_tool.slice.expect("Shift+second MMB click shows the slice line");
+        assert!(draft.start.distance(center) < 1.0);
+        assert!(draft.cur.distance(snapped) < 1.0, "shift should snap the second click to the 30° ray");
     }
 
     #[test]
