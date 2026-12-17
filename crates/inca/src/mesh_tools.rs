@@ -18,12 +18,34 @@ fn default_cut_snap_step() -> u32 {
     10
 }
 
+/// Maya Color Settings defaults for the Multi-Cut line and point types (linear 0..1 RGB swatches).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CutColors {
+    pub line: [f32; 3],
+    pub edge: [f32; 3],
+    pub vertex: [f32; 3],
+    pub face: [f32; 3],
+}
+
+impl Default for CutColors {
+    fn default() -> Self {
+        CutColors {
+            line: [255.0 / 255.0, 165.0 / 255.0, 40.0 / 255.0],
+            edge: [63.0 / 255.0, 169.0 / 255.0, 255.0 / 255.0],
+            vertex: [255.0 / 255.0, 225.0 / 255.0, 74.0 / 255.0],
+            face: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MeshToolOpts {
     pub edge_loops: u32,
     /// Maya's Multi-Cut "Snap Step %" (default 10 in Maya 2020's mtk_initToolOptions.mel).
     #[serde(default = "default_cut_snap_step")]
     pub cut_snap_step: u32,
+    #[serde(default)]
+    pub cut_colors: CutColors,
     pub brush: usize,
     pub size: f64,
     pub strength: f64,
@@ -32,8 +54,12 @@ pub struct MeshToolOpts {
 
 impl Default for MeshToolOpts {
     fn default() -> Self {
-        MeshToolOpts { edge_loops: 1, cut_snap_step: default_cut_snap_step(), brush: 0, size: 1.0, strength: 0.3, mirror: false }
+        MeshToolOpts { edge_loops: 1, cut_snap_step: default_cut_snap_step(), cut_colors: CutColors::default(), brush: 0, size: 1.0, strength: 0.3, mirror: false }
     }
+}
+
+fn cut_color(c: [f32; 3]) -> Color32 {
+    Color32::from_rgb((c[0].clamp(0.0, 1.0) * 255.0).round() as u8, (c[1].clamp(0.0, 1.0) * 255.0).round() as u8, (c[2].clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 /// A Multi-Cut point: a vertex, or a parameter along an edge (with its world position for drawing).
@@ -1066,6 +1092,9 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     let mods = resp.ctx.input(|i| i.modifiers);
     let ctrl = mods.ctrl || mods.command;
     let snap_step = app.mesh_opts.cut_snap_step;
+    let colors = app.mesh_opts.cut_colors;
+    let (line_color, edge_color, vertex_color, face_color) =
+        (cut_color(colors.line), cut_color(colors.edge), cut_color(colors.vertex), cut_color(colors.face));
     // Maya: Ctrl+Shift inserts a snapped loop before any cut points exist; once a cut is in
     // progress it constrains the next point to the loop-cut path through the last point.
     let loop_mode = ctrl && mods.shift && !app.mesh_tool.cut.is_empty();
@@ -1223,9 +1252,9 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
             }
         }
         app.mesh_tool.slice = Some(draft);
-        painter.line_segment([draft.start, draft.cur], Stroke::new(1.5, ORANGE));
+        painter.line_segment([draft.start, draft.cur], Stroke::new(1.5, line_color));
         for p in [draft.start, draft.cur] {
-            painter.rect_filled(Rect::from_center_size(p, vec2(7.0, 7.0)), 0.0, ORANGE);
+            painter.rect_filled(Rect::from_center_size(p, vec2(7.0, 7.0)), 0.0, line_color);
         }
         if !draft.quick && resp.clicked_by(egui::PointerButton::Secondary) {
             app.mesh_tool.slice = None;
@@ -1237,10 +1266,10 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     // in slice-point mode: only the second MMB click is accepted (no cut points get added).
     if let Some((v, start)) = app.mesh_tool.slice_click {
         if v == idx {
-            painter.rect_filled(Rect::from_center_size(start, vec2(7.0, 7.0)), 0.0, ORANGE);
+            painter.rect_filled(Rect::from_center_size(start, vec2(7.0, 7.0)), 0.0, line_color);
             if let Some(cur) = cursor {
                 let ghost = snap_slice_end(start, cur, mods.shift);
-                painter.line_segment([start, ghost], Stroke::new(1.0, ORANGE));
+                painter.line_segment([start, ghost], Stroke::new(1.0, line_color));
             }
             if resp.clicked_by(egui::PointerButton::Secondary) {
                 multi_cut_complete(app);
@@ -1386,15 +1415,15 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
                 if app.mesh_tool.cut.is_empty() {
                     let w = world_verts_of(&app.s, id);
                     if let Some(a) = w.get(anchor as usize).copied() {
-                        line(painter, cv, rect, &[a, c.w], false, ORANGE);
+                        line(painter, cv, rect, &[a, c.w], false, line_color);
                         if let Some(q) = cv.project(a, rect) {
-                            painter.rect_filled(Rect::from_center_size(q, vec2(7.0, 7.0)), 0.0, Color32::from_rgb(255, 225, 74));
+                            painter.rect_filled(Rect::from_center_size(q, vec2(7.0, 7.0)), 0.0, vertex_color);
                         }
                     }
                 }
-                // Maya's face ghost point is light grey, with the yellow anchored vertex when starting.
+                // Maya's face ghost point uses the Face Point color from Color Settings.
                 if let Some(q) = cv.project(c.w, rect) {
-                    painter.rect_filled(Rect::from_center_size(q, vec2(6.0, 6.0)), 0.0, Color32::from_gray(205));
+                    painter.rect_filled(Rect::from_center_size(q, vec2(6.0, 6.0)), 0.0, face_color);
                 }
             } else {
                 let comp = match (c.vertex, c.edge) {
@@ -1455,7 +1484,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
             }
         }
     }
-    line(painter, cv, rect, &pts, false, YELLOW);
+    line(painter, cv, rect, &pts, false, line_color);
     if let (Some(lp), Some(hit)) = (&loop_path, &loop_at_cursor) {
         if point_hover.is_none() {
             let arc: Vec<Pos2> = loop_arc(lp, hit).iter().filter_map(|p| cv.project(*p, rect)).collect();
@@ -1466,7 +1495,14 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
     }
     for c in &app.mesh_tool.cut {
-        dot(painter, cv, rect, c.w, 6.0, BLUE);
+        let color = if c.vertex.is_some() {
+            vertex_color
+        } else if c.edge.is_some() {
+            edge_color
+        } else {
+            face_color
+        };
+        dot(painter, cv, rect, c.w, 6.0, color);
     }
     if let Some((_, c)) = &point_hover {
         if let Some(q) = cv.project(c.w, rect) {
@@ -1474,7 +1510,7 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
         }
     }
     if let Some((_, c)) = &drag_pt {
-        dot(painter, cv, rect, c.w, 7.0, BLUE);
+        dot(painter, cv, rect, c.w, 7.0, edge_color);
         if let (Some((_, _, t)), Some(q)) = (c.edge, cv.project(c.w, rect)) {
             let txt = format!("{:.0}%", t * 100.0);
             let pos = q + vec2(8.0, -8.0);
@@ -2059,6 +2095,29 @@ pub fn live_point(app: &IncaApp, cv: &CamView, rect: Rect, p: Pos2) -> Option<DV
     hit_mesh(app, cv, rect, p, std::slice::from_ref(l)).map(|h| h.1)
 }
 
+const SETTING_LABEL_W: f32 = 118.0;
+
+fn setting_label(ui: &mut egui::Ui, text: &str) {
+    ui.allocate_ui_with_layout(egui::vec2(SETTING_LABEL_W, 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.add(egui::Label::new(text).selectable(false));
+    });
+}
+
+fn setting_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        setting_label(ui, label);
+        add(ui);
+    });
+}
+
+fn unsupported(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_enabled_ui(false, add).response.on_disabled_hover_text("Not yet supported in Inca");
+}
+
+fn slider_width(ui: &mut egui::Ui, reserved: f32) {
+    ui.spacing_mut().slider_width = (ui.available_width() - reserved).max(50.0);
+}
+
 /// Tool Settings rows for the mesh tools.
 pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
     let o = &mut app.mesh_opts;
@@ -2090,11 +2149,152 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
             ui.label(egui::RichText::new("Ctrl inverts, Shift smooths").color(crate::theme::TEXT_DIM));
         }
         Tool::MultiCut => {
-            ui.horizontal(|ui| {
-                ui.label("Snap Step %");
-                ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90));
+            let mut reset = false;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Reset Tool").on_hover_text("Reset Multi-Cut settings").clicked() {
+                    reset = true;
+                }
             });
-            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %. Middle-drag quick-slices on release. Shift+drag or two middle-clicks draw an editable slice line; drag either end or the line, or hold the middle button to move the whole line, then Enter/RMB commits (Esc cancels). Hold Shift during either MMB slice line to snap its angle to 10° steps. Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
+            if reset {
+                o.cut_snap_step = default_cut_snap_step();
+                o.cut_colors = CutColors::default();
+            }
+            setting_row(ui, "Snap Step %", |ui| {
+                ui.add(egui::DragValue::new(&mut o.cut_snap_step).range(1..=90).speed(1.0));
+                slider_width(ui, 64.0);
+                ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90).show_value(false));
+            });
+            if crate::theme::fold(ui, "Cut / Insert Edge Loop Tool") {
+                unsupported(ui, |ui| {
+                    setting_row(ui, "Smoothing Angle", |ui| {
+                        let mut v = 180.0;
+                        ui.add(egui::DragValue::new(&mut v).range(0.0..=180.0).speed(1.0));
+                        slider_width(ui, 64.0);
+                        ui.add(egui::Slider::new(&mut v, 0.0..=180.0).show_value(false));
+                    });
+                    setting_row(ui, "Edge Flow", |ui| {
+                        let mut v = false;
+                        ui.checkbox(&mut v, "");
+                    });
+                    setting_row(ui, "", |ui| {
+                        let mut v = 1.0;
+                        ui.add(egui::DragValue::new(&mut v).range(0.0..=1.0).fixed_decimals(4));
+                        slider_width(ui, 64.0);
+                        ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false));
+                    });
+                    setting_row(ui, "Subdivisions", |ui| {
+                        let mut v = 1i32;
+                        ui.add(egui::DragValue::new(&mut v).range(1..=50));
+                        slider_width(ui, 64.0);
+                        ui.add(egui::Slider::new(&mut v, 1..=50).show_value(false));
+                    });
+                });
+            }
+            if crate::theme::fold(ui, "Slice Tool") {
+                unsupported(ui, |ui| {
+                    setting_row(ui, "Ignore Backfaces", |ui| {
+                        let mut v = false;
+                        ui.checkbox(&mut v, "");
+                    });
+                    setting_row(ui, "Delete Faces", |ui| {
+                        let mut v = false;
+                        ui.checkbox(&mut v, "");
+                    });
+                    setting_row(ui, "Extract Faces", |ui| {
+                        let mut v = false;
+                        ui.checkbox(&mut v, "");
+                    });
+                    setting_row(ui, "", |ui| {
+                        for _ in 0..3 {
+                            let mut v = 0.5;
+                            ui.add_sized([52.0, 18.0], egui::DragValue::new(&mut v).range(0.0..=1.0).fixed_decimals(4));
+                        }
+                    });
+                    setting_row(ui, "Slice Along Plane", |ui| {
+                        for l in ["YZ", "ZX", "XY"] {
+                            let _ = ui.add_sized([52.0, 18.0], egui::Button::new(l));
+                        }
+                    });
+                });
+                ui.label(egui::RichText::new("Active: view-aligned slice line; Shift snaps angle to 10° steps.").small().color(crate::theme::TEXT_DIM));
+            }
+            if crate::theme::fold(ui, "Color Settings") {
+                setting_row(ui, "Line", |ui| {
+                    crate::panels::color_edit(ui, egui::Id::new("mc_color_line"), &mut o.cut_colors.line);
+                });
+                setting_row(ui, "Edge Point", |ui| {
+                    crate::panels::color_edit(ui, egui::Id::new("mc_color_edge"), &mut o.cut_colors.edge);
+                });
+                setting_row(ui, "Vertex Point", |ui| {
+                    crate::panels::color_edit(ui, egui::Id::new("mc_color_vertex"), &mut o.cut_colors.vertex);
+                });
+                setting_row(ui, "Face Point", |ui| {
+                    crate::panels::color_edit(ui, egui::Id::new("mc_color_face"), &mut o.cut_colors.face);
+                });
+            }
+            if crate::theme::fold(ui, "Live Constraint Options") {
+                unsupported(ui, |ui| {
+                    setting_row(ui, "Wireframe Overlay", |ui| {
+                        let mut v = true;
+                        ui.checkbox(&mut v, "");
+                        let mut c = [0.0, 0.0, 0.0];
+                        crate::panels::color_edit(ui, egui::Id::new("mc_lc_wire"), &mut c);
+                    });
+                    setting_row(ui, "Mesh Color", |ui| {
+                        let mut v = true;
+                        ui.checkbox(&mut v, "");
+                        let mut c = [0.0, 0.65, 1.0];
+                        crate::panels::color_edit(ui, egui::Id::new("mc_lc_mesh"), &mut c);
+                    });
+                    setting_row(ui, "Mesh Alpha", |ui| {
+                        let mut v = true;
+                        ui.checkbox(&mut v, "");
+                        let mut a = 0.75;
+                        ui.add(egui::DragValue::new(&mut a).range(0.0..=1.0).fixed_decimals(4));
+                        slider_width(ui, 70.0);
+                        ui.add(egui::Slider::new(&mut a, 0.0..=1.0).show_value(false));
+                    });
+                    setting_row(ui, "Surface Offset", |ui| {
+                        let mut v = false;
+                        ui.checkbox(&mut v, "");
+                        let mut a = 0.0;
+                        ui.add(egui::DragValue::new(&mut a).range(0.0..=1.0).fixed_decimals(4));
+                        slider_width(ui, 70.0);
+                        ui.add(egui::Slider::new(&mut a, 0.0..=1.0).show_value(false));
+                    });
+                    setting_row(ui, "Snap to Backfaces", |ui| {
+                        let mut v = false;
+                        ui.checkbox(&mut v, "");
+                    });
+                });
+            }
+            if crate::theme::fold(ui, "Keyboard/Mouse Shortcuts") {
+                let shortcuts: &[(&str, &str)] = &[
+                    ("LMB:", "Click to drop a cut point or drag an existing point"),
+                    ("Ctrl + LMB:", "Insert edge loop"),
+                    ("Ctrl + MMB:", "Insert centered edge loop"),
+                    ("Shift + LMB:", "Click an edge for its midpoint, drag along an edge to snap to Snap Step %"),
+                    ("Ctrl + Shift + LMB:", "Snap loop before cuts; constrain to the loop-cut path during a cut"),
+                    ("MMB click:", "Place first / second slice point (two clicks define the slice line)"),
+                    ("MMB drag:", "Quick slice on release"),
+                    ("Shift + MMB:", "Snap MMB slice line angle to 10° steps"),
+                    ("Shift + LMB drag:", "Draw an editable slice line"),
+                    ("MMB hold:", "Move the whole slice line after two clicks"),
+                    ("Backspace / Del:", "Remove last cut point or cancel a pending slice point"),
+                    ("Enter / RMB:", "Complete the cut or commit the slice line"),
+                    ("Esc:", "Cancel the tool"),
+                    ("Ctrl + Shift + RMB:", "Open the Multi-Cut marking menu"),
+                ];
+                egui::Grid::new("multicut_shortcuts").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    for (key, desc) in shortcuts {
+                        ui.allocate_ui_with_layout(egui::vec2(128.0, 16.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(*key).strong()).selectable(false));
+                        });
+                        ui.add(egui::Label::new(*desc).wrap());
+                        ui.end_row();
+                    }
+                });
+            }
         }
         Tool::QuadDraw => {
             ui.label("Click to place dots on the live surface, Shift+click fills the quad around the cursor, drag a dot or vertex to slide it, Ctrl+Shift+click deletes a dot. Enter selects the result.");
@@ -2646,6 +2846,7 @@ mod tests {
         let old = r#"{"edge_loops":1,"brush":0,"size":1.0,"strength":0.3,"mirror":false}"#;
         let o: MeshToolOpts = serde_json::from_str(old).unwrap();
         assert_eq!(o.cut_snap_step, 10);
+        assert_eq!(o.cut_colors, CutColors::default());
     }
 
     #[test]

@@ -1328,7 +1328,13 @@ pub fn right_panel(app: &mut IncaApp, ui: &mut egui::Ui) {
             layer_editor(app, ui);
         }
         RightTab::AttributeEditor => attribute_editor(app, ui),
-        RightTab::ToolSettings => tool_settings(app, ui),
+        RightTab::ToolSettings => {
+            let w = ui.available_width();
+            egui::ScrollArea::vertical().id_salt("toolsettings_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_min_width(w);
+                tool_settings(app, ui);
+            });
+        }
         RightTab::ModelingToolkit => modeling_toolkit(app, ui),
     }
 }
@@ -8968,7 +8974,7 @@ fn tool_settings(app: &mut IncaApp, ui: &mut egui::Ui) {
         Tool::Polygon => "Create Polygon Tool",
         Tool::Joint => "Joint Tool",
         Tool::EdgeLoop => "Insert Edge Loop Tool",
-        Tool::MultiCut => "Multi-Cut Tool",
+        Tool::MultiCut => "Multi-Cut",
         Tool::TargetWeld => "Target Weld Tool",
         Tool::Sculpt => "Sculpt Tool",
         Tool::QuadDraw => "Quad Draw Tool",
