@@ -936,8 +936,8 @@ fn expanded_cut(app: &mut IncaApp, id: &str, pts: &[CutPt], cams: &[CamView], cv
     out
 }
 
-/// Fixed screen-space angle increment for Shift-snapping MMB slice lines.
-const SLICE_SNAP_STEP_DEG: f32 = 15.0;
+/// Fixed screen-space angle increment for Shift-snapping MMB slice lines (10°: 9 steps to 90°).
+const SLICE_SNAP_STEP_DEG: f32 = 10.0;
 
 /// Snap `cur` around `start` to the nearest angle increment, keeping its distance from `start`.
 fn snap_slice_end(start: Pos2, cur: Pos2, snap: bool) -> Pos2 {
@@ -2094,7 +2094,7 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 ui.label("Snap Step %");
                 ui.add(egui::Slider::new(&mut o.cut_snap_step, 1..=90));
             });
-            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %. Middle-drag quick-slices on release. Shift+drag or two middle-clicks draw an editable slice line; drag either end or the line, or hold the middle button to move the whole line, then Enter/RMB commits (Esc cancels). Hold Shift during either MMB slice line to snap its angle to 15° steps. Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
+            ui.label("Click edges / vertices to cut, or faces for an interior point; a cut must end on a vertex or edge (starting on a face also picks its closest vertex). Enter or RMB completes, Backspace/Delete removes the last point. Shift snaps to the Snap Step %. Middle-drag quick-slices on release. Shift+drag or two middle-clicks draw an editable slice line; drag either end or the line, or hold the middle button to move the whole line, then Enter/RMB commits (Esc cancels). Hold Shift during either MMB slice line to snap its angle to 10° steps. Ctrl+click inserts an edge loop, Ctrl+Shift+click snaps the loop to the Snap Step % (before any cut points are placed); with a cut in progress Ctrl+Shift follows the loop-cut path through the last point to the edge you want to reach (Ctrl+middle-click: through the midpoint).");
         }
         Tool::QuadDraw => {
             ui.label("Click to place dots on the live surface, Shift+click fills the quad around the cursor, drag a dot or vertex to slide it, Ctrl+Shift+click deletes a dot. Enter selects the result.");
@@ -3033,7 +3033,7 @@ mod tests {
         let raw = start + vec2(200.0 * (37.0f32).to_radians().cos(), 200.0 * (37.0f32).to_radians().sin());
         let snapped = snap_slice_end(start, raw, true);
         let ang = (snapped.y - start.y).atan2(snapped.x - start.x).to_degrees();
-        assert!((ang - 30.0).abs() < 1e-3, "37° should snap to 30°, got {ang}");
+        assert!((ang - 40.0).abs() < 1e-3, "37° should snap to 40°, got {ang}");
         assert!((snapped.distance(start) - 200.0).abs() < 1e-3, "snapping preserves length");
         assert_eq!(snap_slice_end(start, raw, false), raw, "without Shift the raw endpoint stays");
     }
@@ -3076,7 +3076,7 @@ mod tests {
         click(&ctx, &mut app, &cv, rect, raw_end, egui::PointerButton::Middle, egui::Modifiers::SHIFT, 1.0);
         let draft = app.mesh_tool.slice.expect("Shift+second MMB click shows the slice line");
         assert!(draft.start.distance(center) < 1.0);
-        assert!(draft.cur.distance(snapped) < 1.0, "shift should snap the second click to the 30° ray");
+        assert!(draft.cur.distance(snapped) < 1.0, "shift should snap the second click to the nearest 10° ray");
     }
 
     #[test]
