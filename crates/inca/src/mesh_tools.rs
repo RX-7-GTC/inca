@@ -1105,6 +1105,13 @@ fn draw_slice_side(painter: &egui::Painter, start: Pos2, cur: Pos2, color: Color
     }
 }
 
+/// Maya's Extract Faces offset: the dotted-side normal component along each world axis is
+/// scaled by that axis' offset field (so default 0.5,0.5,0.5 moves 0.5 units along the normal).
+fn extract_displacement(normal: DVec3, offset: [f64; 3]) -> DVec3 {
+    let n = normal.normalize_or_zero();
+    DVec3::new(n.x * offset[0], n.y * offset[1], n.z * offset[2])
+}
+
 fn active_slice_cam(app: &IncaApp) -> Option<CamView> {
     let vp = app.vps.get(app.active_vp).or_else(|| app.vps.first())?;
     Some(viewport::cam_view(&app.s, &vp.camera, [vp.rect.width(), vp.rect.height()]))
@@ -1132,7 +1139,7 @@ fn apply_slice_to_mesh(
     } else {
         inca_core::mesh::SliceMode::Split
     };
-    let offset_world = DVec3::from_array(app.mesh_opts.cut_extract_offset);
+    let offset_world = extract_displacement(normal, app.mesh_opts.cut_extract_offset);
     let offset_local = inv.transform_vector3(offset_world);
     let allow: Option<Vec<bool>> = ignore_backfaces.then(|| match cam {
         Some(c) => (0..pm.f.len()).map(|fi| face_front(c, wm, &pm, fi) > 0.0).collect(),
@@ -3739,6 +3746,47 @@ mod tests {
         assert!((max_after - (max_before + 0.5)).abs() < 1e-6, "positive shell moved by the world X offset: {max_before} -> {max_after}");
         assert!(after.v.iter().any(|&v| (wm.transform_point3(v).x - 0.5).abs() < 1e-6), "duplicated seam vertex moved by the offset");
         assert!(after.v.iter().any(|&v| wm.transform_point3(v).x.abs() < 1e-6), "original seam vertex stayed");
+    }
+
+    #[test]
+    fn extract_offset_follows_plane_normal_components() {
+        let s = 0.5f64.sqrt();
+        let n = DVec3::new(s, 0.0, s);
+        let d = extract_displacement(n, [0.5, 0.5, 0.5]);
+        assert!((d.x - 0.5 * s).abs() < 1e-12 && d.y == 0.0 && (d.z - 0.5 * s).abs() < 1e-12, "{d:?}");
+        let dx = extract_displacement(n, [0.5, 0.0, 0.0]);
+        assert!((dx.x - 0.5 * s).abs() < 1e-12 && dx.y == 0.0 && dx.z == 0.0, "Maya scales each axis by its offset field: {dx:?}");
+    }
+
+    /// Extracted geometry moves toward the dotted side along the plane normal, not along raw XYZ.
+    #[test]
+    fn slice_extract_moves_along_dotted_normal() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let cube = app.s.create_mesh("polyCube", &Params::new(), None);
+        app.mesh_opts.cut_extract_faces = true;
+        app.mesh_opts.cut_extract_offset = [0.5, 0.5, 0.5];
+        let normal = DVec3::new(1.0, 0.0, 0.5).normalize();
+        let mut checkpointed = false;
+        assert!(apply_slice_to_mesh(&mut app, &cube, DVec3::ZERO, normal, None, &mut checkpointed));
+        let mesh = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let mut pos = HashSet::new();
+        let mut neg = HashSet::new();
+        for (fi, f) in mesh.f.iter().enumerate() {
+            let center = mesh.face_center(fi);
+            let set = if center.dot(normal) > 0.0 { &mut pos } else { &mut neg };
+            set.extend(f.iter().copied());
+        }
+        assert!(pos.is_disjoint(&neg), "extracted shell is disconnected");
+        let dist = |v: u32| mesh.v[v as usize].dot(normal);
+        let min_pos = pos.iter().map(|&v| dist(v)).fold(f64::INFINITY, f64::min);
+        let max_neg = neg.iter().map(|&v| dist(v)).fold(f64::NEG_INFINITY, f64::max);
+        assert!((min_pos - 0.5).abs() < 1e-9, "positive shell moved 0.5 along the normal: min {min_pos}");
+        assert!(max_neg <= 1e-9, "negative shell stayed on its side: max {max_neg}");
+        assert!(
+            mesh.v.iter().all(|v| (v.y.abs() - 0.5).abs() < 1e-9),
+            "a normal with no Y component must not move the piece on Y"
+        );
     }
 
     /// Slice Along Plane deletes the positive world-axis side chosen by the button.
