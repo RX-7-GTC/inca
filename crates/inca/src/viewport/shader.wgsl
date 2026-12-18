@@ -32,9 +32,9 @@ struct Draw {
     mvp: mat4x4<f32>,    // view_proj * model, filled per viewport
     tint: vec4<f32>,     // rgb, a = mix amount
     params: vec4<f32>,   // x unlit, y alpha, z specular IOR, w specular intensity
-    params2: vec4<f32>,  // x roughness, y dot half-size, z cull wires/dots, w textured
+    params2: vec4<f32>,  // x roughness, y dot half-size / cull backfaces, z cull wires/dots, w textured
     shadow: vec4<f32>,   // x receives shadows, y casts shadows, z coat, w coat roughness
-    spec: vec4<f32>,     // rgb specular tint (JS specularColor), a metalness
+    spec: vec4<f32>,     // rgb specular tint (JS specularColor), a metalness; lines: backface wire rgb, a enables it
     sheen: vec4<f32>,    // rgb sheenColor * sheen (three.js uniform), a sheen amount
     trans: vec4<f32>,    // x transmission, y thickness (local space)
     image: vec4<f32>,    // image planes: x/y = top-left UV, z/w = size
@@ -638,7 +638,8 @@ fn shade(n_in: vec3<f32>, world: vec3<f32>, base: vec3<f32>, front: bool, rough_
 fn fs_mesh(i: MeshOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32> {
     // the projection flips screen handedness: our counter-clockwise faces arrive as back-facing
     let front = !ff;
-    if (frame.mode.w > 0.5 && !front) {
+    // frame.mode.w = viewport Backface Culling; params2.y = live-surface overlay backface cull
+    if ((frame.mode.w > 0.5 || draw.params2.y > 0.5) && !front) {
         discard;
     }
     var base = mix(i.color, draw.tint.rgb, draw.tint.a);
@@ -797,6 +798,9 @@ struct LineOut {
     @location(1) @interpolate(flat) sa: vec2<f32>,
     @location(2) @interpolate(flat) sb: vec2<f32>,
     @location(3) @interpolate(flat) soft: f32,
+    @location(4) @interpolate(flat) normal: vec3<f32>,
+    @location(5) @interpolate(flat) normal_b: vec3<f32>,
+    @location(6) world: vec3<f32>,
 };
 
 @vertex
@@ -819,6 +823,9 @@ fn vs_line(v: LineIn) -> LineOut {
     o.sa = vec2<f32>(0.0);
     o.sb = vec2<f32>(0.0);
     o.soft = v.soft;
+    o.normal = v.normal;
+    o.normal_b = v.normal_b;
+    o.world = (draw.model * vec4(v.pos, 1.0)).xyz;
     if (v.soft > 0.5) {
         let size = max(frame.post.zw, vec2(1.0));
         let ppp = max(frame.render.z, 1.0);
@@ -849,5 +856,23 @@ fn fs_line(i: LineOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    return i.color;
+    // Live Constraint wireframe overlay: an edge touching a back-facing face (including
+    // silhouette edges shared with a hidden face) uses the lighter backface colour.
+    var color = i.color;
+    if (draw.spec.a > 0.5) {
+        let has_a = dot(i.normal, i.normal) > 0.0;
+        let has_b = dot(i.normal_b, i.normal_b) > 0.0;
+        if (has_a || has_b) {
+            let d = frame.cam_pos.xyz - i.world;
+            let to_cam = select(normalize(d), -frame.cam_dir.xyz, frame.cam_pos.w > 0.5);
+            let na = (draw.normal * vec4(i.normal, 0.0)).xyz;
+            let nb = (draw.normal * vec4(i.normal_b, 0.0)).xyz;
+            let back_a = has_a && dot(na, to_cam) <= 0.0;
+            let back_b = has_b && dot(nb, to_cam) <= 0.0;
+            if (back_a || back_b) {
+                color = vec4(draw.spec.rgb, 1.0);
+            }
+        }
+    }
+    return color;
 }

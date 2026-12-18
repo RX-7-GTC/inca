@@ -1675,6 +1675,13 @@ pub struct LiveConstraintStyle {
     pub alpha: f32,
 }
 
+/// Maya draws backface/silhouette wire edges of the live surface in a bright, unlit tone
+/// of the mesh colour, while the front wire overlay keeps the chosen wire colour.
+fn live_backface_wire(ls: &LiveConstraintStyle) -> [f32; 3] {
+    let c = if ls.mesh_color { ls.color } else { ls.wire_color };
+    c.map(|x| x.clamp(0.0, 1.0).powf(1.0 / 2.2))
+}
+
 /// Draw list for one viewport; uploads changed meshes.
 pub fn build_draws(
     s: &Scene,
@@ -1788,7 +1795,8 @@ pub fn build_draws(
                     if let Some(a) = live_override.filter(|ls| ls.mesh_alpha).map(|ls| ls.alpha.clamp(0.0, 1.0)) {
                         let wp = DVec3::new(wm.w_axis.x as f64, wm.w_axis.y as f64, wm.w_axis.z as f64);
                         if a < 0.999 {
-                            blend_draws.push(((wp - cv.eye).dot(cv.fwd) as f32, DrawCmd { pass: Pass::MeshBlend, geo: Geo::MeshTris(id.clone()), u: u.alpha(a) }));
+                            // Cull hidden faces so a closed live mesh blends once, not front+back.
+                            blend_draws.push(((wp - cv.eye).dot(cv.fwd) as f32, DrawCmd { pass: Pass::MeshBlend, geo: Geo::MeshTris(id.clone()), u: u.alpha(a).cull_backfaces(true) }));
                         } else {
                             draws.push(DrawCmd { pass: Pass::Mesh, geo: Geo::MeshTris(id.clone()), u: u.alpha(1.0) });
                         }
@@ -1813,11 +1821,9 @@ pub fn build_draws(
                     }
                 }
                 let live_wire = live_override.filter(|ls| ls.wire_overlay);
-                let show_wire = !vp.beauty && (live_wire.is_some() || vp.shade == ShadeMode::Wire || vp.wire_on_shaded || selected || in_comp || is_affected || template || !shaded);
+                let show_wire = !vp.beauty && live_wire.is_none() && (vp.shade == ShadeMode::Wire || vp.wire_on_shaded || selected || in_comp || is_affected || template || !shaded);
                 if show_wire {
-                    let c = if let Some(ls) = live_wire {
-                        [ls.wire_color[0], ls.wire_color[1], ls.wire_color[2], 1.0]
-                    } else if in_comp {
+                    let c = if in_comp {
                         C_HILITE
                     } else if vp.shade == ShadeMode::Wire || selected || template || is_affected {
                         sel_col
@@ -1831,6 +1837,15 @@ pub fn build_draws(
                         pass: Pass::Lines,
                         geo: Geo::MeshWire(id.clone()),
                         u: DrawUniform::new(wm).tint([c[0], c[1], c[2]], 1.0).cull_wire(vp.backface),
+                    });
+                }
+                if let Some(ls) = live_wire {
+                    // Drawn after the blended live faces; edges touching a back-facing face
+                    // (including silhouettes) take the bright backface colour.
+                    draws.push(DrawCmd {
+                        pass: Pass::LiveWire,
+                        geo: Geo::MeshWire(id.clone()),
+                        u: DrawUniform::new(wm).tint(ls.wire_color, 1.0).wire_backfaces(live_backface_wire(&ls)),
                     });
                 }
                 // Display > Polygons > Face Centers (off by default, like Maya). The dots are
@@ -3146,6 +3161,15 @@ pub fn scene_bbox(s: &Scene) -> Aabb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_backface_wire_brightens_the_mesh_color() {
+        let ls = LiveConstraintStyle { wire_overlay: true, wire_color: [0.0; 3], mesh_color: true, color: [0.0, 0.33, 1.0], mesh_alpha: true, alpha: 0.75 };
+        let b = live_backface_wire(&ls);
+        assert_eq!(b[0], 0.0);
+        assert!(b[1] > 0.5, "backface wire should read as a light blue: {b:?}");
+        assert!((b[2] - 1.0).abs() < 1e-6);
+    }
 
     /// A parent joint at the origin and a child joint at `child` (world space): (scene, parent).
     fn bone_scene(child: DVec3) -> (Scene, String) {

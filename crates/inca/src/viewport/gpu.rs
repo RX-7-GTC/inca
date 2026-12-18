@@ -204,6 +204,16 @@ impl DrawUniform {
         self.params2[1] = half;
         self
     }
+    /// Discard back-facing triangles in the mesh shader (live-surface face overlay).
+    pub fn cull_backfaces(mut self, on: bool) -> Self {
+        self.params2[1] = if on { 1.0 } else { 0.0 };
+        self
+    }
+    /// Wireframe overlay whose edges touching a back-facing face are drawn in `back`.
+    pub fn wire_backfaces(mut self, back: [f32; 3]) -> Self {
+        self.spec = [back[0], back[1], back[2], 1.0];
+        self
+    }
     /// Cull line endpoints whose normals face away from the camera (see `vs_line`).
     pub fn cull_wire(mut self, on: bool) -> Self {
         self.params2[2] = if on { 1.0 } else { 0.0 };
@@ -250,6 +260,8 @@ pub enum Pass {
     MeshTransmission,
     /// transparent triangles (x-ray, selected-face overlay)
     MeshBlend,
+    /// depth-tested live-surface wireframe overlay, above the blended live faces
+    LiveWire,
     /// depth-tested lines
     Lines,
     /// depth-tested component dots (screen-space quads)
@@ -1526,7 +1538,7 @@ impl Gpu {
                 // three.js transmission target, which only contains opaque geometry
                 &[Pass::ImagePlane, Pass::LinesUnder, Pass::Mesh]
             } else {
-                &[Pass::ImagePlane, Pass::LinesUnder, Pass::Mesh, Pass::MeshTransmission, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LinesTop]
+                &[Pass::ImagePlane, Pass::LinesUnder, Pass::Mesh, Pass::MeshTransmission, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LiveWire, Pass::LinesTop]
             };
             self.draw_cmds(&mut rp, frame, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, first);
         }
@@ -1560,7 +1572,7 @@ impl Gpu {
             rp.set_bind_group(1, &self.draw_bg, &[0]);
             rp.set_bind_group(2, &self.tex_bg, &[]);
             rp.set_bind_group(3, &shadow.bg, &[]);
-            self.draw_cmds(&mut rp, frame, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, &[Pass::MeshTransmission, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LinesTop]);
+            self.draw_cmds(&mut rp, frame, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, &[Pass::MeshTransmission, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LiveWire, Pass::LinesTop]);
         }
         self.queue.submit([enc.finish()]);
     }
@@ -1575,6 +1587,7 @@ impl Gpu {
                 Pass::Mesh => &dp.mesh,
                 Pass::MeshTransmission => &dp.trans,
                 Pass::MeshBlend => &dp.blend,
+                Pass::LiveWire => &dp.line,
                 Pass::Lines => &dp.line,
                 Pass::Points => &dp.point,
                 Pass::LinesTop => &self.line_top_pipe,
