@@ -149,6 +149,8 @@ pub fn common(name: &str) -> Vec<M> {
             A("renameSel"),
             Sep,
             A("addAttribute"),
+            Sep,
+            A("makeLive"),
         ],
         "Display" => vec![
             A("toggleGrid"),
@@ -1020,6 +1022,11 @@ pub fn hotbox(app: &mut IncaApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use egui::{pos2, vec2, Rect};
+
+    #[test]
+    fn modify_menu_offers_make_live() {
+        assert!(common("Modify").iter().any(|m| matches!(m, M::A("makeLive"))));
+    }
 
     #[test]
     fn content_browser_is_only_in_general_editors() {
