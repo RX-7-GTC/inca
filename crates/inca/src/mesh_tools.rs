@@ -34,6 +34,22 @@ fn default_cut_edge_flow_value() -> f64 {
     1.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_live_wire_color() -> [f32; 3] {
+    [0.0, 0.0, 0.0]
+}
+
+fn default_live_mesh_color() -> [f32; 3] {
+    [0.0, 0.33, 1.0]
+}
+
+fn default_live_mesh_alpha() -> f64 {
+    0.75
+}
+
 /// Maya Color Settings defaults from mtk_initToolOptions.mel.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CutColors {
@@ -80,6 +96,24 @@ pub struct MeshToolOpts {
     pub cut_extract_faces: bool,
     #[serde(default = "default_cut_extract_offset")]
     pub cut_extract_offset: [f64; 3],
+    #[serde(default = "default_true")]
+    pub live_wire_overlay: bool,
+    #[serde(default = "default_live_wire_color")]
+    pub live_wire_color: [f32; 3],
+    #[serde(default = "default_true")]
+    pub live_mesh_color_on: bool,
+    #[serde(default = "default_live_mesh_color")]
+    pub live_mesh_color: [f32; 3],
+    #[serde(default = "default_true")]
+    pub live_mesh_alpha_on: bool,
+    #[serde(default = "default_live_mesh_alpha")]
+    pub live_mesh_alpha: f64,
+    #[serde(default)]
+    pub live_surface_offset_on: bool,
+    #[serde(default)]
+    pub live_surface_offset: f64,
+    #[serde(default)]
+    pub live_snap_backfaces: bool,
     #[serde(default)]
     pub cut_colors: CutColors,
     pub brush: usize,
@@ -101,6 +135,15 @@ impl Default for MeshToolOpts {
             cut_delete_faces: false,
             cut_extract_faces: false,
             cut_extract_offset: default_cut_extract_offset(),
+            live_wire_overlay: true,
+            live_wire_color: default_live_wire_color(),
+            live_mesh_color_on: true,
+            live_mesh_color: default_live_mesh_color(),
+            live_mesh_alpha_on: true,
+            live_mesh_alpha: default_live_mesh_alpha(),
+            live_surface_offset_on: false,
+            live_surface_offset: 0.0,
+            live_snap_backfaces: false,
             cut_colors: CutColors::default(),
             brush: 0,
             size: 1.0,
@@ -2107,11 +2150,52 @@ fn quad_surfaces(app: &IncaApp) -> Vec<String> {
     sculpt_targets(app).into_iter().filter(|i| Some(i) != t.as_ref()).collect()
 }
 
+/// Ray hit on the live surface with the Snap to Backfaces option applied: by default only a
+/// camera-facing face can be snapped to; ignoring normals allows reversed/back faces.
+fn live_surface_hit(app: &IncaApp, cv: &CamView, rect: Rect, p: Pos2) -> Option<(String, DVec3, DVec3)> {
+    let id = app.live_surface.clone().filter(|l| app.s.node(l).is_some())?;
+    let hit = hit_mesh(app, cv, rect, p, std::slice::from_ref(&id))?;
+    if !app.mesh_opts.live_snap_backfaces {
+        let view = if cv.ortho { -cv.fwd } else { (cv.eye - hit.1).normalize_or_zero() };
+        if hit.2.dot(view) <= 0.0 {
+            return None;
+        }
+    }
+    Some(hit)
+}
+
+/// Offset a point off the live surface by the Surface Offset option (or a small fallback to
+/// avoid z-fighting). With Snap to Backfaces the offset ignores reversed normals and goes
+/// toward the camera side.
+fn offset_off_surface(app: &IncaApp, id: &str, w: DVec3, n: DVec3, cv: &CamView, fallback: f64) -> DVec3 {
+    let is_live = app.live_surface.as_deref() == Some(id);
+    let dist = if is_live && app.mesh_opts.live_surface_offset_on {
+        app.mesh_opts.live_surface_offset
+    } else {
+        fallback
+    };
+    if dist == 0.0 {
+        return w;
+    }
+    let mut dir = n;
+    if is_live && app.mesh_opts.live_snap_backfaces {
+        let view = if cv.ortho { -cv.fwd } else { (cv.eye - w).normalize_or_zero() };
+        if dir.dot(view) < 0.0 {
+            dir = -dir;
+        }
+    }
+    w + dir * dist
+}
+
 /// A point on the live surface, nudged off it so new faces don't z-fight.
 fn surface_point(app: &IncaApp, cv: &CamView, rect: Rect, p: Pos2) -> Option<DVec3> {
-    let (id, w, n) = hit_mesh(app, cv, rect, p, &quad_surfaces(app))?;
-    let off = app.s.world_bbox(&id).size().length() * 0.003;
-    Some(w + n * off)
+    let (id, w, n) = if app.live_surface.as_ref().is_some_and(|l| app.s.node(l).is_some()) {
+        live_surface_hit(app, cv, rect, p)?
+    } else {
+        hit_mesh(app, cv, rect, p, &quad_surfaces(app))?
+    };
+    let fallback = app.s.world_bbox(&id).size().length() * 0.003;
+    Some(offset_off_surface(app, &id, w, n, cv, fallback))
 }
 
 fn quad_candidates(app: &IncaApp) -> Vec<(QuadPick, DVec3)> {
@@ -2339,8 +2423,8 @@ pub fn make_live(app: &mut IncaApp) {
 
 /// Point on the live surface under the cursor (creation tools draw on it).
 pub fn live_point(app: &IncaApp, cv: &CamView, rect: Rect, p: Pos2) -> Option<DVec3> {
-    let l = app.live_surface.as_ref().filter(|l| app.s.node(l).is_some())?;
-    hit_mesh(app, cv, rect, p, std::slice::from_ref(l)).map(|h| h.1)
+    let (id, w, n) = live_surface_hit(app, cv, rect, p)?;
+    Some(offset_off_surface(app, &id, w, n, cv, 0.0))
 }
 
 /// One labeled row inside the narrow Tool Settings dock. The control area gets an explicit
@@ -2358,10 +2442,6 @@ fn setting_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui, f
             add(ui, ctl_w);
         });
     });
-}
-
-fn unsupported(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.add_enabled_ui(false, add).response.on_disabled_hover_text("Not yet supported in Inca");
 }
 
 fn slider_width(w: f32, reserved: f32) -> f32 {
@@ -2401,6 +2481,46 @@ fn cut_tool_options(ui: &mut egui::Ui, o: &mut MeshToolOpts, edge_flow_ok: bool)
         if ui.add(egui::Slider::new(&mut s, 1..=10).show_value(false)).changed() {
             o.cut_subdivisions = s.max(1) as u32;
         }
+    });
+}
+
+/// Live Constraint Options shared by Multi-Cut and Quad Draw.
+fn live_constraint_options(ui: &mut egui::Ui, o: &mut MeshToolOpts) {
+    setting_row(ui, "Wireframe Overlay", |ui, _| {
+        ui.checkbox(&mut o.live_wire_overlay, "");
+        ui.add_enabled_ui(o.live_wire_overlay, |ui| {
+            crate::panels::color_edit(ui, egui::Id::new("mc_lc_wire"), &mut o.live_wire_color);
+        });
+    });
+    setting_row(ui, "Mesh Color", |ui, _| {
+        ui.checkbox(&mut o.live_mesh_color_on, "");
+        ui.add_enabled_ui(o.live_mesh_color_on, |ui| {
+            crate::panels::color_edit(ui, egui::Id::new("mc_lc_mesh"), &mut o.live_mesh_color);
+        });
+    });
+    setting_row(ui, "Mesh Alpha", |ui, w| {
+        let vw = 52.0;
+        ui.checkbox(&mut o.live_mesh_alpha_on, "");
+        ui.add_enabled_ui(o.live_mesh_alpha_on, |ui| {
+            ui.add_sized([vw, 18.0], egui::DragValue::new(&mut o.live_mesh_alpha).range(0.0..=1.0).speed(0.01).fixed_decimals(4));
+            ui.spacing_mut().slider_width = slider_width(w, vw + 26.0);
+            ui.add(egui::Slider::new(&mut o.live_mesh_alpha, 0.0..=1.0).show_value(false));
+        });
+    });
+    setting_row(ui, "Surface Offset", |ui, w| {
+        let vw = 52.0;
+        ui.checkbox(&mut o.live_surface_offset_on, "");
+        ui.add_enabled_ui(o.live_surface_offset_on, |ui| {
+            ui.add_sized([vw, 18.0], egui::DragValue::new(&mut o.live_surface_offset).range(-100.0..=100.0).speed(0.01).fixed_decimals(4));
+            let mut s = o.live_surface_offset.clamp(0.0, 0.1);
+            ui.spacing_mut().slider_width = slider_width(w, vw + 26.0);
+            if ui.add(egui::Slider::new(&mut s, 0.0..=0.1).show_value(false)).changed() {
+                o.live_surface_offset = s;
+            }
+        });
+    });
+    setting_row(ui, "Snap to Backfaces", |ui, _| {
+        ui.checkbox(&mut o.live_snap_backfaces, "");
     });
 }
 
@@ -2457,6 +2577,15 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 o.cut_delete_faces = false;
                 o.cut_extract_faces = false;
                 o.cut_extract_offset = default_cut_extract_offset();
+                o.live_wire_overlay = true;
+                o.live_wire_color = default_live_wire_color();
+                o.live_mesh_color_on = true;
+                o.live_mesh_color = default_live_mesh_color();
+                o.live_mesh_alpha_on = true;
+                o.live_mesh_alpha = default_live_mesh_alpha();
+                o.live_surface_offset_on = false;
+                o.live_surface_offset = 0.0;
+                o.live_snap_backfaces = false;
                 o.cut_colors = CutColors::default();
             }
             setting_row(ui, "Snap Step %", |ui, w| {
@@ -2515,42 +2644,7 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
                 });
             }
             if crate::theme::fold(ui, "Live Constraint Options") {
-                unsupported(ui, |ui| {
-                    setting_row(ui, "Wireframe Overlay", |ui, _| {
-                        let mut v = true;
-                        ui.checkbox(&mut v, "");
-                        let mut c = [0.0, 0.0, 0.0];
-                        crate::panels::color_edit(ui, egui::Id::new("mc_lc_wire"), &mut c);
-                    });
-                    setting_row(ui, "Mesh Color", |ui, _| {
-                        let mut v = true;
-                        ui.checkbox(&mut v, "");
-                        let mut c = [0.0, 0.65, 1.0];
-                        crate::panels::color_edit(ui, egui::Id::new("mc_lc_mesh"), &mut c);
-                    });
-                    setting_row(ui, "Mesh Alpha", |ui, w| {
-                        let mut v = true;
-                        ui.checkbox(&mut v, "");
-                        let mut a = 0.75;
-                        let vw = 52.0;
-                        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut a).range(0.0..=1.0).fixed_decimals(4));
-                        ui.spacing_mut().slider_width = slider_width(w, vw + 26.0);
-                        ui.add(egui::Slider::new(&mut a, 0.0..=1.0).show_value(false));
-                    });
-                    setting_row(ui, "Surface Offset", |ui, w| {
-                        let mut v = false;
-                        ui.checkbox(&mut v, "");
-                        let mut a = 0.0;
-                        let vw = 52.0;
-                        ui.add_sized([vw, 18.0], egui::DragValue::new(&mut a).range(0.0..=1.0).fixed_decimals(4));
-                        ui.spacing_mut().slider_width = slider_width(w, vw + 26.0);
-                        ui.add(egui::Slider::new(&mut a, 0.0..=1.0).show_value(false));
-                    });
-                    setting_row(ui, "Snap to Backfaces", |ui, _| {
-                        let mut v = false;
-                        ui.checkbox(&mut v, "");
-                    });
-                });
+                live_constraint_options(ui, o);
             }
             if crate::theme::fold(ui, "Keyboard/Mouse Shortcuts") {
                 let shortcuts: &[(&str, &str)] = &[
@@ -2578,6 +2672,9 @@ pub fn settings(app: &mut IncaApp, ui: &mut egui::Ui) {
             ui.label("Click to place dots on the live surface, Shift+click fills the quad around the cursor, drag a dot or vertex to slide it, Ctrl+Shift+click deletes a dot. Enter selects the result.");
             if ui.button("Clear dots").clicked() {
                 app.mesh_tool.dots.clear();
+            }
+            if crate::theme::fold(ui, "Live Constraint Options") {
+                live_constraint_options(ui, o);
             }
         }
         _ => {}
@@ -3133,6 +3230,11 @@ mod tests {
         assert_eq!(o.cut_edge_flow_value, 1.0);
         assert!(!o.cut_ignore_backfaces && !o.cut_delete_faces && !o.cut_extract_faces);
         assert_eq!(o.cut_extract_offset, [0.5, 0.5, 0.5]);
+        assert!(o.live_wire_overlay && o.live_wire_color == [0.0, 0.0, 0.0]);
+        assert!(o.live_mesh_color_on && o.live_mesh_color == [0.0, 0.33, 1.0]);
+        assert!(o.live_mesh_alpha_on && o.live_mesh_alpha == 0.75);
+        assert!(!o.live_surface_offset_on && o.live_surface_offset == 0.0);
+        assert!(!o.live_snap_backfaces);
         assert_eq!(o.cut_colors, CutColors::default());
     }
 
@@ -3440,6 +3542,38 @@ mod tests {
         let hist = app.s.history_node(&cube, hi).expect("polySplit history node");
         assert_eq!(hist.params.get("insertWithEdgeFlow").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(hist.params.get("adjustEdgeFlow").and_then(|v| v.as_f64()), Some(1.5));
+    }
+
+    /// Live Constraint Options: Surface Offset controls dot height and Snap to Backfaces
+    /// allows snapping to a live surface whose face normal points away from the camera.
+    #[test]
+    fn live_constraints_offset_and_backface_snapping() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let quad = app.s.create_mesh_from(
+            inca_core::mesh::PolyMesh::new(
+                vec![DVec3::new(-1.0, -1.0, 0.0), DVec3::new(-1.0, 1.0, 0.0), DVec3::new(1.0, 1.0, 0.0), DVec3::new(1.0, -1.0, 0.0)],
+                vec![vec![0, 1, 2, 3]],
+            ),
+            "backQuad",
+            None,
+            None,
+        );
+        app.live_surface = Some(quad);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let persp = app.s.find("persp").unwrap();
+        let cv = viewport::cam_view(&app.s, &persp, [rect.width(), rect.height()]);
+        let p = cv.project(DVec3::ZERO, rect).unwrap();
+        assert!(live_point(&app, &cv, rect, p).is_none(), "back-facing live surface is skipped by default");
+        app.mesh_opts.live_snap_backfaces = true;
+        let hit = live_point(&app, &cv, rect, p).expect("Snap to Backfaces accepts it");
+        assert!(hit.distance(DVec3::ZERO) < 1e-5, "Snap to Backfaces accepts a back-facing hit: {hit:?}");
+        app.mesh_opts.live_surface_offset_on = true;
+        app.mesh_opts.live_surface_offset = 0.25;
+        let hit = live_point(&app, &cv, rect, p).expect("offset live point");
+        assert!((hit.length() - 0.25).abs() < 1e-9, "Surface Offset moves dots off the live surface: {hit:?}");
+        let view = (cv.eye - DVec3::ZERO).normalize_or_zero();
+        assert!(hit.dot(view) > 0.0, "with reversed normals the offset still goes toward the camera side");
     }
 
     /// Ctrl+Z while points are still being placed removes them one by one, not the tool session.

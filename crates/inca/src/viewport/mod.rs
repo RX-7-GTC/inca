@@ -1664,6 +1664,17 @@ fn image_plane_draws(s: &Scene, cv: &CamView, g: &mut Gpu, cam: Option<&str>, sh
     out.into_iter().map(|(_, d)| d).collect()
 }
 
+/// Visual overrides for the active live surface (Live Constraint Options).
+#[derive(Clone, Copy, Debug)]
+pub struct LiveConstraintStyle {
+    pub wire_overlay: bool,
+    pub wire_color: [f32; 3],
+    pub mesh_color: bool,
+    pub color: [f32; 3],
+    pub mesh_alpha: bool,
+    pub alpha: f32,
+}
+
 /// Draw list for one viewport; uploads changed meshes.
 pub fn build_draws(
     s: &Scene,
@@ -1676,8 +1687,12 @@ pub fn build_draws(
     soft: Option<(f64, bool)>,
     smooth_divisions: u32,
     soft_hard: &std::collections::HashSet<String>,
+    live_surface: Option<&str>,
+    live_style: Option<LiveConstraintStyle>,
 ) -> Vec<DrawCmd> {
     let active_cam = camera_id(s, &vp.camera);
+    let live_style = if vp.beauty { None } else { live_style };
+    let live_surface = live_surface.filter(|_| live_style.is_some());
     let mut draws: Vec<DrawCmd> = image_plane_draws(s, cv, g, active_cam.as_deref(), !vp.beauty);
     // transparent meshes, sorted back-to-front like three.js's transparent pass
     let mut blend_draws: Vec<(f32, DrawCmd)> = vec![];
@@ -1751,6 +1766,7 @@ pub fn build_draws(
                 }
                 let pbr = s.material(&m.material).map(|x| x.pbr()).unwrap_or_default();
                 let in_comp = hilite.contains(&id) && !vp.beauty;
+                let live_override = live_style.filter(|_| live_surface == Some(id.as_str()));
                 // Render Stats flags (JS defaults mesh.castShadow/receiveShadow to true)
                 let cast_shadows = n.extra.get("castShadows").and_then(|v| v.as_bool()).unwrap_or(true);
                 let receive_shadows = n.extra.get("receiveShadows").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -1761,31 +1777,47 @@ pub fn build_draws(
                     if pbr.unlit {
                         u = u.unlit();
                     }
+                    if let Some(ls) = live_override.filter(|ls| ls.mesh_color) {
+                        u = u.tint(ls.color, 1.0).textured(false);
+                    }
                     let xray = vp.xray || n.xray;
                     // three.js sets `material.transparent` when an alpha map is assigned, even
                     // with opacity 1, so those meshes use the sorted transparent pass.
                     let alpha_map = !xray && textured && mesh_has_alpha_map(s, m);
-                    // Standard Surface transmission (JS `material.transmission`): three.js draws
-                    // these after the opaque scene and samples the refracted screen colour.
-                    match mesh_pass(&pbr, xray, alpha_map) {
-                        Pass::MeshTransmission => {
-                            let wp = DVec3::new(wm.w_axis.x as f64, wm.w_axis.y as f64, wm.w_axis.z as f64);
-                            trans_draws.push(((wp - cv.eye).dot(cv.fwd) as f32, DrawCmd { pass: Pass::MeshTransmission, geo: Geo::MeshTris(id.clone()), u: u.transmission(pbr.transmission, pbr.thickness).alpha(pbr.opacity) }));
-                        }
-                        Pass::MeshBlend => {
-                            // JS: opacity = min(material opacity, 0.5), depth write off. Unlike the old
-                            // viewport, opacity 0 stays fully transparent (the JS clamps to [0, 1]).
-                            let a = if xray { pbr.opacity.min(0.5) } else { pbr.opacity };
-                            // three.js sorts the transparent pass back-to-front by world position
-                            let wp = DVec3::new(wm.w_axis.x as f64, wm.w_axis.y as f64, wm.w_axis.z as f64);
+                    // Live Constraint Options > Mesh Alpha overrides the active surface opacity.
+                    if let Some(a) = live_override.filter(|ls| ls.mesh_alpha).map(|ls| ls.alpha.clamp(0.0, 1.0)) {
+                        let wp = DVec3::new(wm.w_axis.x as f64, wm.w_axis.y as f64, wm.w_axis.z as f64);
+                        if a < 0.999 {
                             blend_draws.push(((wp - cv.eye).dot(cv.fwd) as f32, DrawCmd { pass: Pass::MeshBlend, geo: Geo::MeshTris(id.clone()), u: u.alpha(a) }));
+                        } else {
+                            draws.push(DrawCmd { pass: Pass::Mesh, geo: Geo::MeshTris(id.clone()), u: u.alpha(1.0) });
                         }
-                        _ => draws.push(DrawCmd { pass: Pass::Mesh, geo: Geo::MeshTris(id.clone()), u }),
+                    } else {
+                        // Standard Surface transmission (JS `material.transmission`): three.js draws
+                        // these after the opaque scene and samples the refracted screen colour.
+                        match mesh_pass(&pbr, xray, alpha_map) {
+                            Pass::MeshTransmission => {
+                                let wp = DVec3::new(wm.w_axis.x as f64, wm.w_axis.y as f64, wm.w_axis.z as f64);
+                                trans_draws.push(((wp - cv.eye).dot(cv.fwd) as f32, DrawCmd { pass: Pass::MeshTransmission, geo: Geo::MeshTris(id.clone()), u: u.transmission(pbr.transmission, pbr.thickness).alpha(pbr.opacity) }));
+                            }
+                            Pass::MeshBlend => {
+                                // JS: opacity = min(material opacity, 0.5), depth write off. Unlike the old
+                                // viewport, opacity 0 stays fully transparent (the JS clamps to [0, 1]).
+                                let a = if xray { pbr.opacity.min(0.5) } else { pbr.opacity };
+                                // three.js sorts the transparent pass back-to-front by world position
+                                let wp = DVec3::new(wm.w_axis.x as f64, wm.w_axis.y as f64, wm.w_axis.z as f64);
+                                blend_draws.push(((wp - cv.eye).dot(cv.fwd) as f32, DrawCmd { pass: Pass::MeshBlend, geo: Geo::MeshTris(id.clone()), u: u.alpha(a) }));
+                            }
+                            _ => draws.push(DrawCmd { pass: Pass::Mesh, geo: Geo::MeshTris(id.clone()), u }),
+                        }
                     }
                 }
-                let show_wire = !vp.beauty && (vp.shade == ShadeMode::Wire || vp.wire_on_shaded || selected || in_comp || is_affected || template || !shaded);
+                let live_wire = live_override.filter(|ls| ls.wire_overlay);
+                let show_wire = !vp.beauty && (live_wire.is_some() || vp.shade == ShadeMode::Wire || vp.wire_on_shaded || selected || in_comp || is_affected || template || !shaded);
                 if show_wire {
-                    let c = if in_comp {
+                    let c = if let Some(ls) = live_wire {
+                        [ls.wire_color[0], ls.wire_color[1], ls.wire_color[2], 1.0]
+                    } else if in_comp {
                         C_HILITE
                     } else if vp.shade == ShadeMode::Wire || selected || template || is_affected {
                         sel_col

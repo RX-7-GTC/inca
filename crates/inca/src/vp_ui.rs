@@ -238,6 +238,16 @@ fn vp_render_key(app: &IncaApp, idx: usize, px: [u32; 2], cv: &CamView) -> u64 {
     let mut live: Vec<String> = app.vp_state.live_meshes().into_iter().collect();
     live.sort();
     live.hash(&mut h);
+    format!("{:?}", app.tool).hash(&mut h);
+    app.live_surface.hash(&mut h);
+    let o = &app.mesh_opts;
+    o.live_wire_overlay.hash(&mut h);
+    o.live_mesh_color_on.hash(&mut h);
+    o.live_mesh_alpha_on.hash(&mut h);
+    o.live_mesh_alpha.to_bits().hash(&mut h);
+    for c in o.live_wire_color.into_iter().chain(o.live_mesh_color) {
+        c.to_bits().hash(&mut h);
+    }
     // Display > Polygons > Soft/Hard Edges changes the drawn wire without a scene change
     let mut soft_hard: Vec<&String> = app.overlay_softhard.iter().collect();
     soft_hard.sort();
@@ -321,7 +331,20 @@ fn pane(app: &mut IncaApp, ui: &mut egui::Ui, frame: &mut eframe::Frame, idx: us
         if force_render || app.vp_state.render_keys[idx] != Some(render_key) {
             let live = app.vp_state.live_meshes();
             let soft = app.soft.on.then_some((app.soft.radius, app.soft.linear));
-            let mut draws = viewport::build_draws(&app.s, &app.vps[idx], &cv, gpu, &mut app.smooth_cache, &live, &mut app.mesh_cache, soft, app.prefs.smooth_divisions, &app.overlay_softhard);
+            let live_surface = app.live_surface.clone();
+            let live_id = live_surface.as_deref().filter(|id| app.s.node(id).is_some());
+            let live_style = live_id.filter(|_| matches!(app.tool, Tool::MultiCut | Tool::QuadDraw)).map(|_| {
+                let o = &app.mesh_opts;
+                viewport::LiveConstraintStyle {
+                    wire_overlay: o.live_wire_overlay,
+                    wire_color: o.live_wire_color,
+                    mesh_color: o.live_mesh_color_on,
+                    color: o.live_mesh_color,
+                    mesh_alpha: o.live_mesh_alpha_on,
+                    alpha: o.live_mesh_alpha as f32,
+                }
+            });
+            let mut draws = viewport::build_draws(&app.s, &app.vps[idx], &cv, gpu, &mut app.smooth_cache, &live, &mut app.mesh_cache, soft, app.prefs.smooth_divisions, &app.overlay_softhard, live_id, live_style);
             draws.extend(crate::anim_extras::draws(&app.viz));
             let mut fu = viewport::frame_uniform(&app.s, &app.vps[idx], &cv, app.bg_mode);
             // screen-space line stipple: the fragment's position is in physical pixels, while
@@ -4885,6 +4908,30 @@ mod tests {
         assert_ne!(on, off, "turning Soft/Hard Edges on must redraw");
         app.action("toggleSoftHardEdges");
         assert_eq!(vp_render_key(&app, idx, [800, 600], &cv), off, "turning it off again restores the key");
+    }
+
+    /// Live Constraint Options override drawing of the active live surface, so changing them
+    /// has to invalidate the cached viewport render.
+    #[test]
+    fn live_constraint_options_change_the_render_key() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        let id = app.s.create_mesh("polyCube", &Params::new(), None);
+        app.live_surface = Some(id);
+        app.set_tool(Tool::MultiCut);
+        let idx = app.active_vp;
+        let cam = app.vps[idx].camera.clone();
+        let cv = viewport::cam_view(&app.s, &cam, [800.0, 600.0]);
+        let base = vp_render_key(&app, idx, [800, 600], &cv);
+        app.mesh_opts.live_mesh_color = [1.0, 0.0, 0.0];
+        let color = vp_render_key(&app, idx, [800, 600], &cv);
+        assert_ne!(color, base, "Mesh Color must redraw");
+        app.mesh_opts.live_mesh_alpha = 0.5;
+        let alpha = vp_render_key(&app, idx, [800, 600], &cv);
+        assert_ne!(alpha, color, "Mesh Alpha must redraw");
+        app.mesh_opts.live_wire_overlay = false;
+        assert_ne!(vp_render_key(&app, idx, [800, 600], &cv), alpha, "Wireframe Overlay must redraw");
     }
 
     /// The Move manipulator matches Maya's look: pure red / green / blue axes, one-pixel opaque
