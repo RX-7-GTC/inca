@@ -1575,11 +1575,15 @@ fn click_select(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2, mode: SelM
 }
 
 /// Object pick honouring the status-line selection mask, as the JS `visibleNodes`.
+/// The live surface is not pickable in the viewport, like Maya; select it in the Outliner.
 fn pick_masked(app: &mut IncaApp, vp: &viewport::Viewport, cv: &CamView, p: Pos2) -> Option<String> {
     let s = &app.s;
     let off = &app.sel_mask_off;
     let allow_templates = !off.contains("template");
-    viewport::pick_object_if(s, vp, cv, p, &mut app.mesh_cache, &|id| (allow_templates || !s.is_template(id)) && crate::toolbar::mask_allows_scene(s, off, id))
+    let live = app.live_surface.clone();
+    viewport::pick_object_if(s, vp, cv, p, &mut app.mesh_cache, &|id| {
+        live.as_deref() != Some(id) && (allow_templates || !s.is_template(id)) && crate::toolbar::mask_allows_scene(s, off, id)
+    })
 }
 
 /// Wheel dolly; in ortho views keep the world point under the cursor fixed (JS `dolly(cursor)`).
@@ -1798,6 +1802,9 @@ fn double_click(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2, shift: boo
 fn filter_picks(app: &IncaApp, ids: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for id in ids {
+        if app.live_surface.as_deref() == Some(id.as_str()) {
+            continue;
+        }
         if !crate::toolbar::mask_allows(app, &id) {
             continue;
         }
@@ -4908,6 +4915,26 @@ mod tests {
         assert_ne!(on, off, "turning Soft/Hard Edges on must redraw");
         app.action("toggleSoftHardEdges");
         assert_eq!(vp_render_key(&app, idx, [800, 600], &cv), off, "turning it off again restores the key");
+    }
+
+    /// A live surface cannot be picked in the viewport; it is only selectable from the Outliner.
+    #[test]
+    fn live_surface_cannot_be_picked_in_the_viewport() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        let id = app.s.create_mesh("polyCube", &Params::new(), None);
+        let idx = app.active_vp;
+        let cam = app.vps[idx].camera.clone();
+        let cv = viewport::cam_view(&app.s, &cam, [800.0, 600.0]);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let mut vp = app.vps[idx].clone();
+        vp.rect = rect;
+        let p = cv.project(DVec3::ZERO, rect).unwrap();
+        assert_eq!(pick_masked(&mut app, &vp, &cv, p).as_deref(), Some(id.as_str()), "test setup: the cube is pickable");
+        app.live_surface = Some(id.clone());
+        assert_eq!(pick_masked(&mut app, &vp, &cv, p), None, "live surface is skipped by viewport picking");
+        assert!(filter_picks(&app, vec![id.clone()]).is_empty(), "marquee/filter picks skip the live surface");
     }
 
     /// Live Constraint Options override drawing of the active live surface, so changing them
