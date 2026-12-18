@@ -228,6 +228,8 @@ pub struct MeshToolState {
     mid_cut: Option<(usize, String, CutPt)>,
     /// Multi-Cut Slice Tool plane preview / drag.
     slice: Option<SliceDraft>,
+    /// Slice Along Plane manipulator (plane position along its axis).
+    slice_manip: Option<SliceManip>,
     /// First MMB click of a two-click slice line: (viewport, screen point).
     slice_click: Option<(usize, Pos2)>,
     /// Pointer is over (or dragging) a slice line end/body: show the move-point cursor.
@@ -245,6 +247,42 @@ pub struct MeshToolState {
     quad_drag: Option<QuadPick>,
 }
 
+/// One mesh affected by the Slice Along Plane manipulator: its trailing `polySlicePlane`
+/// history node and the local plane point from the initial centered slice.
+#[derive(Clone)]
+struct SliceTarget {
+    id: String,
+    hidx: usize,
+    base_local: DVec3,
+}
+
+#[derive(Clone, Copy)]
+struct SliceManipDrag {
+    vp: usize,
+    press: Pos2,
+    start_offset: f64,
+    checkpointed: bool,
+}
+
+/// Interactive plane handle shown after Slice Along Plane YZ/ZX/XY. Dragging the arrow or
+/// the plane border slides the slice plane along its world axis.
+#[derive(Clone)]
+struct SliceManip {
+    axis: usize,
+    normal: DVec3,
+    /// World center of the initial slice plane.
+    center: DVec3,
+    /// Current world offset along `normal` from the initial plane.
+    offset: f64,
+    /// In-plane axes and half extents of the drawn rectangle.
+    u: DVec3,
+    v: DVec3,
+    half_u: f64,
+    half_v: f64,
+    targets: Vec<SliceTarget>,
+    drag: Option<SliceManipDrag>,
+}
+
 impl MeshToolState {
     /// Drop a Multi-Cut session: placed points, the mesh they belong to, and any live drags.
     pub fn clear_cut(&mut self) {
@@ -255,6 +293,7 @@ impl MeshToolState {
         self.cut_cams.clear();
         self.mid_cut = None;
         self.slice = None;
+        self.slice_manip = None;
         self.slice_click = None;
         self.slice_move_cursor = false;
         self.cut_drag = None;
@@ -1237,6 +1276,7 @@ fn apply_slice_to_mesh(
 }
 
 fn commit_slice(app: &mut IncaApp, draft: &SliceDraft) -> bool {
+    app.mesh_tool.slice_manip = None;
     let Some((point, normal)) = slice_plane(&draft.cam, draft.rect, draft.start, draft.cur) else {
         app.warn("Drag a longer line to define the slice plane.");
         return false;
@@ -1252,8 +1292,14 @@ fn commit_slice(app: &mut IncaApp, draft: &SliceDraft) -> bool {
     checkpointed
 }
 
+fn json_point3(v: &serde_json::Value) -> Option<DVec3> {
+    let a = v.as_array()?;
+    Some(DVec3::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?))
+}
+
 /// Slice selected meshes through the center of each mesh's world bounding box along a world
-/// axis plane: 0 = YZ (X normal), 1 = ZX (Y normal), 2 = XY (Z normal).
+/// axis plane: 0 = YZ (X normal), 1 = ZX (Y normal), 2 = XY (Z normal). The initial slice
+/// leaves a manipulator (when history is on) that shifts the plane along that axis.
 fn slice_along_axis(app: &mut IncaApp, axis: usize) -> bool {
     let normal = match axis {
         0 => DVec3::X,
@@ -1261,7 +1307,8 @@ fn slice_along_axis(app: &mut IncaApp, axis: usize) -> bool {
         _ => DVec3::Z,
     };
     let cam = active_slice_cam(app);
-    let mut checkpointed = false;
+    let mut work: Vec<(String, DVec3)> = vec![];
+    let (mut glo, mut ghi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
     for id in meshes(app) {
         let Some(pm) = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { continue };
         let wm = app.s.world_matrix(&id);
@@ -1272,16 +1319,157 @@ fn slice_along_axis(app: &mut IncaApp, axis: usize) -> bool {
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        apply_slice_to_mesh(app, &id, (lo + hi) * 0.5, normal, cam.as_ref(), &mut checkpointed);
+        glo = glo.min(lo);
+        ghi = ghi.max(hi);
+        work.push((id, (lo + hi) * 0.5));
+    }
+    if work.is_empty() {
+        return false;
+    }
+    app.mesh_tool.slice_manip = None;
+    let mut checkpointed = false;
+    let mut targets: Vec<SliceTarget> = vec![];
+    for (id, center) in &work {
+        let before = app.s.node(id).and_then(|n| n.mesh()).map(|m| m.history.len()).unwrap_or(0);
+        if apply_slice_to_mesh(app, id, *center, normal, cam.as_ref(), &mut checkpointed) && app.history_on {
+            let len = app.s.node(id).and_then(|n| n.mesh()).map(|m| m.history.len()).unwrap_or(0);
+            if len > before {
+                let hidx = len - 1;
+                let base = app.s.history_node(id, hidx).filter(|h| h.ty == "polySlicePlane").and_then(|h| h.params.get("point").cloned()).and_then(|v| json_point3(&v));
+                if let Some(base_local) = base {
+                    targets.push(SliceTarget { id: id.clone(), hidx, base_local });
+                }
+            }
+        }
     }
     if checkpointed {
         app.echo("polySlicePlane;");
     }
+    if !targets.is_empty() {
+        let ext = (ghi - glo).max(DVec3::ZERO);
+        let (u, v, half_u, half_v) = match axis {
+            0 => (DVec3::Y, DVec3::Z, (ext.y * 0.5).max(0.05), (ext.z * 0.5).max(0.05)),
+            1 => (DVec3::Z, DVec3::X, (ext.z * 0.5).max(0.05), (ext.x * 0.5).max(0.05)),
+            _ => (DVec3::X, DVec3::Y, (ext.x * 0.5).max(0.05), (ext.y * 0.5).max(0.05)),
+        };
+        app.mesh_tool.slice_manip = Some(SliceManip {
+            axis,
+            normal,
+            center: (glo + ghi) * 0.5,
+            offset: 0.0,
+            u,
+            v,
+            half_u,
+            half_v,
+            targets,
+            drag: None,
+        });
+    }
     checkpointed
+}
+
+/// World center of the slice plane at its current offset.
+fn slice_manip_center(m: &SliceManip) -> DVec3 {
+    m.center + m.normal * m.offset
+}
+
+/// Screen geometry of the manipulator: plane center, unit screen direction of +normal, arrow
+/// tip, and projected plane corners (empty when a corner is behind the camera).
+fn slice_manip_screen(m: &SliceManip, cv: &CamView, rect: Rect) -> Option<(Pos2, egui::Vec2, Pos2, Vec<Pos2>)> {
+    let c = slice_manip_center(m);
+    let p0 = cv.project(c, rect)?;
+    let dir = match cv.project(c + m.normal, rect) {
+        Some(p1) if p1.distance(p0) > 2.0 => {
+            let d = p1 - p0;
+            d / d.length()
+        }
+        _ => egui::vec2(0.0, -1.0),
+    };
+    let arrow_end = p0 + dir * 64.0;
+    let corners = [
+        c - m.u * m.half_u - m.v * m.half_v,
+        c + m.u * m.half_u - m.v * m.half_v,
+        c + m.u * m.half_u + m.v * m.half_v,
+        c - m.u * m.half_u + m.v * m.half_v,
+    ];
+    let corners: Vec<Pos2> = corners.iter().filter_map(|q| cv.project(*q, rect)).collect();
+    Some((p0, dir, arrow_end, corners))
+}
+
+fn slice_manip_hit(m: &SliceManip, cv: &CamView, rect: Rect, p: Pos2) -> bool {
+    let Some((c, _dir, end, corners)) = slice_manip_screen(m, cv, rect) else { return false };
+    if p.distance(c) <= 12.0 || p.distance(end) <= 12.0 || viewport::seg_dist(p, c, end) <= 8.0 {
+        return true;
+    }
+    if corners.len() == 4 {
+        for i in 0..4 {
+            if viewport::seg_dist(p, corners[i], corners[(i + 1) % 4]) <= 6.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn draw_slice_manip(painter: &egui::Painter, cv: &CamView, rect: Rect, m: &SliceManip, hot: bool) {
+    let Some((c, dir, end, corners)) = slice_manip_screen(m, cv, rect) else { return };
+    let col = if hot { YELLOW } else { ORANGE };
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28);
+    if corners.len() == 4 {
+        viewport::draw_polygon(painter, &corners, fill, Some(Stroke::new(1.2, col)));
+    } else if corners.len() >= 2 {
+        for i in 0..corners.len() {
+            painter.line_segment([corners[i], corners[(i + 1) % corners.len()]], Stroke::new(1.2, col));
+        }
+    }
+    painter.line_segment([c, end], Stroke::new(2.5, col));
+    let side = egui::vec2(-dir.y, dir.x);
+    let base = end - dir * 12.0;
+    painter.add(egui::Shape::convex_polygon(vec![end, base + side * 5.5, base - side * 5.5], col, Stroke::NONE));
+    painter.rect_filled(Rect::from_center_size(c, egui::vec2(8.0, 8.0)), 0.0, col);
+}
+
+fn slice_manip_valid(app: &IncaApp, m: &SliceManip) -> bool {
+    !m.targets.is_empty()
+        && m.targets.iter().all(|t| {
+            app.s.node(&t.id).is_some_and(|n| n.mesh().is_some()) && app.s.history_node(&t.id, t.hidx).is_some_and(|h| h.ty == "polySlicePlane")
+        })
+}
+
+fn slice_manip_selected(app: &IncaApp, m: &SliceManip) -> bool {
+    let hil = app.s.hilite();
+    m.targets.iter().any(|t| hil.contains(&t.id) || app.s.sel.contains(&t.id))
+}
+
+fn slice_manip_drag_delta(m: &SliceManip, cv: &CamView, rect: Rect, press: Pos2, cursor: Pos2) -> f64 {
+    // Project one world unit of the axis at the initial plane: world delta = pixels / screen length.
+    if let (Some(p0), Some(p1)) = (cv.project(m.center, rect), cv.project(m.center + m.normal, rect)) {
+        let v = p1 - p0;
+        let l2 = v.length_sq() as f64;
+        if l2 > 4.0 {
+            return ((cursor - press).dot(v) as f64) / l2;
+        }
+    }
+    // Axis points straight at/away from the camera: fall back to vertical drag in world units.
+    let s = if m.normal.dot(cv.fwd) > 0.0 { -1.0 } else { 1.0 };
+    (cursor.y - press.y) as f64 * cv.units_per_px() * s
+}
+
+fn slice_manip_apply(app: &mut IncaApp, m: &SliceManip) {
+    let world_delta = m.normal * m.offset;
+    for t in &m.targets {
+        if app.s.history_node(&t.id, t.hidx).is_none_or(|h| h.ty != "polySlicePlane") {
+            continue;
+        }
+        let inv = app.s.world_matrix(&t.id).inverse();
+        let lp = t.base_local + inv.transform_vector3(world_delta);
+        app.s.set_history_param(&t.id, t.hidx, "point", json!([lp.x, lp.y, lp.z]));
+    }
 }
 
 pub fn multi_cut_complete(app: &mut IncaApp) {
     app.mesh_tool.slice_click = None;
+    app.mesh_tool.slice_manip = None;
     if let Some(draft) = app.mesh_tool.slice.take() {
         commit_slice(app, &draft);
         return;
@@ -1381,6 +1569,72 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     let cursor = resp.hover_pos().or_else(|| pointer.interact_pos());
     if app.mesh_tool.slice.as_ref().is_none_or(|s| s.vp == idx) {
         app.mesh_tool.slice_move_cursor = false;
+    }
+    // Slice Along Plane manipulator: drag its arrow/plane border to slide the slice plane along
+    // its world axis. Lives in the Multi-Cut tool, hidden while none of its meshes is selected.
+    if let Some(mut m) = app.mesh_tool.slice_manip.take() {
+        if slice_manip_valid(app, &m) {
+            if slice_manip_selected(app, &m) {
+                let hot = cursor.is_some_and(|p| slice_manip_hit(&m, cv, rect, p));
+                let dragging_here = m.drag.is_some_and(|d| d.vp == idx);
+                if dragging_here {
+                    if let Some(mut d) = m.drag {
+                        if lmb_down || lmb_released {
+                            if let Some(cur) = cursor {
+                                if cur.distance(d.press) > 0.5 {
+                                    let new_offset = d.start_offset + slice_manip_drag_delta(&m, cv, rect, d.press, cur);
+                                    if (new_offset - m.offset).abs() > 1e-12 {
+                                        if !d.checkpointed {
+                                            app.s.checkpoint("adjust slice plane");
+                                            d.checkpointed = true;
+                                        }
+                                        m.offset = new_offset;
+                                        slice_manip_apply(app, &m);
+                                    }
+                                }
+                            }
+                        }
+                        if lmb_released || !lmb_down {
+                            if d.checkpointed {
+                                app.echo("polySlicePlane;");
+                            }
+                            m.drag = None;
+                        } else {
+                            m.drag = Some(d);
+                        }
+                    }
+                    draw_slice_manip(painter, cv, rect, &m, true);
+                    app.mesh_tool.slice_move_cursor = true;
+                    let consumed = m.drag.is_some() || lmb_released;
+                    app.mesh_tool.slice_manip = Some(m);
+                    if consumed {
+                        return;
+                    }
+                } else if lmb_pressed
+                    && resp.hovered()
+                    && hot
+                    && app.mesh_tool.cut.is_empty()
+                    && app.mesh_tool.slice.is_none()
+                    && app.mesh_tool.slice_click.is_none()
+                    && !ctrl
+                {
+                    let press = pointer.press_origin().or(cursor).unwrap_or_default();
+                    m.drag = Some(SliceManipDrag { vp: idx, press, start_offset: m.offset, checkpointed: false });
+                    draw_slice_manip(painter, cv, rect, &m, true);
+                    app.mesh_tool.slice_move_cursor = true;
+                    app.mesh_tool.slice_manip = Some(m);
+                    return;
+                } else {
+                    draw_slice_manip(painter, cv, rect, &m, hot);
+                    if hot {
+                        app.mesh_tool.slice_move_cursor = true;
+                    }
+                    app.mesh_tool.slice_manip = Some(m);
+                }
+            } else {
+                app.mesh_tool.slice_manip = Some(m);
+            }
+        }
     }
     // Slice tool: Shift+LMB drag keeps an editable line; MMB drag quick-slices on release.
     if app.mesh_tool.slice.is_none()
@@ -3896,6 +4150,53 @@ mod tests {
         );
         app.action("undo");
         assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f, before.f, "undo restores the deleted side");
+    }
+
+    /// Slice Along Plane leaves a plane manipulator; dragging it moves the slice plane and
+    /// updates the polySlicePlane history node, with one undo step per drag.
+    #[test]
+    fn slice_along_plane_manipulator_adjusts_slice() {
+        let ctx = egui::Context::default();
+        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        app.vps[0].rect = rect;
+        app.vps[0].camera = "persp".into();
+        app.active_vp = 0;
+        app.set_tool(Tool::MultiCut);
+        assert!(slice_along_axis(&mut app, 0), "YZ slice should change the cube");
+        let m = app.mesh_tool.slice_manip.clone().expect("slice manipulator appears");
+        assert_eq!(m.axis, 0);
+        let hidx = app.s.node(&cube).unwrap().mesh().unwrap().history.len() - 1;
+        let h = app.s.history_node(&cube, hidx).expect("polySlicePlane history node");
+        assert_eq!(h.ty, "polySlicePlane");
+        let base = json_point3(&h.params["point"]).unwrap();
+        assert!(base.x.abs() < 1e-9);
+
+        let (c, dir, _end, _corners) = slice_manip_screen(&m, &cv, rect).unwrap();
+        let from = c + dir * 30.0;
+        let to = from + dir * 40.0;
+        assert!(slice_manip_hit(&m, &cv, rect, from), "arrow shaft is draggable");
+        let v = cv.project(m.center + m.normal, rect).unwrap() - cv.project(m.center, rect).unwrap();
+        let expected = ((to - from).dot(v) as f64) / v.length_sq() as f64;
+        lmb_drag(&ctx, &mut app, &cv, rect, from, to, egui::Modifiers::NONE, 0.0);
+
+        let m2 = app.mesh_tool.slice_manip.clone().expect("manipulator survives drag");
+        assert!((m2.offset - expected).abs() < 1e-5, "offset {} expected {expected}", m2.offset);
+        assert!(m2.offset > 0.0);
+        let h = app.s.history_node(&cube, hidx).expect("history node survives drag");
+        let moved = json_point3(&h.params["point"]).unwrap();
+        let wm = app.s.world_matrix(&cube);
+        let moved_w = wm.transform_point3(moved);
+        assert!((moved_w.x - expected).abs() < 1e-5, "history plane moved to world x={}", moved_w.x);
+        let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        assert!(
+            after.v.iter().any(|&p| (wm.transform_point3(p).x - expected).abs() < 1e-5),
+            "the evaluated slice seam follows the manipulator"
+        );
+
+        app.action("undo");
+        let h = app.s.history_node(&cube, hidx).expect("history node survives undo");
+        assert!(json_point3(&h.params["point"]).unwrap().x.abs() < 1e-9, "undo restores the centered slice");
+        assert!(app.mesh_tool.slice_manip.is_none(), "undo drops the manipulator session");
     }
 
     /// Extract Faces duplicates the cut seam and offsets the positive shell.
