@@ -1,7 +1,6 @@
 use crate::GizmoMode;
 use crate::math::{ray_to_plane_origin, segment_to_segment, world_to_screen};
 use ecolor::Color32;
-use enumset::EnumSet;
 use epaint::{Mesh, Vertex};
 use std::f64::consts::TAU;
 use std::ops::{Add, RangeInclusive};
@@ -41,41 +40,22 @@ struct ArrowParams {
     length: f64,
 }
 
-fn arrow_modes_overlapping(mode: GizmoMode, other_modes: EnumSet<GizmoMode>) -> bool {
-    (mode == GizmoMode::TranslateX && other_modes.contains(GizmoMode::ScaleX))
-        || (mode == GizmoMode::TranslateY && other_modes.contains(GizmoMode::ScaleY))
-        || (mode == GizmoMode::TranslateZ && other_modes.contains(GizmoMode::ScaleZ))
-        || (mode == GizmoMode::ScaleX && other_modes.contains(GizmoMode::TranslateX))
-        || (mode == GizmoMode::ScaleY && other_modes.contains(GizmoMode::TranslateY))
-        || (mode == GizmoMode::ScaleZ && other_modes.contains(GizmoMode::TranslateZ))
-}
-
-fn arrow_params(config: &PreparedGizmoConfig, direction: DVec3, mode: GizmoMode) -> ArrowParams {
+fn arrow_params(config: &PreparedGizmoConfig, direction: DVec3) -> ArrowParams {
     let width = (config.scale_factor * config.visuals.stroke_width) as f64;
 
-    let (start, length) = if mode.is_translate() && arrow_modes_overlapping(mode, config.modes) {
-        // Modes contain both translate and scale. Use a bit different translate arrow, so the modes do not overlap.
-        let length = (config.scale_factor * config.visuals.gizmo_size) as f64;
-        let start = direction * (length + (width * 3.0));
+    // Combined translate + scale manipulators draw the normal full-size Move arrow and place
+    // the scale cube on top of its tip (scale subgizmos are added after translation subgizmos).
+    let start = direction
+        * (width * 0.5
+            + match config.visuals.arrow_start_px {
+                Some(px) => (config.scale_factor * px) as f64,
+                None => inner_circle_radius(config),
+            });
+    let mut length = (config.scale_factor * config.visuals.gizmo_size) as f64 - start.length();
 
-        let length = length * 0.2 + width;
-
-        (start, length)
-    } else {
-        let start = direction
-            * (width * 0.5
-                + match config.visuals.arrow_start_px {
-                    Some(px) => (config.scale_factor * px) as f64,
-                    None => inner_circle_radius(config),
-                });
-        let mut length = (config.scale_factor * config.visuals.gizmo_size) as f64 - start.length();
-
-        if config.modes.len() > 1 {
-            length -= width * 2.0;
-        }
-
-        (start, length)
-    };
+    if config.modes.len() > 1 {
+        length -= width * 2.0;
+    }
 
     ArrowParams {
         start,
@@ -94,13 +74,13 @@ pub(crate) fn pick_arrow(
     config: &PreparedGizmoConfig,
     ray: Ray,
     direction: GizmoDirection,
-    mode: GizmoMode,
+    _mode: GizmoMode,
 ) -> PickResult {
     let ray_length = 1e+14;
 
     let direction = gizmo_normal(config, direction);
 
-    let mut arrow_params = arrow_params(config, direction, mode);
+    let mut arrow_params = arrow_params(config, direction);
     arrow_params.start += config.translation;
     arrow_params.end += config.translation;
 
@@ -209,7 +189,7 @@ pub(crate) fn draw_arrow(
     let cone_color = gizmo_color_solid(config, focused, direction);
     let direction = gizmo_local_normal(config, direction);
 
-    let arrow_params = arrow_params(config, direction, mode);
+    let arrow_params = arrow_params(config, direction);
 
     let tip_stroke_width = 2.4 * config.visuals.stroke_width;
     let tip_length = (tip_stroke_width * config.scale_factor) as f64;
@@ -282,10 +262,10 @@ pub(crate) fn cone_size_px(arrow_len: f32) -> (f32, f32) {
 pub(crate) fn arrow_end(
     config: &PreparedGizmoConfig,
     direction: GizmoDirection,
-    mode: GizmoMode,
+    _mode: GizmoMode,
 ) -> DVec3 {
     let direction = gizmo_local_normal(config, direction);
-    arrow_params(config, direction, mode).end
+    arrow_params(config, direction).end
 }
 
 /// A small solid cube in gizmo space, drawn with the same projection as the rest of the gizmo.
