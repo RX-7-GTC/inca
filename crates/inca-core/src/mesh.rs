@@ -4,7 +4,7 @@
 //! The JSON layout (`v`, `f`, `uv`, `fm`, `softAngle`, `edgeHard`, `displayEdges`) is the same as
 //! the JavaScript app's `PolyMesh.toJSON()` so `.inca` scenes are interchangeable.
 
-use crate::math::{Aabb, DMat4, DVec2, DVec3, Ray};
+use crate::math::{Aabb, DMat3, DMat4, DQuat, DVec2, DVec3, Ray};
 use serde::{Deserialize, Serialize};
 use crate::bevel_uv_template::{BOUNDARY, CHART, PATCH, STRIP, TEMPLATE};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -707,6 +707,10 @@ pub fn op_set_positions(pm: &PolyMesh, verts: &[u32], pos: &[DVec3]) -> PolyMesh
 pub struct ExtrudeParams {
     pub local_translate_z: f64,
     pub translate: DVec3,
+    /// Local scale around the region frame (Z along the face normal).
+    pub local_scale: DVec3,
+    /// Local X/Y/Z Euler rotation in radians around the region frame.
+    pub local_rotate: DVec3,
     pub offset: f64,
     pub divisions: u32,
     pub keep_faces_together: bool,
@@ -714,7 +718,15 @@ pub struct ExtrudeParams {
 
 impl Default for ExtrudeParams {
     fn default() -> Self {
-        ExtrudeParams { local_translate_z: 0.0, translate: DVec3::ZERO, offset: 0.0, divisions: 1, keep_faces_together: true }
+        ExtrudeParams {
+            local_translate_z: 0.0,
+            translate: DVec3::ZERO,
+            local_scale: DVec3::ONE,
+            local_rotate: DVec3::ZERO,
+            offset: 0.0,
+            divisions: 1,
+            keep_faces_together: true,
+        }
     }
 }
 
@@ -728,7 +740,6 @@ pub fn op_extrude_faces(pm: &PolyMesh, faces: &[usize], p: &ExtrudeParams) -> Op
     let regions: Vec<Vec<usize>> = if p.keep_faces_together { vec![faces.clone()] } else { faces.iter().map(|&f| vec![f]).collect() };
     let divs = p.divisions.max(1);
     for region in &regions {
-        let set: HashSet<usize> = region.iter().copied().collect();
         // directed edges used by region faces
         let mut dir: HashSet<(u32, u32)> = HashSet::new();
         for &fi in region {
@@ -759,17 +770,39 @@ pub fn op_extrude_faces(pm: &PolyMesh, faces: &[usize], p: &ExtrudeParams) -> Op
                 }
             }
         }
-        let _ = &set;
+        let mut nsum = DVec3::ZERO;
+        for &fi in region {
+            nsum += pm.face_normal(fi);
+        }
+        let z = {
+            let n = nsum.normalize_or_zero();
+            if n.length_squared() < 1e-12 { DVec3::Z } else { n }
+        };
+        let up = if z.dot(DVec3::Y).abs() < 0.99 { DVec3::Y } else { DVec3::Z };
+        let x = z.cross(up).normalize_or_zero();
+        let y = z.cross(x).normalize_or_zero();
+        let frame = DQuat::from_mat3(&DMat3::from_cols(x, y, z));
+        let has_local = p.local_scale != DVec3::ONE || p.local_rotate != DVec3::ZERO;
         // build rings of new vertices, one per division
         let mut prev: HashMap<u32, u32> = region_verts.iter().map(|&v| (v, v)).collect();
         for d in 1..=divs {
             let t = d as f64 / divs as f64;
+            let scale_t = DVec3::ONE.lerp(p.local_scale, t);
+            let rot_t = p.local_rotate * t;
+            let q_t = DQuat::from_euler(glam::EulerRot::ZYX, rot_t.z, rot_t.y, rot_t.x);
             let mut ring: HashMap<u32, u32> = HashMap::new();
             for &v in &region_verts {
                 let base = pm.v[v as usize];
                 let n = vn[&v].normalize_or_zero();
                 let off = if p.offset != 0.0 { (center - base).normalize_or_zero() * p.offset * t } else { DVec3::ZERO };
-                let np = base + n * p.local_translate_z * t + p.translate * t + off;
+                let positioned = if has_local {
+                    let local = frame.inverse() * (base - center);
+                    let scaled = DVec3::new(local.x * scale_t.x, local.y * scale_t.y, local.z * scale_t.z);
+                    center + frame * (q_t * scaled)
+                } else {
+                    base
+                };
+                let np = positioned + n * p.local_translate_z * t + p.translate * t + off;
                 ring.insert(v, m.v.len() as u32);
                 m.v.push(np);
             }
@@ -5578,6 +5611,19 @@ mod tests {
         assert_eq!(r.mesh.f.len(), 10);
         assert!(is_closed(&r.mesh));
         assert!((r.mesh.signed_volume() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extrude_local_scale_and_rotation() {
+        let c = cube();
+        let base = op_extrude_faces(&c, &[0], &ExtrudeParams { local_translate_z: 1.0, ..Default::default() });
+        let scaled = op_extrude_faces(&c, &[0], &ExtrudeParams { local_translate_z: 1.0, local_scale: DVec3::new(2.0, 2.0, 1.0), ..Default::default() });
+        assert_eq!(scaled.mesh.f.len(), base.mesh.f.len());
+        assert!(is_closed(&scaled.mesh));
+        assert_ne!(scaled.mesh.v, base.mesh.v, "local scale moves the extruded cap");
+        let rotated = op_extrude_faces(&c, &[0], &ExtrudeParams { local_translate_z: 1.0, local_rotate: DVec3::new(0.0, 0.0, std::f64::consts::FRAC_PI_4), ..Default::default() });
+        assert!(is_closed(&rotated.mesh));
+        assert_ne!(rotated.mesh.v, base.mesh.v, "local rotation turns the extruded cap");
     }
 
     #[test]

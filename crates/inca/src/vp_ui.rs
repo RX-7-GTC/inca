@@ -166,6 +166,20 @@ pub enum DragGeom {
     Curve(inca_core::curves::Curve),
 }
 
+/// Extrude manipulator drag state: the node's translate and local transform at drag start.
+#[derive(Clone, Debug)]
+pub struct ExtrudeDrag {
+    pub id: String,
+    pub idx: usize,
+    pub t0: DVec3,
+    pub ltz0: f64,
+    pub normal: DVec3,
+    pub scale0: DVec3,
+    pub rot0: [f64; 3],
+    pub frame_mesh: DQuat,
+    pub obj_q: DQuat,
+}
+
 pub struct GizmoDrag {
     pub vp: usize,
     pub start: Transform,
@@ -184,9 +198,10 @@ pub struct GizmoDrag {
     /// per comps entry: soft selection weights (empty = all 1) and symmetry partner map
     pub weights: Vec<Vec<f64>>,
     pub mirror: Vec<Option<Vec<i64>>>,
-    /// Extrude manipulator drag: the node's translate X/Y/Z and Local Translate Z
-    /// (mesh, history index, start translate, start local translate Z, mesh-space face normal)
-    pub extrude: Option<(String, usize, DVec3, f64, DVec3)>,
+    /// Extrude manipulator drag: the node's translate and local transform at drag start.
+    pub extrude: Option<ExtrudeDrag>,
+    /// Slice Along Plane manipulator drag: initial axis and plane half-extents (scale handles).
+    pub slice: Option<(usize, f64, f64)>,
     /// the handle being dragged
     pub handle: Option<GizmoMode>,
     /// Ctrl+LMB/MMB on a Scale axis: the axis that stays locked while the other two scale.
@@ -391,6 +406,7 @@ fn pane(app: &mut IncaApp, ui: &mut egui::Ui, frame: &mut eframe::Frame, idx: us
     viewport::draw_curve_components(&app.s, &app.vps[idx], &cv, &painter);
     viewport::draw_gate(&app.s, &app.vps[idx], &painter);
     mesh_overlays(app, &cv, img_rect, &painter);
+    crate::mesh_tools::draw_slice_manip_plane(app, &cv, img_rect, &painter);
     if (resp.hovered() || resp.dragged()) && app.active_vp != idx && (resp.clicked() || resp.drag_started() || ui.input(|i| i.pointer.any_pressed())) {
         app.active_vp = idx;
     }
@@ -1163,6 +1179,11 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
     }
     // ---- mesh tools and creation tools take the clicks
     if crate::mesh_tools::is_mesh_tool(app.tool) {
+        // The Slice Along Plane manipulator uses the shared transform gizmo; when it is
+        // active it gets first pick on the mouse before Multi-Cut gestures.
+        if crate::mesh_tools::slice_manip_pose(app).is_some() && gizmo(app, ui, idx, resp, cv, painter, true) {
+            return;
+        }
         crate::mesh_tools::interact(app, idx, resp, cv, painter);
         return;
     }
@@ -3088,12 +3109,15 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     // Selecting a history node's channel takes over from its Show Manipulator gizmo until T.
     // An object-transform channel manip takes over the same way (and is drawn at the object).
     let extrude_active = extrude_target(app).is_some() && !history_channel_armed && !channel_manip;
+    let slice_pose = crate::mesh_tools::slice_manip_pose(app).filter(|_| !history_channel_armed && !channel_manip);
+    let slice_active = slice_pose.is_some();
+    let show_manip_active = extrude_active || slice_active;
     // Show Manipulator tool: no transform gizmo for the current selection at all, except an
     // explicitly armed object-transform channel manipulator.
-    if app.show_manips_tool && !extrude_active && !channel_manip {
+    if app.show_manips_tool && !show_manip_active && !channel_manip {
         return false;
     }
-    if !app.tool.is_manip() && chan.is_none() && !extrude_active {
+    if !app.tool.is_manip() && chan.is_none() && !show_manip_active {
         return false;
     }
     if let Some(d) = &app.vp_state.drag {
@@ -3105,14 +3129,14 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     let comp_editing = app.s.comp_editing();
     let comp_targets: Vec<(String, Vec<u32>)> = if comp_editing { app.s.hilite().into_iter().map(|id| { let v = app.s.comp_verts(&id); (id, v) }).filter(|(_, v)| !v.is_empty()).collect() } else { vec![] };
     let objects: Vec<String> = if comp_editing { vec![] } else { app.s.sel.iter().filter(|i| app.s.node(i).is_some_and(|n| !n.startup())).cloned().collect() };
-    if comp_targets.is_empty() && objects.is_empty() && app.vp_state.drag.is_none() && !extrude_active {
+    if comp_targets.is_empty() && objects.is_empty() && app.vp_state.drag.is_none() && !show_manip_active {
         return false;
     }
     let pivot_mode = app.pivot_mode;
-    let tool = if extrude_active { Tool::Move } else { chan.map(|c| c.0).unwrap_or(app.tool) };
+    let tool = if show_manip_active { Tool::Move } else { chan.map(|c| c.0).unwrap_or(app.tool) };
     // a custom pivot orientation (Edit Pivot) orients the pivot manipulator and the Move and
     // Rotate tools, as Maya's Custom axis orientation does; Scale keeps the object's axes
-    let custom_ori = if !extrude_active && chan.is_none() && (pivot_mode || matches!(tool, Tool::Move | Tool::Rotate)) { custom_pivot_orientation(app) } else { None };
+    let custom_ori = if !show_manip_active && chan.is_none() && (pivot_mode || matches!(tool, Tool::Move | Tool::Rotate)) { custom_pivot_orientation(app) } else { None };
     let (pivot, rot) = if let Some(d) = &app.vp_state.drag {
         (DVec3::from(d.cur.translation), DQuat::from(d.cur.rotation))
     } else if !comp_targets.is_empty() {
@@ -3166,23 +3190,36 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         // viewport click); the face frame below supplies its real pivot.
         (DVec3::ZERO, DQuat::IDENTITY)
     };
-    // The Extrude manipulator sits on the selected face and aims local Z along its normal.
-    let extrude_axes = if extrude_active { extrude_target(app).map(|t| (t.center, face_quat(t.normal))) } else { None };
+    // History Show Manipulators sit on their editable point: the extruded cap centre with
+    // local Z along its normal, or the slice plane centre and orientation.
+    let history_axes = if extrude_active {
+        extrude_target(app).map(|t| (t.center, face_quat(t.normal)))
+    } else if slice_active {
+        slice_pose
+    } else {
+        None
+    };
     // Mid-drag, pivot/rot already come from the drag's current transform. Re-seeding them from
-    // the face centre every frame discards transform-gizmo's incremental delta (the drag sticks).
-    let (pivot, rot) = if app.vp_state.drag.is_some() { (pivot, rot) } else { extrude_axes.unwrap_or((pivot, rot)) };
-    let mut modes = match tool {
-        _ if pivot_mode && app.pivot_edit.show_orientation_handle => GizmoMode::all_translate() | GizmoMode::RotateX | GizmoMode::RotateY | GizmoMode::RotateZ,
-        _ if pivot_mode => GizmoMode::all_translate(),
-        _ if chan.is_some() => chan.unwrap().1,
-        Tool::Move => GizmoMode::all_translate(),
-        Tool::Rotate => {
-            // Maya's free rotate: dragging the grey area inside the rings is a trackball.
-            let mut m = GizmoMode::all_rotate();
-            m.insert(GizmoMode::Arcball);
-            m
+    // the node every frame discards transform-gizmo's incremental delta (the drag sticks).
+    let (pivot, rot) = if app.vp_state.drag.is_some() { (pivot, rot) } else { history_axes.unwrap_or((pivot, rot)) };
+    let mut modes = if show_manip_active {
+        // Maya Show Manipulator style (Extrude / Slice Along Plane): move arrows + plane
+        // handles, scale cubes on the same axes, and the cyan view-rotation ring.
+        GizmoMode::all_translate() | GizmoMode::all_scale() | GizmoMode::RotateView
+    } else {
+        match tool {
+            _ if pivot_mode && app.pivot_edit.show_orientation_handle => GizmoMode::all_translate() | GizmoMode::RotateX | GizmoMode::RotateY | GizmoMode::RotateZ,
+            _ if pivot_mode => GizmoMode::all_translate(),
+            _ if chan.is_some() => chan.unwrap().1,
+            Tool::Move => GizmoMode::all_translate(),
+            Tool::Rotate => {
+                // Maya's free rotate: dragging the grey area inside the rings is a trackball.
+                let mut m = GizmoMode::all_rotate();
+                m.insert(GizmoMode::Arcball);
+                m
+            }
+            _ => GizmoMode::all_scale(),
         }
-        _ => GizmoMode::all_scale(),
     };
     // JS `manipPlaneHandles`: Edit Pivot keeps the plane handles; their normal offset is still
     // outside the small pivot rotation sphere.
@@ -3203,7 +3240,7 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     let mut active = app.vp_state.active_handles[mi].filter(|m| modes.contains(*m)).or_else(|| modes.contains(default_handle).then_some(default_handle)).or_else(|| modes.iter().next());
     let ppp = ui.ctx().pixels_per_point();
     let custom_axes = custom_ori.is_some() || app.s.comp_pivot.is_some_and(|c| c.ori.is_some());
-    let space_world = app.space_world(tool) && extrude_axes.is_none() && !custom_axes;
+    let space_world = app.space_world(tool) && history_axes.is_none() && !custom_axes;
     let pointer = ui.input(|i| i.pointer.clone());
     let mods = ui.input(|i| i.modifiers);
     let ctrl = mods.ctrl || mods.command;
@@ -3246,6 +3283,11 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     }
     let g = &mut app.vp_state.gizmos[idx];
     let mut visuals = manip_visuals(mode_tool, app.manip_size);
+    if show_manip_active {
+        // The combined Show Manipulator's outer ring is the cyan view-rotation ring.
+        visuals.s_color = Color32::from_rgb(120, 190, 255);
+        visuals.ring_width = Some(1.0);
+    }
     if pivot_mode {
         visuals = pivot_ring_visuals(visuals);
     }
@@ -3454,8 +3496,8 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     app.vp_state.gizmo_solo[idx] = solo;
     // Maya's Move tool collapses to the clicked axis while the LMB is held; the centre square
     // (or Edit Pivot's sphere) is drawn separately and stays.
-    let lmb_axis = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| move_axis_solo(d.tool, d.handle, d.js_drag.is_some(), d.extrude.is_some()));
-    let lmb_plane = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| move_plane_solo(d.tool, d.handle, d.js_drag.is_some(), d.extrude.is_some()));
+    let lmb_axis = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| move_axis_solo(d.tool, d.handle, d.js_drag.is_some(), d.extrude.is_some() || d.slice.is_some()));
+    let lmb_plane = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| move_plane_solo(d.tool, d.handle, d.js_drag.is_some(), d.extrude.is_some() || d.slice.is_some()));
     let plane_drag = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| d.handle).is_some_and(|h| matches!(h, GizmoMode::TranslateXY | GizmoMode::TranslateXZ | GizmoMode::TranslateYZ));
     // Handle under the cursor for the idle hover tint. During a press/drag the pressed-state
     // drawing takes over instead.
@@ -3897,13 +3939,27 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 let extrude = extrude_node(app).filter(|_| extrude_active && !pivot_mode).and_then(|(id, i)| {
                     let len = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.history.len()).unwrap_or(0);
                     let h = app.s.history_node(&id, i).filter(|h| h.ty == "polyExtrudeFace" && i + 1 == len)?;
-                    let g = |k: &str| h.params.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let n = extrude_target(app).map(|t| t.mesh_normal).unwrap_or(DVec3::Y);
-                    Some((id.clone(), i, DVec3::new(g("translateX"), g("translateY"), g("translateZ")), g("localTranslateZ"), n))
+                    let g = |k: &str, d: f64| h.params.get(k).and_then(|v| v.as_f64()).unwrap_or(d);
+                    let target = extrude_target(app)?;
+                    let obj_q = finite_quat(app.s.world_matrix(&id).to_scale_rotation_translation().1);
+                    Some(ExtrudeDrag {
+                        id: id.clone(),
+                        idx: i,
+                        t0: DVec3::new(g("translateX", 0.0), g("translateY", 0.0), g("translateZ", 0.0)),
+                        ltz0: g("localTranslateZ", 0.0),
+                        normal: target.mesh_normal,
+                        scale0: DVec3::new(g("localScaleX", 1.0), g("localScaleY", 1.0), g("localScaleZ", 1.0)),
+                        rot0: [g("localRotateX", 0.0), g("localRotateY", 0.0), g("localRotateZ", 0.0)],
+                        frame_mesh: face_quat(target.mesh_normal),
+                        obj_q,
+                    })
                 });
+                let slice = if slice_active { crate::mesh_tools::slice_manip_extents(app) } else { None };
                 // drag start: snapshot what we move (one undo step per drag)
                 let label = if extrude.is_some() {
                     "extrude"
+                } else if slice.is_some() {
+                    "adjust slice plane"
                 } else if pivot_mode {
                     "pivot"
                 } else {
@@ -3949,9 +4005,9 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                     mirror.push(m);
                 }
                 let pivots = if comp_pivot.is_some() { None } else { pivot_mode.then(|| objs.iter().map(|(o, _)| app.s.world_pivot(o)).collect()) };
-                let (comps, weights, mirror) = if extrude.is_some() || comp_pivot.is_some() { (vec![], vec![], vec![]) } else { (comps, weights, mirror) };
+                let (comps, weights, mirror) = if extrude.is_some() || slice.is_some() || comp_pivot.is_some() { (vec![], vec![], vec![]) } else { (comps, weights, mirror) };
                 let local_scales: Vec<DVec3> = objs.iter().map(|(o, _)| app.s.node(o).map(|n| DVec3::from(n.xf.s)).unwrap_or(DVec3::ONE)).collect();
-                app.vp_state.drag = Some(GizmoDrag { vp: idx, start: tf, cur: tf, objects: objs, local_scales, comps, tool: if extrude.is_some() || pivot_mode { Tool::Move } else { app.tool }, pivots, comp_pivot, weights, mirror, extrude, handle: drag_handle, axis_lock, js_drag, press_px: auto_origin.or(mmb_press).unwrap_or(cursor), rebase, undo_len });
+                app.vp_state.drag = Some(GizmoDrag { vp: idx, start: tf, cur: tf, objects: objs, local_scales, comps, tool: if extrude.is_some() || slice.is_some() || pivot_mode { Tool::Move } else { app.tool }, pivots, comp_pivot, weights, mirror, extrude, slice, handle: drag_handle, axis_lock, js_drag, press_px: auto_origin.or(mmb_press).unwrap_or(cursor), rebase, undo_len });
             }
             let d = app.vp_state.drag.as_mut().unwrap();
             if let Some(n) = new_tfs.first() {
@@ -4040,16 +4096,55 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                     d.cur.translation = w.into();
                 }
             }
+            let slice_drag = app.vp_state.drag.as_ref().and_then(|d| d.slice.map(|s| (s, d.cur, d.start)));
+            if let Some(((axis, hu0, hv0), cur, start)) = slice_drag {
+                let sf = DVec3::from(cur.scale) / DVec3::from(start.scale);
+                let hu = hu0 * sf[(axis + 1) % 3];
+                let hv = hv0 * sf[(axis + 2) % 3];
+                crate::mesh_tools::slice_manip_set_pose(app, DVec3::from(cur.translation), DQuat::from(cur.rotation), hu, hv);
+                if !interaction.dragging {
+                    if let Some(d) = app.vp_state.drag.take() {
+                        finish_drag(app, d);
+                    }
+                }
+                app.vp_state.gizmo_draw_tf[idx] = Some(cur);
+                ui.ctx().request_repaint();
+                return true;
+            }
             let d = app.vp_state.drag.as_mut().unwrap();
-            if let Some((id, i, t0, ltz0, normal)) = d.extrude.clone() {
+            if let Some(ex) = d.extrude.clone() {
                 let world = DVec3::from(d.cur.translation) - DVec3::from(d.start.translation);
-                let local = app.s.world_matrix(&id).inverse().transform_vector3(world);
-                let (t, z) = extrude_drag_offsets(t0, ltz0, normal, local);
-                app.s.set_history_params(&id, i, &[
+                let local = app.s.world_matrix(&ex.id).inverse().transform_vector3(world);
+                let (t, z) = extrude_drag_offsets(ex.t0, ex.ltz0, ex.normal, local);
+                let handle = d.handle;
+                let is_scale = handle.is_some_and(|h| h.is_scale());
+                let is_rotate = handle.is_some_and(|h| h.is_rotate());
+                let (scale, rot_deg) = if is_scale {
+                    let sf = DVec3::from(d.cur.scale) / DVec3::from(d.start.scale);
+                    (ex.scale0 * sf, ex.rot0)
+                } else if is_rotate {
+                    let q_cur = DQuat::from(d.cur.rotation);
+                    let q_start = DQuat::from(d.start.rotation);
+                    let delta_world = q_cur * q_start.inverse();
+                    let delta_mesh = ex.obj_q.inverse() * delta_world * ex.obj_q;
+                    let delta_local = ex.frame_mesh.inverse() * delta_mesh * ex.frame_mesh;
+                    let q0 = quat_from_euler_deg(ex.rot0, "xyz");
+                    (ex.scale0, inca_core::math::euler_deg_from_quat(delta_local * q0, "xyz"))
+                } else {
+                    (ex.scale0, ex.rot0)
+                };
+                let (t, z) = if is_scale || is_rotate { (ex.t0, ex.ltz0) } else { (t, z) };
+                app.s.set_history_params(&ex.id, ex.idx, &[
                     ("translateX".into(), serde_json::json!(t.x)),
                     ("translateY".into(), serde_json::json!(t.y)),
                     ("translateZ".into(), serde_json::json!(t.z)),
                     ("localTranslateZ".into(), serde_json::json!(z)),
+                    ("localRotateX".into(), serde_json::json!(rot_deg[0])),
+                    ("localRotateY".into(), serde_json::json!(rot_deg[1])),
+                    ("localRotateZ".into(), serde_json::json!(rot_deg[2])),
+                    ("localScaleX".into(), serde_json::json!(scale.x)),
+                    ("localScaleY".into(), serde_json::json!(scale.y)),
+                    ("localScaleZ".into(), serde_json::json!(scale.z)),
                 ]);
                 let final_tf = app.vp_state.drag.as_ref().map(|d| d.cur).unwrap_or(tf);
                 if !interaction.dragging {
@@ -4569,6 +4664,10 @@ fn finish_drag(app: &mut IncaApp, d: GizmoDrag) {
         app.s.undo_stack.truncate(d.undo_len);
         return;
     }
+    if d.slice.is_some() {
+        app.echo("polySlicePlane;");
+        return;
+    }
     let (s, r, t) = delta.to_scale_rotation_translation();
     let names: Vec<String> = d.objects.iter().map(|o| app.s.name_of(&o.0)).collect();
     let f = inca_core::math::fmt_num;
@@ -4728,8 +4827,11 @@ fn reset_bevel_params(app: &mut IncaApp, id: &str, i: usize) {
 
 /// Restore the Extrude show's zero offsets from its gear menu.
 fn reset_extrude_params(app: &mut IncaApp, id: &str, i: usize) {
-    for k in ["thickness", "localTranslateZ", "offset"] {
+    for k in ["thickness", "localTranslateZ", "offset", "localRotateX", "localRotateY", "localRotateZ"] {
         app.s.set_history_param(id, i, k, serde_json::json!(0.0));
+    }
+    for k in ["localScaleX", "localScaleY", "localScaleZ"] {
+        app.s.set_history_param(id, i, k, serde_json::json!(1.0));
     }
 }
 

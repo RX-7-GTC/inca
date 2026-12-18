@@ -8182,7 +8182,7 @@ pub fn history_channels(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, i: usize
     let ty = app.s.history_node(id, i).map(|h| h.ty).unwrap_or_default();
     if let Some((_, _, chans)) = ops::info(&ty) {
         let ordered: Vec<_> = if ty == "polyExtrudeFace" {
-            ["thickness", "localTranslateZ", "offset", "divisions", "keepFacesTogether"].iter().filter_map(|k| chans.iter().find(|c| c.key == *k)).cloned().collect()
+            ["thickness", "localTranslateZ", "localRotateX", "localRotateY", "localRotateZ", "localScaleX", "localScaleY", "localScaleZ", "offset", "divisions", "keepFacesTogether"].iter().filter_map(|k| chans.iter().find(|c| c.key == *k)).cloned().collect()
         } else {
             chans.to_vec()
         };

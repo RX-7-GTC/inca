@@ -60,7 +60,7 @@ pub static OPS: &[OpInfo] = &[
         ty: "polyExtrudeFace",
         base: "polyExtrudeFace",
         hidden: false,
-        channels: &[ch("thickness", F, None, None), ch("translateX", F, None, None), ch("translateY", F, None, None), ch("translateZ", F, None, None), ch("localTranslateZ", F, None, None), ch("offset", F, Some(-1.0), Some(1.0)), ch("divisions", I, Some(1.0), Some(50.0)), ch("keepFacesTogether", B, None, None)],
+        channels: &[ch("thickness", F, None, None), ch("translateX", F, None, None), ch("translateY", F, None, None), ch("translateZ", F, None, None), ch("localTranslateZ", F, None, None), ch("localRotateX", F, None, None), ch("localRotateY", F, None, None), ch("localRotateZ", F, None, None), ch("localScaleX", F, None, None), ch("localScaleY", F, None, None), ch("localScaleZ", F, None, None), ch("offset", F, Some(-1.0), Some(1.0)), ch("divisions", I, Some(1.0), Some(50.0)), ch("keepFacesTogether", B, None, None)],
     },
     OpInfo { ty: "polyExtrudeEdge", base: "polyExtrudeEdge", hidden: false, channels: &[ch("offset", F, None, None), ch("translateY", F, None, None)] },
     OpInfo {
@@ -181,6 +181,8 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
             &mesh::ExtrudeParams {
                 local_translate_z: num_or(p, "localTranslateZ", 0.0) + num_or(p, "thickness", 0.0),
                 translate: DVec3::new(num_or(p, "translateX", 0.0), num_or(p, "translateY", 0.0), num_or(p, "translateZ", 0.0)),
+                local_scale: DVec3::new(num_or(p, "localScaleX", 1.0), num_or(p, "localScaleY", 1.0), num_or(p, "localScaleZ", 1.0)),
+                local_rotate: DVec3::new(num_or(p, "localRotateX", 0.0).to_radians(), num_or(p, "localRotateY", 0.0).to_radians(), num_or(p, "localRotateZ", 0.0).to_radians()),
                 offset: num_or(p, "offset", 0.0),
                 divisions: num_or(p, "divisions", 1.0).round().max(1.0) as u32,
                 keep_faces_together: bool_or(p, "keepFacesTogether", true),

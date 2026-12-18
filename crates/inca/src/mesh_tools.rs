@@ -256,37 +256,13 @@ struct SliceTarget {
     base_world: DVec3,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SliceHandle {
-    /// World X/Y/Z translate arrow (0, 1, 2).
-    Axis(usize),
-    /// Translate handle in the plane perpendicular to axis 0/1/2.
-    Plane(usize),
-    /// Yellow centre square: translate in the view plane.
-    Center,
-    /// Screen-space outer rotation ring (view axis).
-    Rotate,
-    /// World X/Y/Z rotation ring.
-    RotateAxis(usize),
-}
-
-#[derive(Clone, Copy)]
-struct SliceManipDrag {
-    vp: usize,
-    handle: SliceHandle,
-    press: Pos2,
-    start_center: DVec3,
-    start_rot: DQuat,
-    checkpointed: bool,
-}
-
-/// Full Maya-style transform manipulator shown after Slice Along Plane YZ/ZX/XY: RGB axis
-/// arrows and plane handles move the cut plane, rotation rings turn it, the yellow centre
-/// moves it in the view plane, and the plane rectangle shows the current cut.
+/// Full Maya-style transform manipulator shown after Slice Along Plane YZ/ZX/XY.
+/// The actual handles are drawn and dragged by the shared viewport transform gizmo (vp_ui);
+/// this state holds the current cut plane and updates the polySlicePlane history nodes.
 #[derive(Clone)]
 struct SliceManip {
     /// The axis button that created it (0 = YZ, 1 = ZX, 2 = XY).
-    axis: usize,
+    pub axis: usize,
     /// Initial world plane centre and normal; current pose is `center` and `rot * normal0`.
     center0: DVec3,
     normal0: DVec3,
@@ -300,12 +276,7 @@ struct SliceManip {
     /// Extract Faces axis offset fields, when that mode was active at creation.
     extract_fields: Option<[f64; 3]>,
     targets: Vec<SliceTarget>,
-    drag: Option<SliceManipDrag>,
 }
-
-const SLICE_MANIP_SIZE: f32 = 88.0;
-const SLICE_RING_SCALE: f32 = 1.08;
-const SLICE_AXIS_COLORS: [Color32; 3] = [Color32::from_rgb(255, 0, 0), Color32::from_rgb(0, 255, 0), Color32::from_rgb(0, 0, 255)];
 
 impl MeshToolState {
     /// Drop a Multi-Cut session: placed points, the mesh they belong to, and any live drags.
@@ -1382,10 +1353,46 @@ fn slice_along_axis(app: &mut IncaApp, axis: usize) -> bool {
             rot: DQuat::IDENTITY,
             extract_fields: app.mesh_opts.cut_extract_faces.then_some(app.mesh_opts.cut_extract_offset),
             targets,
-            drag: None,
         });
     }
     checkpointed
+}
+
+pub fn slice_manip_pose(app: &IncaApp) -> Option<(DVec3, DQuat)> {
+    let m = app.mesh_tool.slice_manip.as_ref()?;
+    (slice_manip_valid(app, m) && slice_manip_selected(app, m)).then_some((m.center, m.rot))
+}
+
+/// (initial axis, half width, half height) of the slice plane rectangle for scale-handle drags.
+pub fn slice_manip_extents(app: &IncaApp) -> Option<(usize, f64, f64)> {
+    let m = app.mesh_tool.slice_manip.as_ref()?;
+    (slice_manip_valid(app, m) && slice_manip_selected(app, m)).then_some((m.axis, m.half_u, m.half_v))
+}
+
+/// Apply a pose from the shared transform gizmo to the slice plane and its history nodes.
+pub fn slice_manip_set_pose(app: &mut IncaApp, center: DVec3, rot: DQuat, half_u: f64, half_v: f64) {
+    let Some(mut m) = app.mesh_tool.slice_manip.clone() else { return };
+    m.center = center;
+    m.rot = rot.normalize();
+    m.half_u = half_u.abs().clamp(0.05, 1e6);
+    m.half_v = half_v.abs().clamp(0.05, 1e6);
+    slice_manip_apply(app, &m);
+    app.mesh_tool.slice_manip = Some(m);
+}
+
+/// Draw the current slice-plane rectangle in the viewport.
+pub fn draw_slice_manip_plane(app: &IncaApp, cv: &CamView, rect: Rect, painter: &egui::Painter) {
+    let Some(m) = app.mesh_tool.slice_manip.as_ref() else { return };
+    if !slice_manip_valid(app, m) || !slice_manip_selected(app, m) {
+        return;
+    }
+    let pts: Vec<Pos2> = slice_manip_plane_corners(m).iter().filter_map(|q| cv.project(*q, rect)).collect();
+    if pts.len() == 4 {
+        let col = Color32::from_rgba_unmultiplied(220, 228, 234, 190);
+        for i in 0..4 {
+            painter.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.0, col));
+        }
+    }
 }
 
 fn slice_manip_normal(m: &SliceManip) -> DVec3 {
@@ -1405,164 +1412,6 @@ fn slice_manip_plane_corners(m: &SliceManip) -> [DVec3; 4] {
     ]
 }
 
-fn world_units_per_px(cv: &CamView, p: DVec3) -> f64 {
-    if cv.ortho {
-        cv.units_per_px()
-    } else {
-        let depth = cv.depth(p).max(1e-3);
-        cv.units_per_px() * depth / cv.coi
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SliceAxisScreen {
-    start: Pos2,
-    tip: Pos2,
-}
-
-struct SliceManipLayout {
-    center: Pos2,
-    axes: [Option<SliceAxisScreen>; 3],
-    planes: [Option<[Pos2; 4]>; 3],
-    ring_radius_px: f32,
-    ring_world_radius: f64,
-}
-
-fn slice_manip_layout(m: &SliceManip, cv: &CamView, rect: Rect, size: f32) -> Option<SliceManipLayout> {
-    let center = cv.project(m.center, rect)?;
-    let wpp = world_units_per_px(cv, m.center).max(1e-12);
-    let wlen = size as f64 * wpp;
-    let world_axes = [DVec3::X, DVec3::Y, DVec3::Z];
-    let mut axes = [None; 3];
-    for (i, axis) in world_axes.iter().enumerate() {
-        if let Some(tip) = cv.project(m.center + *axis * wlen, rect) {
-            let v = tip - center;
-            let l = v.length();
-            if l > 5.0 {
-                let dir = v / l;
-                let start = center + dir * (l * 0.18).max(14.0_f32.min(l * 0.45));
-                axes[i] = Some(SliceAxisScreen { start, tip });
-            }
-        }
-    }
-    let mut planes = [None; 3];
-    let pairs = [(1usize, 2usize), (2, 0), (0, 1)];
-    for (i, (a, b)) in pairs.into_iter().enumerate() {
-        let off = wlen * 0.30;
-        let hs = wlen * 0.085;
-        let q = m.center + world_axes[a] * off + world_axes[b] * off;
-        let pts = [
-            cv.project(q - world_axes[a] * hs - world_axes[b] * hs, rect),
-            cv.project(q + world_axes[a] * hs - world_axes[b] * hs, rect),
-            cv.project(q + world_axes[a] * hs + world_axes[b] * hs, rect),
-            cv.project(q - world_axes[a] * hs + world_axes[b] * hs, rect),
-        ];
-        if let [Some(p0), Some(p1), Some(p2), Some(p3)] = pts {
-            planes[i] = Some([p0, p1, p2, p3]);
-        }
-    }
-    let ring_radius_px = size * SLICE_RING_SCALE;
-    Some(SliceManipLayout { center, axes, planes, ring_radius_px, ring_world_radius: ring_radius_px as f64 * wpp })
-}
-
-fn slice_manip_ring_points(center: DVec3, radius: f64, cv: &CamView, rect: Rect, axis: usize) -> Vec<Pos2> {
-    let (u, v) = match axis {
-        0 => (DVec3::Y, DVec3::Z),
-        1 => (DVec3::Z, DVec3::X),
-        _ => (DVec3::X, DVec3::Y),
-    };
-    (0..=48)
-        .filter_map(|i| {
-            let a = std::f64::consts::TAU * i as f64 / 48.0;
-            cv.project(center + (u * a.cos() + v * a.sin()) * radius, rect)
-        })
-        .collect()
-}
-
-fn slice_manip_hit(m: &SliceManip, cv: &CamView, rect: Rect, p: Pos2, size: f32) -> Option<SliceHandle> {
-    let layout = slice_manip_layout(m, cv, rect, size)?;
-    if p.distance(layout.center) <= 10.0 {
-        return Some(SliceHandle::Center);
-    }
-    let mut best_axis: Option<(f32, usize)> = None;
-    for (i, a) in layout.axes.iter().enumerate() {
-        let Some(a) = a else { continue };
-        let tip_d = p.distance(a.tip);
-        let seg_d = viewport::seg_dist(p, a.start, a.tip);
-        let d = if tip_d <= 11.0 { tip_d } else if seg_d <= 7.0 { seg_d } else { continue };
-        if best_axis.is_none_or(|b| d < b.0) {
-            best_axis = Some((d, i));
-        }
-    }
-    if let Some((_, i)) = best_axis {
-        return Some(SliceHandle::Axis(i));
-    }
-    for (i, q) in layout.planes.iter().enumerate() {
-        if let Some(q) = q {
-            if viewport::in_polygon(q, p) {
-                return Some(SliceHandle::Plane(i));
-            }
-        }
-    }
-    let radial = (p.distance(layout.center) - layout.ring_radius_px).abs();
-    if radial <= 6.0 {
-        return Some(SliceHandle::Rotate);
-    }
-    let mut best_ring: Option<(f32, usize)> = None;
-    for i in 0..3 {
-        let pts = slice_manip_ring_points(m.center, layout.ring_world_radius, cv, rect, i);
-        let mut dmin = f32::MAX;
-        for w in pts.windows(2) {
-            dmin = dmin.min(viewport::seg_dist(p, w[0], w[1]));
-        }
-        if dmin <= 6.0 && best_ring.is_none_or(|b| dmin < b.0) {
-            best_ring = Some((dmin, i));
-        }
-    }
-    best_ring.map(|(_, i)| SliceHandle::RotateAxis(i))
-}
-
-fn draw_slice_manip(painter: &egui::Painter, cv: &CamView, rect: Rect, m: &SliceManip, hot: Option<SliceHandle>, size: f32) {
-    let Some(layout) = slice_manip_layout(m, cv, rect, size) else { return };
-    // Slice plane outline (light gray like Maya's cutting plane).
-    let plane_pts: Vec<Pos2> = slice_manip_plane_corners(m).iter().filter_map(|q| cv.project(*q, rect)).collect();
-    let plane_col = Color32::from_rgba_unmultiplied(220, 228, 234, 190);
-    if plane_pts.len() == 4 {
-        let mut closed = plane_pts.clone();
-        closed.push(plane_pts[0]);
-        for w in closed.windows(2) {
-            painter.line_segment([w[0], w[1]], Stroke::new(1.0, plane_col));
-        }
-    }
-    // Rotation rings: view-axis outer ring then world X/Y/Z rings.
-    let outer_col = if hot == Some(SliceHandle::Rotate) { YELLOW } else { Color32::from_rgba_unmultiplied(100, 210, 255, 230) };
-    painter.circle_stroke(layout.center, layout.ring_radius_px, Stroke::new(1.2, outer_col));
-    for i in 0..3 {
-        let col = if hot == Some(SliceHandle::RotateAxis(i)) { YELLOW } else { SLICE_AXIS_COLORS[i] };
-        let pts = slice_manip_ring_points(m.center, layout.ring_world_radius, cv, rect, i);
-        for w in pts.windows(2) {
-            painter.line_segment([w[0], w[1]], Stroke::new(1.0, col));
-        }
-    }
-    // Plane handles (colored quads between the axes).
-    for (i, q) in layout.planes.iter().enumerate() {
-        let Some(q) = q else { continue };
-        let base = SLICE_AXIS_COLORS[i];
-        let col = if hot == Some(SliceHandle::Plane(i)) { YELLOW } else { base };
-        let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if hot == Some(SliceHandle::Plane(i)) { 210 } else { 150 });
-        painter.add(egui::Shape::convex_polygon(q.to_vec(), fill, Stroke::new(1.0, col)));
-    }
-    // Axis translate arrows (shaft + square cap, yellow when active).
-    for (i, a) in layout.axes.iter().enumerate() {
-        let Some(a) = a else { continue };
-        let col = if hot == Some(SliceHandle::Axis(i)) { YELLOW } else { SLICE_AXIS_COLORS[i] };
-        painter.line_segment([a.start, a.tip], Stroke::new(2.0, col));
-        painter.rect_filled(Rect::from_center_size(a.tip, egui::vec2(9.0, 9.0)), 1.0, col);
-    }
-    // Yellow centre square.
-    painter.rect_stroke(Rect::from_center_size(layout.center, egui::vec2(14.0, 14.0)), 0.0, Stroke::new(1.5, YELLOW), egui::StrokeKind::Middle);
-}
-
 fn slice_manip_valid(app: &IncaApp, m: &SliceManip) -> bool {
     !m.targets.is_empty()
         && m.targets.iter().all(|t| {
@@ -1573,99 +1422,6 @@ fn slice_manip_valid(app: &IncaApp, m: &SliceManip) -> bool {
 fn slice_manip_selected(app: &IncaApp, m: &SliceManip) -> bool {
     let hil = app.s.hilite();
     m.targets.iter().any(|t| hil.contains(&t.id) || app.s.sel.contains(&t.id))
-}
-
-fn wrap_angle(a: f64) -> f64 {
-    let t = std::f64::consts::TAU;
-    let mut x = a % t;
-    if x > std::f64::consts::PI {
-        x -= t;
-    } else if x < -std::f64::consts::PI {
-        x += t;
-    }
-    x
-}
-
-fn ray_plane_point(cv: &CamView, rect: Rect, pos: Pos2, plane_point: DVec3, plane_normal: DVec3) -> Option<DVec3> {
-    let ray = cv.ray(pos, rect);
-    let denom = ray.dir.dot(plane_normal);
-    if denom.abs() < 1e-9 {
-        return None;
-    }
-    let t = (plane_point - ray.origin).dot(plane_normal) / denom;
-    t.is_finite().then(|| ray.origin + ray.dir * t)
-}
-
-fn ring_angle(cv: &CamView, rect: Rect, pos: Pos2, center: DVec3, axis: DVec3) -> Option<f64> {
-    let ray = cv.ray(pos, rect);
-    let denom = ray.dir.dot(axis);
-    if denom.abs() < 1e-7 {
-        return None;
-    }
-    let t = (center - ray.origin).dot(axis) / denom;
-    let w = ray.origin + ray.dir * t - center;
-    let helper = if axis.dot(DVec3::Y).abs() < 0.9 { DVec3::Y } else { DVec3::X };
-    let u = axis.cross(helper).normalize();
-    let v = axis.cross(u).normalize();
-    Some(w.dot(v).atan2(w.dot(u)))
-}
-
-fn axis_drag_world_delta(cv: &CamView, rect: Rect, origin: DVec3, axis: DVec3, press: Pos2, cursor: Pos2) -> f64 {
-    let axis = axis.normalize_or_zero();
-    if let (Some(p0), Some(p1)) = (cv.project(origin, rect), cv.project(origin + axis, rect)) {
-        let v = p1 - p0;
-        let l2 = v.length_sq() as f64;
-        if l2 > 4.0 {
-            return ((cursor - press).dot(v) as f64) / l2;
-        }
-    }
-    let s = if axis.dot(cv.fwd) > 0.0 { -1.0 } else { 1.0 };
-    (cursor.y - press.y) as f64 * cv.units_per_px() * s
-}
-
-/// Pose (center, rotation) for a drag from its start values to `cursor`.
-fn slice_manip_drag_pose(m: &SliceManip, d: &SliceManipDrag, cv: &CamView, rect: Rect, cursor: Pos2) -> (DVec3, DQuat) {
-    let cw = d.start_center;
-    let axes = [DVec3::X, DVec3::Y, DVec3::Z];
-    match d.handle {
-        SliceHandle::Axis(i) => {
-            let axis = axes[i];
-            let delta = axis_drag_world_delta(cv, rect, cw, axis, d.press, cursor);
-            (cw + axis * delta, d.start_rot)
-        }
-        SliceHandle::Plane(i) => {
-            let normal = axes[i];
-            let new_c = match (ray_plane_point(cv, rect, d.press, cw, normal), ray_plane_point(cv, rect, cursor, cw, normal)) {
-                (Some(a), Some(b)) => cw + (b - a),
-                _ => cw,
-            };
-            (new_c, d.start_rot)
-        }
-        SliceHandle::Center => {
-            let normal = cv.fwd.normalize_or_zero();
-            let new_c = match (ray_plane_point(cv, rect, d.press, cw, normal), ray_plane_point(cv, rect, cursor, cw, normal)) {
-                (Some(a), Some(b)) => cw + (b - a),
-                _ => cw,
-            };
-            (new_c, d.start_rot)
-        }
-        SliceHandle::Rotate => {
-            let Some(c) = cv.project(cw, rect) else { return (cw, d.start_rot) };
-            let v0 = d.press - c;
-            let v1 = cursor - c;
-            let delta = wrap_angle((v1.y.atan2(v1.x) - v0.y.atan2(v0.x)) as f64);
-            let q = DQuat::from_axis_angle(cv.fwd.normalize_or_zero(), delta);
-            (cw, q * d.start_rot)
-        }
-        SliceHandle::RotateAxis(i) => {
-            let axis = axes[i];
-            let new_rot = match (ring_angle(cv, rect, d.press, cw, axis), ring_angle(cv, rect, cursor, cw, axis)) {
-                (Some(a), Some(b)) => DQuat::from_axis_angle(axis, wrap_angle(b - a)) * d.start_rot,
-                _ => d.start_rot,
-            };
-            (cw, new_rot)
-        }
-    }
 }
 
 fn slice_manip_apply(app: &mut IncaApp, m: &SliceManip) {
@@ -1794,76 +1550,6 @@ fn multi_cut(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView,
     let cursor = resp.hover_pos().or_else(|| pointer.interact_pos());
     if app.mesh_tool.slice.as_ref().is_none_or(|s| s.vp == idx) {
         app.mesh_tool.slice_move_cursor = false;
-    }
-    // Slice Along Plane manipulator: full Move + Rotate handles adjust the cut plane. Lives in
-    // the Multi-Cut tool, hidden while none of its meshes is selected.
-    let msize = SLICE_MANIP_SIZE * app.manip_size;
-    if let Some(mut m) = app.mesh_tool.slice_manip.take() {
-        if slice_manip_valid(app, &m) {
-            if slice_manip_selected(app, &m) {
-                let hot = cursor.and_then(|p| slice_manip_hit(&m, cv, rect, p, msize));
-                let dragging_here = m.drag.filter(|d| d.vp == idx);
-                if let Some(mut d) = dragging_here {
-                    if lmb_down || lmb_released {
-                        if let Some(cur) = cursor {
-                            if cur.distance(d.press) > 0.5 {
-                                let (new_center, new_rot) = slice_manip_drag_pose(&m, &d, cv, rect, cur);
-                                let moved = (new_center - m.center).length() > 1e-9;
-                                let turned = 1.0 - (new_rot * m.rot.inverse()).w.abs() > 1e-12;
-                                if moved || turned {
-                                    if !d.checkpointed {
-                                        app.s.checkpoint("adjust slice plane");
-                                        d.checkpointed = true;
-                                    }
-                                    m.center = new_center;
-                                    m.rot = new_rot;
-                                    slice_manip_apply(app, &m);
-                                }
-                            }
-                        }
-                    }
-                    let handle = d.handle;
-                    if lmb_released || !lmb_down {
-                        if d.checkpointed {
-                            app.echo("polySlicePlane;");
-                        }
-                        m.drag = None;
-                    } else {
-                        m.drag = Some(d);
-                    }
-                    draw_slice_manip(painter, cv, rect, &m, Some(handle), msize);
-                    app.mesh_tool.slice_move_cursor = true;
-                    let consumed = m.drag.is_some() || lmb_released;
-                    app.mesh_tool.slice_manip = Some(m);
-                    if consumed {
-                        return;
-                    }
-                } else if lmb_pressed
-                    && resp.hovered()
-                    && hot.is_some()
-                    && app.mesh_tool.cut.is_empty()
-                    && app.mesh_tool.slice.is_none()
-                    && app.mesh_tool.slice_click.is_none()
-                    && !ctrl
-                {
-                    let press = pointer.press_origin().or(cursor).unwrap_or_default();
-                    let handle = hot.unwrap();
-                    m.drag = Some(SliceManipDrag { vp: idx, handle, press, start_center: m.center, start_rot: m.rot, checkpointed: false });
-                    draw_slice_manip(painter, cv, rect, &m, Some(handle), msize);
-                    app.mesh_tool.slice_move_cursor = true;
-                    app.mesh_tool.slice_manip = Some(m);
-                    return;
-                } else {
-                    draw_slice_manip(painter, cv, rect, &m, hot, msize);
-                    if hot.is_some() {
-                        app.mesh_tool.slice_move_cursor = true;
-                    }
-                    app.mesh_tool.slice_manip = Some(m);
-                }
-            } else {
-                app.mesh_tool.slice_manip = Some(m);
-            }
-        }
     }
     // Slice tool: Shift+LMB drag keeps an editable line; MMB drag quick-slices on release.
     if app.mesh_tool.slice.is_none()
@@ -4386,12 +4072,12 @@ mod tests {
         DVec3::new(a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap())
     }
 
-    /// Slice Along Plane leaves a full manipulator; dragging the X arrow moves the slice plane
-    /// along X and updates the polySlicePlane history node, with one undo step per drag.
+    /// Slice Along Plane leaves a manipulator pose that moves the plane and updates the
+    /// polySlicePlane history node; scaling the gizmo also grows the drawn plane rectangle.
     #[test]
     fn slice_along_plane_manipulator_adjusts_slice() {
         let ctx = egui::Context::default();
-        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        let (mut app, cube, _cv, rect) = cube_scene(&ctx);
         app.vps[0].rect = rect;
         app.vps[0].camera = "persp".into();
         app.active_vp = 0;
@@ -4399,27 +4085,23 @@ mod tests {
         assert!(slice_along_axis(&mut app, 0), "YZ slice should change the cube");
         let m = app.mesh_tool.slice_manip.clone().expect("slice manipulator appears");
         assert_eq!(m.axis, 0);
+        let (center, rot) = slice_manip_pose(&app).expect("manipulator pose is visible");
+        assert!((center - m.center0).length() < 1e-9);
+        assert!((rot.angle_between(DQuat::IDENTITY)).abs() < 1e-9 || rot.w.abs() > 0.999);
         let hidx = app.s.node(&cube).unwrap().mesh().unwrap().history.len() - 1;
         let h = app.s.history_node(&cube, hidx).expect("polySlicePlane history node");
         assert_eq!(h.ty, "polySlicePlane");
         let base = jvec3(&h.params["point"]);
         assert!(base.x.abs() < 1e-9);
 
-        let layout = slice_manip_layout(&m, &cv, rect, SLICE_MANIP_SIZE).expect("manipulator layout");
-        let arrow = layout.axes[0].expect("X axis arrow");
-        let axis_screen = arrow.tip - arrow.start;
-        let dir = axis_screen / axis_screen.length();
-        let from = arrow.start.lerp(arrow.tip, 0.55);
-        let to = from + dir * 40.0;
-        assert_eq!(slice_manip_hit(&m, &cv, rect, from, SLICE_MANIP_SIZE), Some(SliceHandle::Axis(0)), "X arrow is draggable");
-        let v = cv.project(m.center + DVec3::X, rect).unwrap() - cv.project(m.center, rect).unwrap();
-        let expected = ((to - from).dot(v) as f64) / v.length_sq() as f64;
-        lmb_drag(&ctx, &mut app, &cv, rect, from, to, egui::Modifiers::NONE, 0.0);
-
-        let m2 = app.mesh_tool.slice_manip.clone().expect("manipulator survives drag");
-        assert!((m2.center.x - expected).abs() < 1e-4, "center {:?} expected X {expected}", m2.center);
-        assert!(m2.center.x > 0.0);
-        let h = app.s.history_node(&cube, hidx).expect("history node survives drag");
+        let expected = 2.0;
+        app.s.checkpoint("adjust slice plane");
+        slice_manip_set_pose(&mut app, center + DVec3::X * expected, rot, 3.0, 4.0);
+        let (axis, hu, hv) = slice_manip_extents(&app).expect("gizmo extents");
+        assert_eq!((axis, hu, hv), (0, 3.0, 4.0));
+        let (center2, _) = slice_manip_pose(&app).expect("moved pose");
+        assert!((center2.x - expected).abs() < 1e-9, "center {:?}", center2);
+        let h = app.s.history_node(&cube, hidx).expect("history node survives move");
         let moved = jvec3(&h.params["point"]);
         let wm = app.s.world_matrix(&cube);
         let moved_w = wm.transform_point3(moved);
@@ -4436,27 +4118,22 @@ mod tests {
         assert!(app.mesh_tool.slice_manip.is_none(), "undo drops the manipulator session");
     }
 
-    /// The rotation ring turns the slice plane's normal and writes it to polySlicePlane.
+    /// The rotation handle turns the slice plane's normal and writes it to polySlicePlane.
     #[test]
     fn slice_along_plane_manipulator_rotates_plane() {
         let ctx = egui::Context::default();
-        let (mut app, cube, cv, rect) = cube_scene(&ctx);
+        let (mut app, cube, _cv, rect) = cube_scene(&ctx);
         app.vps[0].rect = rect;
         app.vps[0].camera = "persp".into();
         app.active_vp = 0;
         app.set_tool(Tool::MultiCut);
         assert!(slice_along_axis(&mut app, 0), "YZ slice leaves normal along X");
-        let mut m = app.mesh_tool.slice_manip.clone().expect("manipulator");
-        let r = 5.0;
-        let press = cv.project(m.center + DVec3::X * r, rect).unwrap();
-        let cursor = cv.project(m.center + DVec3::Y * r, rect).unwrap();
-        let drag = SliceManipDrag { vp: 0, handle: SliceHandle::RotateAxis(2), press, start_center: m.center, start_rot: m.rot, checkpointed: false };
-        let (center, rot) = slice_manip_drag_pose(&m, &drag, &cv, rect, cursor);
-        assert!((center - m.center).length() < 1e-9, "rotation keeps the plane centre fixed");
-        let n = rot * m.normal0;
-        assert!(n.x.abs() < 1e-6 && n.y > 0.999, "X normal rotates +90 degrees about Z: {n:?}");
-        m.rot = rot;
-        slice_manip_apply(&mut app, &m);
+        let (center, _) = slice_manip_pose(&app).expect("manipulator pose");
+        let rot = DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
+        slice_manip_set_pose(&mut app, center, rot, 1.0, 2.0);
+        let (c2, r2) = slice_manip_pose(&app).expect("rotated pose");
+        assert!((c2 - center).length() < 1e-9, "rotation keeps the plane centre fixed");
+        assert!(r2.angle_between(rot).abs() < 1e-9);
         let hidx = app.s.node(&cube).unwrap().mesh().unwrap().history.len() - 1;
         let h = app.s.history_node(&cube, hidx).unwrap();
         let ln = jvec3(&h.params["normal"]).normalize();
