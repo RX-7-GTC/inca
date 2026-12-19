@@ -91,6 +91,27 @@ pub static OPS: &[OpInfo] = &[
     OpInfo { ty: "polyMergeCenter", base: "polyMergeVert", hidden: false, channels: &[] },
     OpInfo { ty: "polyChamferVtx", base: "polyChamfer", hidden: false, channels: &[ch("width", F, Some(0.001), None)] },
     OpInfo { ty: "polySplit", base: "polySplit", hidden: false, channels: &[ch("smoothingAngle", F, Some(0.0), Some(180.0)), ch("subdivision", I, Some(1.0), Some(100000.0)), ch("insertWithEdgeFlow", B, None, None), ch("adjustEdgeFlow", F, None, None)] },
+    OpInfo {
+        ty: "polyCut",
+        base: "polyCut",
+        hidden: false,
+        channels: &[
+            ch("cutPlaneCenterX", F, None, None),
+            ch("cutPlaneCenterY", F, None, None),
+            ch("cutPlaneCenterZ", F, None, None),
+            ch("cutPlaneRotateX", F, None, None),
+            ch("cutPlaneRotateY", F, None, None),
+            ch("cutPlaneRotateZ", F, None, None),
+            ch("cutPlaneWidth", F, Some(0.001), None),
+            ch("cutPlaneHeight", F, Some(0.001), None),
+            ch("deleteFaces", B, None, None),
+            ch("extractFaces", B, None, None),
+            ch("extractOffsetX", F, None, None),
+            ch("extractOffsetY", F, None, None),
+            ch("extractOffsetZ", F, None, None),
+        ],
+    },
+    // Legacy hidden slice op kept for old scene files; new slices use Maya's polyCut node.
     OpInfo { ty: "polySlicePlane", base: "polySlicePlane", hidden: true, channels: &[] },
     OpInfo { ty: "polyUVSet", base: "polyUVSet", hidden: true, channels: &[] },
     OpInfo { ty: "cluster", base: "cluster", hidden: false, channels: &[ch("envelope", F, Some(0.0), Some(1.0))] },
@@ -274,6 +295,47 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
                 edge_flow_value: num_or(p, "adjustEdgeFlow", 1.0),
             };
             mesh::op_split_with(pm, &pts, &opts)
+        }
+        "polyCut" => {
+            // Maya polyCut: cutPlaneRotate aims the plane's +Z normal; deleteFaces/extractFaces
+            // act on its negative side. Our slice helper acts on the positive side, so the
+            // internal plane normal is -Z and extraction moves along it.
+            let center = DVec3::new(
+                num_or(p, "cutPlaneCenterX", 0.0),
+                num_or(p, "cutPlaneCenterY", 0.0),
+                num_or(p, "cutPlaneCenterZ", 0.0),
+            );
+            let rot = [
+                num_or(p, "cutPlaneRotateX", 0.0),
+                num_or(p, "cutPlaneRotateY", 0.0),
+                num_or(p, "cutPlaneRotateZ", 0.0),
+            ];
+            let node_n = (crate::math::quat_from_euler_deg(rot, "xyz") * DVec3::Z).normalize_or_zero();
+            let internal_n = -node_n;
+            let delete = bool_or(p, "deleteFaces", false);
+            let extract = bool_or(p, "extractFaces", false);
+            let mode = if delete {
+                mesh::SliceMode::Delete
+            } else if extract {
+                mesh::SliceMode::Extract
+            } else {
+                mesh::SliceMode::Split
+            };
+            let fields = [
+                num_or(p, "extractOffsetX", 0.5),
+                num_or(p, "extractOffsetY", 0.5),
+                num_or(p, "extractOffsetZ", 0.5),
+            ];
+            let offset = DVec3::new(internal_n.x * fields[0], internal_n.y * fields[1], internal_n.z * fields[2]);
+            let allow: Option<Vec<bool>> = bool_or(p, "ignoreBackfaces", false).then(|| {
+                let set: HashSet<usize> = p
+                    .get("visibleFaces")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect())
+                    .unwrap_or_default();
+                (0..pm.f.len()).map(|i| set.contains(&i)).collect()
+            });
+            mesh::op_slice_plane_opts(pm, center, internal_n, mode, offset, allow.as_deref())
         }
         "polySlicePlane" => {
             fn vec3(p: &Params, k: &str) -> Option<DVec3> {

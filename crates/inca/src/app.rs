@@ -184,6 +184,8 @@ pub struct IncaApp {
     /// True when the Extrude show was explicitly recalled (Channel Box/T), which allows it in
     /// Object mode. Automatic component-mode shows have this off.
     pub extrude_forced: bool,
+    /// polyCut's Show Manipulator target (mesh, history index), mirroring Extrude's state.
+    pub polycut_manip: Option<(String, usize)>,
     /// The history node T recalls. Tool changes keep it; a new selection forgets it.
     pub manip_node: Option<(String, usize)>,
     /// Maya's Show Manipulator tool: no transform gizmo for the selection until W/E/R/Q.
@@ -572,6 +574,7 @@ impl IncaApp {
             last_tool: Tool::Move,
             extrude_manip: None,
             extrude_forced: false,
+            polycut_manip: None,
             manip_node: None,
             show_manips_tool: false,
             layout: Layout::Single,
@@ -1119,6 +1122,16 @@ impl IncaApp {
         }
     }
 
+    /// Close the polyCut Show Manipulator and the In-View Editor belonging to it.
+    pub fn end_polycut(&mut self) {
+        if let Some(t) = self.polycut_manip.take() {
+            self.collapse_history_entry(&t.0, t.1);
+            if self.inview.as_ref() == Some(&t) {
+                self.inview = None;
+            }
+        }
+    }
+
     /// T: Maya's Show Manipulator Tool. It only recalls the remembered node; any viewport click
     /// has already dropped that, so T cannot revive the Extrude after a selection.
     pub fn show_manipulator(&mut self) {
@@ -1135,6 +1148,7 @@ impl IncaApp {
         let Some((mesh, idx)) = node else {
             self.extrude_manip = None;
             self.extrude_forced = false;
+            self.polycut_manip = None;
             self.inview = None;
             return;
         };
@@ -1142,19 +1156,22 @@ impl IncaApp {
             self.manip_node = None;
             self.extrude_manip = None;
             self.extrude_forced = false;
+            self.polycut_manip = None;
             self.inview = None;
             return;
         };
-        let editable = ty == "polyExtrudeFace" || inca_core::ops::info(&ty).is_some_and(|i| !i.2.is_empty());
+        let editable = ty == "polyExtrudeFace" || ty == "polyCut" || inca_core::ops::info(&ty).is_some_and(|i| !i.2.is_empty());
         if !editable {
             self.manip_node = None;
             self.extrude_manip = None;
             self.extrude_forced = false;
+            self.polycut_manip = None;
             self.inview = None;
             return;
         }
         self.extrude_manip = (ty == "polyExtrudeFace").then(|| (mesh.clone(), idx));
         self.extrude_forced = self.extrude_manip.is_some();
+        self.polycut_manip = (ty == "polyCut").then(|| (mesh.clone(), idx));
         self.manip_node = Some((mesh.clone(), idx));
         self.inview = Some((mesh.clone(), idx));
         // T re-expands the node's Channel Box INPUTS entry along with its editor/gizmo.
@@ -1171,6 +1188,9 @@ impl IncaApp {
             if self.extrude_manip.as_ref() == Some(&t) {
                 self.extrude_manip = None;
             }
+            if self.polycut_manip.as_ref() == Some(&t) {
+                self.polycut_manip = None;
+            }
             if self.manip_node.as_ref() == Some(&t) {
                 self.manip_node = None;
             }
@@ -1182,6 +1202,9 @@ impl IncaApp {
     pub fn disarm_manip(&mut self) {
         self.extrude_forced = false;
         if let Some((mesh, idx)) = self.extrude_manip.take() {
+            self.collapse_history_entry(&mesh, idx);
+        }
+        if let Some((mesh, idx)) = self.polycut_manip.take() {
             self.collapse_history_entry(&mesh, idx);
         }
         if let Some((mesh, idx)) = self.inview.take() {
@@ -1223,6 +1246,7 @@ impl IncaApp {
         self.panels.cb_armed = false;
         self.panels.cb_pick_from_inview = false;
         self.end_extrude();
+        self.end_polycut();
         self.show_manips_tool = false;
         if t.is_manip() {
             self.last_tool = t;
@@ -1278,7 +1302,7 @@ impl IncaApp {
             && self
                 .inview
                 .as_ref()
-                .is_some_and(|(id, i)| self.s.history_meta(id, *i).is_none_or(|h| h.ty != "polyExtrudeFace"))
+                .is_some_and(|(id, i)| self.s.history_meta(id, *i).is_none_or(|h| h.ty != "polyExtrudeFace" && h.ty != "polyCut"))
         {
             self.inview = None;
         }
@@ -1316,6 +1340,11 @@ impl IncaApp {
     /// `select` command. The scene filters out non-selectable nodes; templates stay selectable.
     pub fn select_names(&mut self, ids: &[String], mode: SelMode) {
         debug_assert!(ids.iter().all(|i| self.s.nodes.contains_key(i)), "select_names expects node IDs, not names");
+        // Selecting objects/components in the viewport or Outliner drops a polyCut plane show;
+        // recall it from the polyCut node (Outliner/Channel Box) or T.
+        if self.polycut_manip.is_some() {
+            self.disarm_manip();
+        }
         // The viewport/outliner take over the Attribute Editor, but the Hypershade
         // Property Editor keeps the last shading node (Maya behavior).
         self.snode_sel = None;

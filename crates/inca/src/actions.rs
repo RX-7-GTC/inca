@@ -716,6 +716,7 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
                 None => app.last_result = "// Warning: There are no more commands to undo.".into(),
             }
             app.mesh_tool.clear_cut();
+            app.end_polycut();
         }
         "redo" => {
             let cameras = app.view_cameras();
@@ -729,6 +730,7 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
                 None => app.last_result = "// Warning: There are no more commands to redo.".into(),
             }
             app.mesh_tool.clear_cut();
+            app.end_polycut();
         }
         "repeatLast" => {
             if let Some(a) = app.last_action.clone() {

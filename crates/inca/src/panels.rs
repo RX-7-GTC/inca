@@ -861,6 +861,23 @@ pub fn outliner(app: &mut IncaApp, ui: &mut egui::Ui) {
                     } else {
                         app.snode_sel = None;
                         app.dep_sel = Some(id.clone());
+                        // Selecting polyCut1 recalls its Show Manipulator when the Show
+                        // Manipulator tool is active; otherwise T recalls the remembered node.
+                        if kind == "polyCut" {
+                            if let Some((mesh, idx)) = app.s.history_owner(&id) {
+                                app.manip_node = Some((mesh.clone(), idx));
+                                if app.show_manips_tool {
+                                    if app.tool != crate::app::Tool::Select {
+                                        app.set_tool(crate::app::Tool::Select);
+                                        app.show_manips_tool = true;
+                                    }
+                                    app.extrude_manip = None;
+                                    app.extrude_forced = false;
+                                    app.polycut_manip = Some((mesh.clone(), idx));
+                                    app.inview = Some((mesh, idx));
+                                }
+                            }
+                        }
                     }
                     app.echo(format!("select -r {name};"));
                 }
@@ -922,13 +939,35 @@ fn matches_filter(app: &IncaApp, id: &str, f: &str) -> bool {
 const ROW_H: f32 = 19.0;
 
 /// Dependency nodes shown in the Outliner when DAG Objects Only is off. The animLayer node is
-/// hidden, like Maya; its per-channel blend and curve nodes are listed instead.
-fn outliner_dep_rows(s: &inca_core::scene::Scene) -> Vec<(String, String, String)> {
-    let mut deps: Vec<(String, String, String)> = s.deps.nodes.values().filter(|n| n.kind != "animLayer" && inca_core::ops::info(&n.kind).is_none()).map(|n| (n.id.clone(), n.name.clone(), n.kind.clone())).collect();
+/// hidden, like Maya; its per-channel blend and curve nodes are listed instead. Visible history
+/// operations (polyCut1, polyExtrudeFace1, ...) are DG nodes and appear in this list too.
+pub(crate) fn outliner_dep_rows(s: &inca_core::scene::Scene) -> Vec<(String, String, String)> {
+    let hist: std::collections::HashSet<&str> = s
+        .nodes
+        .values()
+        .filter_map(|n| n.mesh())
+        .flat_map(|m| m.history.iter().map(|h| h.as_str()))
+        .collect();
+    let mut deps: Vec<(String, String, String)> = s
+        .deps
+        .nodes
+        .values()
+        .filter(|n| {
+            if n.kind == "animLayer" {
+                return false;
+            }
+            match inca_core::ops::info(&n.kind) {
+                Some((_, hidden, _)) => !hidden && hist.contains(n.id.as_str()),
+                None => true,
+            }
+        })
+        .map(|n| (n.id.clone(), n.name.clone(), n.kind.clone()))
+        .collect();
     let rank = |k: &str| match k {
         "animBlendNode" => 0,
         "animCurve" => 1,
-        _ => 2,
+        "polyCut" => 2,
+        _ => 3,
     };
     deps.sort_by(|a, b| rank(&a.2).cmp(&rank(&b.2)).then_with(|| a.1.cmp(&b.1)));
     deps
@@ -2057,6 +2096,16 @@ pub fn channel_box(app: &mut IncaApp, ui: &mut egui::Ui) {
             app.panels.cb_fields.clear();
             app.panels.cb_editing = None;
             app.panels.cb_row_rects.clear();
+            // A polyCut history node edits through its owning mesh's History ref so channel
+            // changes re-evaluate the construction history.
+            if node.kind == "polyCut" {
+                if let Some((mesh, idx)) = app.s.history_owner(&id) {
+                    let mut cb_rows = Vec::new();
+                    polycut_history_channels_cb(app, ui, &mesh, idx, &mut cb_rows);
+                    finish_cb_rows(app, ui, &cb_rows);
+                    return;
+                }
+            }
             // Maya's Channel Box does not list a displayLayer's override attributes; they live
             // in the Attribute Editor under Drawing Override Options.
             if node.kind != "displayLayer" {
@@ -2260,15 +2309,26 @@ pub fn channel_box(app: &mut IncaApp, ui: &mut egui::Ui) {
                     // Clicking any history entry recalls that operation's tool, whether the
                     // entry was expanded or collapsed. The In-View Editor covers every op;
                     // Extrude also gets its viewport gizmo.
+                    if ty == "polyCut" {
+                        // Recall the polyCut plane Show Manipulator from the selected tool.
+                        app.set_tool(crate::app::Tool::Select);
+                        app.show_manips_tool = true;
+                    }
                     app.panels.cb_armed = false;
                     app.inview = Some((lead.clone(), i));
                     app.show_manips_tool = true;
                     if ty == "polyExtrudeFace" {
                         app.extrude_manip = Some((lead.clone(), i));
                         app.extrude_forced = true;
+                        app.polycut_manip = None;
+                    } else if ty == "polyCut" {
+                        app.extrude_manip = None;
+                        app.extrude_forced = false;
+                        app.polycut_manip = Some((lead.clone(), i));
                     } else {
                         app.extrude_manip = None;
                         app.extrude_forced = false;
+                        app.polycut_manip = None;
                     }
                     app.manip_node = Some((lead.clone(), i));
                 }
@@ -7956,7 +8016,9 @@ pub fn attribute_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
             });
             let h = ui.available_height() - 26.0;
             egui::ScrollArea::vertical().id_salt("aescroll_dep").content_margin(scroll_gutter(ui)).max_height(h.max(40.0)).auto_shrink([false, false]).show(ui, |ui| {
-                dep_attrs_editor(app, ui, tid);
+                if !dep_history_channels(app, ui, tid) {
+                    dep_attrs_editor(app, ui, tid);
+                }
             });
             return;
         }
@@ -8174,6 +8236,36 @@ pub fn ae_copies(app: &mut IncaApp, ctx: &egui::Context) {
     app.panels.ae_copies = keep;
 }
 
+/// Edit a dependency-selected polyCut node through its owning mesh's History ref so edits
+/// re-evaluate the mesh (Maya's polyCut1 in the Outliner/Channel Box).
+fn dep_history_channels(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) -> bool {
+    if app.s.deps.node(id).is_some_and(|n| n.kind == "polyCut") {
+        if let Some((mesh, idx)) = app.s.history_owner(id) {
+            history_channels(app, ui, &mesh, idx);
+            return true;
+        }
+    }
+    false
+}
+
+/// polyCut channels as interactive Channel Box rows (used when polyCut1 is selected as a
+/// dependency node in the Outliner).
+fn polycut_history_channels_cb(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, i: usize, rows: &mut Vec<CbRow>) {
+    let r = NodeRef::History(id.to_string(), i);
+    let Some((_, _, chans)) = ops::info("polyCut") else { return };
+    for key in [
+        "cutPlaneCenterX", "cutPlaneCenterY", "cutPlaneCenterZ",
+        "cutPlaneRotateX", "cutPlaneRotateY", "cutPlaneRotateZ",
+        "cutPlaneWidth", "cutPlaneHeight",
+        "deleteFaces", "extractFaces",
+        "extractOffsetX", "extractOffsetY", "extractOffsetZ",
+    ] {
+        let Some(c) = chans.iter().find(|c| c.key == key) else { continue };
+        let label = c.label.map(String::from).unwrap_or_else(|| ops::nice_name(c.key));
+        channel_row_cb(app, ui, rows, std::slice::from_ref(&r), c.key, &label, c.kind, c.min, c.max);
+    }
+}
+
 /// The channels of one history node (Attribute Editor tab, In-View Editor).
 pub fn history_channels(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, i: usize) {
     #[cfg(test)]
@@ -8183,6 +8275,8 @@ pub fn history_channels(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, i: usize
     if let Some((_, _, chans)) = ops::info(&ty) {
         let ordered: Vec<_> = if ty == "polyExtrudeFace" {
             ["thickness", "localTranslateZ", "localRotateX", "localRotateY", "localRotateZ", "localScaleX", "localScaleY", "localScaleZ", "offset", "divisions", "keepFacesTogether"].iter().filter_map(|k| chans.iter().find(|c| c.key == *k)).cloned().collect()
+        } else if ty == "polyCut" {
+            ["cutPlaneCenterX", "cutPlaneCenterY", "cutPlaneCenterZ", "cutPlaneRotateX", "cutPlaneRotateY", "cutPlaneRotateZ", "cutPlaneWidth", "cutPlaneHeight", "deleteFaces", "extractFaces", "extractOffsetX", "extractOffsetY", "extractOffsetZ"].iter().filter_map(|k| chans.iter().find(|c| c.key == *k)).cloned().collect()
         } else {
             chans.to_vec()
         };
@@ -8562,7 +8656,11 @@ fn ae_body(app: &mut IncaApp, ui: &mut egui::Ui, tabs: &[(String, NodeRef)], tab
                 });
             }
         }
-        NodeRef::Dependency(id) => dep_attrs_editor(app, ui, id),
+        NodeRef::Dependency(id) => {
+            if !dep_history_channels(app, ui, &id) {
+                dep_attrs_editor(app, ui, &id);
+            }
+        }
     }
     finish_cb_rows(app, ui, &cb_rows);
 }
@@ -9755,6 +9853,49 @@ mod tests {
         assert!(rows.iter().any(|(_, _, k)| k == "displayLayer"), "displayLayer must be listed in the Outliner");
         assert!(rows.iter().any(|(_, n, k)| k == "displayLayer" && n == "layer1"));
         assert!(rows.iter().any(|(_, n, k)| k == "layerManager" && n == "layerManager"));
+    }
+
+    /// Maya's polyCut1 history node is a visible DG node in the Outliner, and selecting it
+    /// shows its cutPlane* channels in the Channel Box (editing through History re-evaluates).
+    #[test]
+    fn outliner_lists_polycut_node_and_channel_box_shows_its_channels() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let id = app.s.create_mesh("polyCube", &Params::new(), None);
+        let mut p = Params::new();
+        for (k, v) in [
+            ("cutPlaneCenterX", 0.0), ("cutPlaneCenterY", 0.0), ("cutPlaneCenterZ", 0.0),
+            ("cutPlaneRotateX", 0.0), ("cutPlaneRotateY", 90.0), ("cutPlaneRotateZ", 0.0),
+            ("cutPlaneWidth", 1.0), ("cutPlaneHeight", 1.0),
+            ("extractOffsetX", 0.5), ("extractOffsetY", 0.5), ("extractOffsetZ", 0.5),
+        ] {
+            p.insert(k.into(), json!(v));
+        }
+        p.insert("deleteFaces".into(), json!(false));
+        p.insert("extractFaces".into(), json!(false));
+        app.s.add_history(&id, "polyCut", p);
+        let rows = outliner_dep_rows(&app.s);
+        assert!(rows.iter().any(|(_, n, k)| k == "polyCut" && n == "polyCut1"), "polyCut1 missing from Outliner: {rows:?}");
+        let hid = app.s.history_id(&id, 1).expect("polyCut history id");
+        app.dep_sel = Some(hid);
+        app.show_right = true;
+        app.right_tab = crate::app::RightTab::ChannelBox;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut IncaApp, t: f64| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0)));
+            raw.time = Some(t);
+            let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+        };
+        for i in 0..4 {
+            run(&mut app, i as f64 * 0.1);
+        }
+        let names: Vec<&String> = app.panels.cb_row_rects.iter().map(|(_, a, _, _)| a).collect();
+        assert!(names.iter().any(|n| n.as_str() == "cutPlaneCenterX"), "polyCut channels missing: {names:?}");
+        assert!(names.iter().any(|n| n.as_str() == "cutPlaneRotateY"), "polyCut channels missing: {names:?}");
     }
 
     #[test]

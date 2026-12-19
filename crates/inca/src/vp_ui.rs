@@ -24,8 +24,9 @@ const MOVE_CONE_HEIGHT: f32 = 20.0;
 const MANIP_HOVER: Color32 = Color32::from_rgb(255, 211, 149);
 /// Colour of the remembered / active handle.
 const MANIP_SELECTED: Color32 = Color32::from_rgb(255, 255, 0);
-/// Cyan of the Rotate tool's rings; the Show Manipulator's outer view-rotation ring uses it too.
-const VIEW_ROTATE_CYAN: Color32 = Color32::from_rgb(120, 190, 255);
+/// Maya's manipulator cyan: the same cyan as the wireframe hilite (`viewport::C_HILITE`).
+/// Used by the Rotate rings, the Show Manipulator view ring and the selected-axis centre square.
+const VIEW_ROTATE_CYAN: Color32 = Color32::from_rgb(135, 199, 255);
 /// Manipulator axis colours, Maya's pure red / green / blue for X / Y / Z.
 const AXIS_COLORS: [Color32; 3] = [Color32::from_rgb(255, 0, 0), Color32::from_rgb(0, 255, 0), Color32::from_rgb(0, 0, 255)];
 /// The Move centre square at rest: Maya's bright yellow.
@@ -202,8 +203,8 @@ pub struct GizmoDrag {
     pub mirror: Vec<Option<Vec<i64>>>,
     /// Extrude manipulator drag: the node's translate and local transform at drag start.
     pub extrude: Option<ExtrudeDrag>,
-    /// Slice Along Plane manipulator drag: initial axis and plane half-extents (scale handles).
-    pub slice: Option<(usize, f64, f64)>,
+    /// polyCut Show Manipulator drag: initial world half-extents of the plane rectangle.
+    pub slice: Option<(f64, f64)>,
     /// the handle being dragged
     pub handle: Option<GizmoMode>,
     /// Ctrl+LMB/MMB on a Scale axis: the axis that stays locked while the other two scale.
@@ -1492,8 +1493,9 @@ pub fn delete_hovered_component(app: &mut IncaApp, ctx: &egui::Context) -> bool 
 fn click_select(app: &mut IncaApp, idx: usize, cv: &CamView, p: Pos2, mode: SelMode) {
     // In component mode any viewport click drops the Extrude tool: gizmo, panel and Channel Box
     // entry. T cannot recall it afterwards. In Object mode the show stays armed (it is only
-    // hidden by the component-only rule), so T/Channel Box can recall it.
-    if app.s.comp_editing() {
+    // hidden by the component-only rule), so T/Channel Box can recall it. A polyCut plane show
+    // is dropped by any viewport selection click; recall it from polyCut1 (Outliner/Channel Box/T).
+    if app.s.comp_editing() || app.polycut_manip.is_some() {
         app.disarm_manip();
     }
     if app.lock_selection {
@@ -2539,7 +2541,7 @@ fn plane_lock_axis(handle: GizmoMode) -> Option<usize> {
 /// or plane handle is the selected handle.
 fn center_square_color(active: Option<GizmoMode>) -> Color32 {
     if matches!(active, Some(GizmoMode::TranslateX | GizmoMode::TranslateY | GizmoMode::TranslateZ | GizmoMode::TranslateXY | GizmoMode::TranslateXZ | GizmoMode::TranslateYZ)) {
-        Color32::from_rgb(0, 200, 200)
+        VIEW_ROTATE_CYAN
     } else {
         MOVE_CENTER_IDLE
     }
@@ -4098,10 +4100,10 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 }
             }
             let slice_drag = app.vp_state.drag.as_ref().and_then(|d| d.slice.map(|s| (s, d.cur, d.start)));
-            if let Some(((axis, hu0, hv0), cur, start)) = slice_drag {
+            if let Some(((hu0, hv0), cur, start)) = slice_drag {
                 let sf = DVec3::from(cur.scale) / DVec3::from(start.scale);
-                let hu = hu0 * sf[(axis + 1) % 3];
-                let hv = hv0 * sf[(axis + 2) % 3];
+                let hu = hu0 * sf.x;
+                let hv = hv0 * sf.y;
                 crate::mesh_tools::slice_manip_set_pose(app, DVec3::from(cur.translation), DQuat::from(cur.rotation), hu, hv);
                 if !interaction.dragging {
                     if let Some(d) = app.vp_state.drag.take() {
@@ -4666,7 +4668,7 @@ fn finish_drag(app: &mut IncaApp, d: GizmoDrag) {
         return;
     }
     if d.slice.is_some() {
-        app.echo("polySlicePlane;");
+        app.echo("polyCut;");
         return;
     }
     let (s, r, t) = delta.to_scale_rotation_translation();
@@ -4850,6 +4852,7 @@ fn inview_editor(app: &mut IncaApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let is_bevel = meta.ty == "polyBevel";
     let is_extrude = meta.ty == "polyExtrudeFace";
+    let is_polycut = meta.ty == "polyCut";
     if is_extrude {
         // Automatic Extrude shows are component-only; an explicit Channel Box/T recall also
         // works in Object mode. A viewport click disarms it, so a random polygon cannot re-arm.
@@ -4857,6 +4860,14 @@ fn inview_editor(app: &mut IncaApp, ui: &mut egui::Ui, rect: Rect) {
             || (!app.extrude_forced && !app.s.comp_editing())
             || !manip_object_selected(app, &id)
         {
+            return;
+        }
+    } else if is_polycut {
+        let hid = app.s.history_id(&id, i);
+        let node_sel = hid.is_some() && app.dep_sel == hid;
+        if !node_sel && !app.s.sel.contains(&id) && !app.s.hilite().contains(&id) {
+            app.inview = None;
+            app.inview_shown = None;
             return;
         }
     } else if !app.s.sel.contains(&id) && !app.s.hilite().contains(&id) {
@@ -4905,6 +4916,7 @@ fn inview_editor(app: &mut IncaApp, ui: &mut egui::Ui, rect: Rect) {
                     app.s.delete_history(&id);
                     app.inview = None;
                     app.extrude_manip = None;
+                    app.polycut_manip = None;
                     app.manip_node = None;
                     ui.close();
                 }
@@ -5088,7 +5100,8 @@ mod tests {
   assert_eq!(p.plane_offset_px, Some((p.gizmo_size - p.stroke_width * 2.0) * std::f32::consts::FRAC_1_SQRT_2));
   assert_eq!(p.s_color, v.s_color);
         assert_eq!(center_square_color(None), MOVE_CENTER_IDLE);
-        assert_eq!(center_square_color(Some(GizmoMode::TranslateX)), Color32::from_rgb(0, 200, 200));
+        assert_eq!(center_square_color(Some(GizmoMode::TranslateX)), VIEW_ROTATE_CYAN);
+        assert_eq!(VIEW_ROTATE_CYAN, Color32::from_rgb(135, 199, 255), "same cyan as the wireframe hilite");
         assert_ne!(MOVE_CENTER_HOVER, MOVE_CENTER_IDLE, "hovering the centre must show");
         let r = manip_visuals(Tool::Rotate, 1.0);
         assert_eq!(r.stroke_width, 3.0);
@@ -5376,7 +5389,7 @@ mod tests {
 
     #[test]
     fn center_square_is_cyan_while_an_axis_or_plane_is_selected() {
-        let cyan = Color32::from_rgb(0, 200, 200);
+        let cyan = VIEW_ROTATE_CYAN;
         // Maya's bright yellow
         let yellow = MOVE_CENTER_IDLE;
         for handle in [

@@ -2297,6 +2297,19 @@ impl Scene {
         self.nodes.get(mesh_id)?.mesh()?.history.get(idx).cloned()
     }
 
+    /// The mesh and history index that own a history dependency node (e.g. polyCut1).
+    pub fn history_owner(&self, hid: &str) -> Option<(String, usize)> {
+        let mut ids: Vec<&String> = self.nodes.keys().collect();
+        ids.sort();
+        for id in ids {
+            let Some(m) = self.nodes.get(id).and_then(|n| n.mesh()) else { continue };
+            if let Some(i) = m.history.iter().position(|h| h == hid) {
+                return Some((id.clone(), i));
+            }
+        }
+        None
+    }
+
     pub fn history_find(&self, mesh_id: &str, ty: &str) -> Option<usize> {
         let m = self.nodes.get(mesh_id)?.mesh()?;
         m.history.iter().position(|id| self.deps.node(id).is_some_and(|n| n.kind == ty))

@@ -228,8 +228,6 @@ pub struct MeshToolState {
     mid_cut: Option<(usize, String, CutPt)>,
     /// Multi-Cut Slice Tool plane preview / drag.
     slice: Option<SliceDraft>,
-    /// Slice Along Plane manipulator (plane position along its axis).
-    slice_manip: Option<SliceManip>,
     /// First MMB click of a two-click slice line: (viewport, screen point).
     slice_click: Option<(usize, Pos2)>,
     /// Pointer is over (or dragging) a slice line end/body: show the move-point cursor.
@@ -247,37 +245,6 @@ pub struct MeshToolState {
     quad_drag: Option<QuadPick>,
 }
 
-/// One mesh affected by the Slice Along Plane manipulator: its trailing `polySlicePlane`
-/// history node and the initial world plane point for that mesh.
-#[derive(Clone)]
-struct SliceTarget {
-    id: String,
-    hidx: usize,
-    base_world: DVec3,
-}
-
-/// Full Maya-style transform manipulator shown after Slice Along Plane YZ/ZX/XY.
-/// The actual handles are drawn and dragged by the shared viewport transform gizmo (vp_ui);
-/// this state holds the current cut plane and updates the polySlicePlane history nodes.
-#[derive(Clone)]
-struct SliceManip {
-    /// The axis button that created it (0 = YZ, 1 = ZX, 2 = XY).
-    pub axis: usize,
-    /// Initial world plane centre and normal; current pose is `center` and `rot * normal0`.
-    center0: DVec3,
-    normal0: DVec3,
-    u0: DVec3,
-    v0: DVec3,
-    half_u: f64,
-    half_v: f64,
-    /// Current world plane centre and orientation relative to the initial plane.
-    center: DVec3,
-    rot: DQuat,
-    /// Extract Faces axis offset fields, when that mode was active at creation.
-    extract_fields: Option<[f64; 3]>,
-    targets: Vec<SliceTarget>,
-}
-
 impl MeshToolState {
     /// Drop a Multi-Cut session: placed points, the mesh they belong to, and any live drags.
     pub fn clear_cut(&mut self) {
@@ -288,7 +255,6 @@ impl MeshToolState {
         self.cut_cams.clear();
         self.mid_cut = None;
         self.slice = None;
-        self.slice_manip = None;
         self.slice_click = None;
         self.slice_move_cursor = false;
         self.cut_drag = None;
@@ -1211,6 +1177,92 @@ fn active_slice_cam(app: &IncaApp) -> Option<CamView> {
     Some(viewport::cam_view(&app.s, &vp.camera, [vp.rect.width(), vp.rect.height()]))
 }
 
+/// World axes of the cut-plane rectangle for an internal (delete/extract side) normal.
+/// `u x v = n`, matching the world-axis convention of the YZ / ZX / XY slice buttons.
+fn plane_axes_for_normal(n: DVec3) -> (DVec3, DVec3) {
+    let n = n.normalize_or_zero();
+    if n.x.abs() >= 0.999 {
+        (DVec3::Y, if n.x > 0.0 { DVec3::Z } else { -DVec3::Z })
+    } else if n.y.abs() >= 0.999 {
+        (DVec3::Z, if n.y > 0.0 { DVec3::X } else { -DVec3::X })
+    } else if n.z.abs() >= 0.999 {
+        (DVec3::X, if n.z > 0.0 { DVec3::Y } else { -DVec3::Y })
+    } else {
+        let up = if n.y.abs() < 0.99 { DVec3::Y } else { DVec3::X };
+        let u = up.cross(n).normalize_or_zero();
+        (u, n.cross(u).normalize_or_zero())
+    }
+}
+
+/// Maya polyCut node params for a plane through `point` with internal normal `normal` (the
+/// delete/extract side). Maya's cutPlaneRotate +Z faces the kept side, so the node frame's Z is
+/// -normal; its local X/Y are the cut-plane rectangle width/height axes.
+fn polycut_params(
+    pm: &PolyMesh,
+    wm: DMat4,
+    inv: DMat4,
+    point: DVec3,
+    normal: DVec3,
+    mode: inca_core::mesh::SliceMode,
+    fields: [f64; 3],
+    allow: Option<&[bool]>,
+) -> Params {
+    let lp = inv.transform_point3(point);
+    let ln = wm.transpose().transform_vector3(normal).normalize_or_zero();
+    let (uw, _vw) = plane_axes_for_normal(normal);
+    let z = -ln;
+    let mut x = inv.transform_vector3(uw).normalize_or_zero();
+    let mut y = z.cross(x).normalize_or_zero();
+    if x.length_squared() < 0.5 || y.length_squared() < 0.5 {
+        let helper = if z.y.abs() < 0.99 { DVec3::Y } else { DVec3::X };
+        x = helper.cross(z).normalize_or_zero();
+        y = z.cross(x).normalize_or_zero();
+    } else {
+        x = y.cross(z).normalize_or_zero();
+    }
+    let rot_q = DQuat::from_mat3(&glam::DMat3::from_cols(x, y, z));
+    let euler = inca_core::math::euler_deg_from_quat(rot_q, "xyz");
+    // The Tool Settings extract offset is in world-space fields along the plane normal; polyCut
+    // evaluates component-wise along its local normal, so store local-space field values.
+    let disp_world = extract_displacement(normal, fields);
+    let disp_local = inv.transform_vector3(disp_world);
+    let field_local = |i: usize, ln_i: f64| {
+        if ln_i.abs() > 1e-9 {
+            let v = match i { 0 => disp_local.x, 1 => disp_local.y, _ => disp_local.z };
+            v / ln_i
+        } else {
+            fields[i]
+        }
+    };
+    let fields_node = [field_local(0, ln.x), field_local(1, ln.y), field_local(2, ln.z)];
+    let (mut hw, mut hh) = (0.05f64, 0.05f64);
+    for &p in &pm.v {
+        let d = p - lp;
+        hw = hw.max(d.dot(x).abs());
+        hh = hh.max(d.dot(y).abs());
+    }
+    let mut p = Params::new();
+    p.insert("cutPlaneCenterX".into(), json!(lp.x));
+    p.insert("cutPlaneCenterY".into(), json!(lp.y));
+    p.insert("cutPlaneCenterZ".into(), json!(lp.z));
+    p.insert("cutPlaneRotateX".into(), json!(euler[0]));
+    p.insert("cutPlaneRotateY".into(), json!(euler[1]));
+    p.insert("cutPlaneRotateZ".into(), json!(euler[2]));
+    p.insert("cutPlaneWidth".into(), json!(hw * 2.0));
+    p.insert("cutPlaneHeight".into(), json!(hh * 2.0));
+    p.insert("deleteFaces".into(), json!(mode == inca_core::mesh::SliceMode::Delete));
+    p.insert("extractFaces".into(), json!(mode == inca_core::mesh::SliceMode::Extract));
+    p.insert("extractOffsetX".into(), json!(fields_node[0]));
+    p.insert("extractOffsetY".into(), json!(fields_node[1]));
+    p.insert("extractOffsetZ".into(), json!(fields_node[2]));
+    if let Some(allow) = allow {
+        p.insert("ignoreBackfaces".into(), json!(true));
+        let visible: Vec<usize> = allow.iter().enumerate().filter_map(|(i, &ok)| ok.then_some(i)).collect();
+        p.insert("visibleFaces".into(), json!(visible));
+    }
+    p
+}
+
 /// Apply one Slice Tool operation to a mesh using the current Tool Settings options.
 fn apply_slice_to_mesh(
     app: &mut IncaApp,
@@ -1223,9 +1275,6 @@ fn apply_slice_to_mesh(
     let Some(pm) = app.s.node(id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { return false };
     let wm = app.s.world_matrix(id);
     let inv = wm.inverse();
-    let lp = inv.transform_point3(point);
-    let ln = wm.transpose().transform_vector3(normal);
-    let ignore_backfaces = app.mesh_opts.cut_ignore_backfaces;
     let mode = if app.mesh_opts.cut_delete_faces {
         inca_core::mesh::SliceMode::Delete
     } else if app.mesh_opts.cut_extract_faces {
@@ -1233,13 +1282,15 @@ fn apply_slice_to_mesh(
     } else {
         inca_core::mesh::SliceMode::Split
     };
-    let offset_world = extract_displacement(normal, app.mesh_opts.cut_extract_offset);
-    let offset_local = inv.transform_vector3(offset_world);
-    let allow: Option<Vec<bool>> = ignore_backfaces.then(|| match cam {
+    let allow: Option<Vec<bool>> = app.mesh_opts.cut_ignore_backfaces.then(|| match cam {
         Some(c) => (0..pm.f.len()).map(|fi| face_front(c, wm, &pm, fi) > 0.0).collect(),
         None => vec![true; pm.f.len()],
     });
-    let out = inca_core::mesh::op_slice_plane_opts(&pm, lp, ln, mode, offset_local, allow.as_deref());
+    let params = polycut_params(&pm, wm, inv, point, normal, mode, app.mesh_opts.cut_extract_offset, allow.as_deref());
+    let out = match inca_core::ops::apply("polyCut", &pm, &params, &inca_core::ops::NoCtx) {
+        Ok(out) => out,
+        Err(_) => return false,
+    };
     if out.mesh == pm {
         return false;
     }
@@ -1247,30 +1298,11 @@ fn apply_slice_to_mesh(
         app.s.checkpoint("slice plane");
         *checkpointed = true;
     }
-    let mut p = Params::new();
-    p.insert("point".into(), json!([lp.x, lp.y, lp.z]));
-    p.insert("normal".into(), json!([ln.x, ln.y, ln.z]));
-    if let Some(allow) = &allow {
-        p.insert("ignoreBackfaces".into(), json!(true));
-        let visible: Vec<usize> = allow.iter().enumerate().filter_map(|(i, &ok)| ok.then_some(i)).collect();
-        p.insert("visibleFaces".into(), json!(visible));
-    }
-    match mode {
-        inca_core::mesh::SliceMode::Delete => {
-            p.insert("deleteFaces".into(), json!(true));
-        }
-        inca_core::mesh::SliceMode::Extract => {
-            p.insert("extractFaces".into(), json!(true));
-            p.insert("extractOffset".into(), json!([offset_local.x, offset_local.y, offset_local.z]));
-        }
-        inca_core::mesh::SliceMode::Split => {}
-    }
-    app.s.apply_op(id, "polySlicePlane", p, app.history_on);
+    app.s.apply_op(id, "polyCut", params, app.history_on);
     true
 }
 
 fn commit_slice(app: &mut IncaApp, draft: &SliceDraft) -> bool {
-    app.mesh_tool.slice_manip = None;
     let Some((point, normal)) = slice_plane(&draft.cam, draft.rect, draft.start, draft.cur) else {
         app.warn("Drag a longer line to define the slice plane.");
         return false;
@@ -1281,14 +1313,71 @@ fn commit_slice(app: &mut IncaApp, draft: &SliceDraft) -> bool {
         apply_slice_to_mesh(app, &id, point, normal, Some(&draft.cam), &mut checkpointed);
     }
     if checkpointed {
-        app.echo("polySlicePlane;");
+        app.echo("polyCut;");
     }
     checkpointed
 }
 
+fn hist_f(h: &inca_core::scene::HistoryNode, key: &str, default: f64) -> f64 {
+    h.params.get(key).and_then(|v| v.as_f64()).unwrap_or(default)
+}
+
+fn finite_rot(m: DMat4) -> DQuat {
+    let (_, r, _) = m.to_scale_rotation_translation();
+    if r.to_array().iter().all(|v| v.is_finite()) { r.normalize() } else { DQuat::IDENTITY }
+}
+
+/// The active polyCut Show Manipulator node: shown only while Show Manipulator is active, the
+/// node is still a polyCut, and either its mesh or the node itself (Outliner) is selected.
+fn polycut_active(app: &IncaApp) -> Option<(String, usize)> {
+    if !app.show_manips_tool {
+        return None;
+    }
+    let (mesh, idx) = app.polycut_manip.clone()?;
+    let h = app.s.history_node(&mesh, idx)?;
+    if h.ty != "polyCut" {
+        return None;
+    }
+    let hid = app.s.history_id(&mesh, idx)?;
+    let selected = app.s.hilite().iter().any(|m| m == &mesh)
+        || app.s.lead().is_some_and(|m| m == &mesh)
+        || app.dep_sel.as_deref() == Some(hid.as_str());
+    selected.then_some((mesh, idx))
+}
+
+struct PolyCutPose {
+    mesh: String,
+    idx: usize,
+    h: inca_core::scene::HistoryNode,
+    c_local: DVec3,
+    r_local: DQuat,
+    width: f64,
+    height: f64,
+    wm: DMat4,
+}
+
+fn polycut_pose(app: &IncaApp) -> Option<PolyCutPose> {
+    let (mesh, idx) = polycut_active(app)?;
+    let h = app.s.history_node(&mesh, idx)?;
+    let c_local = DVec3::new(hist_f(&h, "cutPlaneCenterX", 0.0), hist_f(&h, "cutPlaneCenterY", 0.0), hist_f(&h, "cutPlaneCenterZ", 0.0));
+    let r_local = inca_core::math::quat_from_euler_deg(
+        [hist_f(&h, "cutPlaneRotateX", 0.0), hist_f(&h, "cutPlaneRotateY", 0.0), hist_f(&h, "cutPlaneRotateZ", 0.0)],
+        "xyz",
+    )
+    .normalize();
+    let width = hist_f(&h, "cutPlaneWidth", 1.0).abs().max(1e-4);
+    let height = hist_f(&h, "cutPlaneHeight", 1.0).abs().max(1e-4);
+    let wm = app.s.world_matrix(&mesh);
+    Some(PolyCutPose { mesh, idx, h, c_local, r_local, width, height, wm })
+}
+
+fn polycut_world_pose(p: &PolyCutPose) -> (DVec3, DQuat) {
+    (p.wm.transform_point3(p.c_local), finite_rot(p.wm) * p.r_local)
+}
+
 /// Slice selected meshes through the center of each mesh's world bounding box along a world
-/// axis plane: 0 = YZ (X normal), 1 = ZX (Y normal), 2 = XY (Z normal). The initial slice
-/// leaves a full transform manipulator (when history is on) that moves/rotates the plane.
+/// axis plane: 0 = YZ (X normal), 1 = ZX (Y normal), 2 = XY (Z normal). Each slice creates a
+/// polyCut history node; the first one is armed in Show Manipulator like Maya's polyCut plane.
 fn slice_along_axis(app: &mut IncaApp, axis: usize) -> bool {
     let normal = match axis {
         0 => DVec3::X,
@@ -1297,7 +1386,6 @@ fn slice_along_axis(app: &mut IncaApp, axis: usize) -> bool {
     };
     let cam = active_slice_cam(app);
     let mut work: Vec<(String, DVec3)> = vec![];
-    let (mut glo, mut ghi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
     for id in meshes(app) {
         let Some(pm) = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()) else { continue };
         let wm = app.s.world_matrix(&id);
@@ -1308,8 +1396,6 @@ fn slice_along_axis(app: &mut IncaApp, axis: usize) -> bool {
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        glo = glo.min(lo);
-        ghi = ghi.max(hi);
         work.push((id, (lo + hi) * 0.5));
     }
     if work.is_empty() {
@@ -1318,137 +1404,103 @@ fn slice_along_axis(app: &mut IncaApp, axis: usize) -> bool {
     // Leave the Multi-Cut knife session behind: the plane manipulator owns the viewport alone.
     app.mesh_tool.clear_cut();
     let mut checkpointed = false;
-    let mut targets: Vec<SliceTarget> = vec![];
+    let mut targets: Vec<(String, usize)> = vec![];
     for (id, center) in &work {
         let before = app.s.node(id).and_then(|n| n.mesh()).map(|m| m.history.len()).unwrap_or(0);
         if apply_slice_to_mesh(app, id, *center, normal, cam.as_ref(), &mut checkpointed) && app.history_on {
             let len = app.s.node(id).and_then(|n| n.mesh()).map(|m| m.history.len()).unwrap_or(0);
             if len > before {
                 let hidx = len - 1;
-                if app.s.history_node(id, hidx).is_some_and(|h| h.ty == "polySlicePlane") {
-                    targets.push(SliceTarget { id: id.clone(), hidx, base_world: *center });
+                if app.s.history_node(id, hidx).is_some_and(|h| h.ty == "polyCut") {
+                    targets.push((id.clone(), hidx));
                 }
             }
         }
     }
     if checkpointed {
-        app.echo("polySlicePlane;");
+        app.echo("polyCut;");
     }
-    if !targets.is_empty() {
-        let ext = (ghi - glo).max(DVec3::ZERO);
-        let (u0, v0, half_u, half_v) = match axis {
-            0 => (DVec3::Y, DVec3::Z, (ext.y * 0.5).max(0.05), (ext.z * 0.5).max(0.05)),
-            1 => (DVec3::Z, DVec3::X, (ext.z * 0.5).max(0.05), (ext.x * 0.5).max(0.05)),
-            _ => (DVec3::X, DVec3::Y, (ext.x * 0.5).max(0.05), (ext.y * 0.5).max(0.05)),
-        };
-        let center = (glo + ghi) * 0.5;
-        // Slice Along Plane leaves Multi-Cut for a normal transform-tool session (the Move
-        // manipulator's cursor and gizmo) so selection and component modes keep working.
-        app.set_tool(Tool::Move);
-        app.mesh_tool.slice_manip = Some(SliceManip {
-            axis,
-            center0: center,
-            normal0: normal,
-            u0,
-            v0,
-            half_u,
-            half_v,
-            center,
-            rot: DQuat::IDENTITY,
-            extract_fields: app.mesh_opts.cut_extract_faces.then_some(app.mesh_opts.cut_extract_offset),
-            targets,
-        });
+    if let Some((id, hidx)) = targets.first().cloned() {
+        // Drop Multi-Cut and hand the viewport to the Show Manipulator tool showing the new
+        // polyCut node, exactly like Maya's Slice Along Plane / Extrude hand-off.
+        app.set_tool(Tool::Select);
+        app.show_manips_tool = true;
+        app.panels.cb_armed = false;
+        app.extrude_manip = None;
+        app.extrude_forced = false;
+        app.polycut_manip = Some((id.clone(), hidx));
+        app.manip_node = Some((id.clone(), hidx));
+        app.inview = Some((id.clone(), hidx));
+        if let Some(name) = app.s.history_meta(&id, hidx).map(|h| h.name) {
+            app.panels.expanded.insert(format!("{id}:{name}"));
+        }
     }
     checkpointed
 }
 
 pub fn slice_manip_pose(app: &IncaApp) -> Option<(DVec3, DQuat)> {
-    let m = app.mesh_tool.slice_manip.as_ref()?;
-    (slice_manip_valid(app, m) && slice_manip_selected(app, m)).then_some((m.center, m.rot))
+    let p = polycut_pose(app)?;
+    Some(polycut_world_pose(&p))
 }
 
-/// (initial axis, half width, half height) of the slice plane rectangle for scale-handle drags.
-pub fn slice_manip_extents(app: &IncaApp) -> Option<(usize, f64, f64)> {
-    let m = app.mesh_tool.slice_manip.as_ref()?;
-    (slice_manip_valid(app, m) && slice_manip_selected(app, m)).then_some((m.axis, m.half_u, m.half_v))
+/// Half width and half height of the cut-plane rectangle in world units.
+pub fn slice_manip_extents(app: &IncaApp) -> Option<(f64, f64)> {
+    let p = polycut_pose(app)?;
+    let sx = p.wm.transform_vector3(p.r_local * DVec3::X).length().max(1e-9);
+    let sy = p.wm.transform_vector3(p.r_local * DVec3::Y).length().max(1e-9);
+    Some((p.width * 0.5 * sx, p.height * 0.5 * sy))
 }
 
-/// Apply a pose from the shared transform gizmo to the slice plane and its history nodes.
+/// Apply a world pose from the shared transform gizmo to the polyCut history node.
 pub fn slice_manip_set_pose(app: &mut IncaApp, center: DVec3, rot: DQuat, half_u: f64, half_v: f64) {
-    let Some(mut m) = app.mesh_tool.slice_manip.clone() else { return };
-    m.center = center;
-    m.rot = rot.normalize();
-    m.half_u = half_u.abs().clamp(0.05, 1e6);
-    m.half_v = half_v.abs().clamp(0.05, 1e6);
-    slice_manip_apply(app, &m);
-    app.mesh_tool.slice_manip = Some(m);
+    let Some(p) = polycut_pose(app) else { return };
+    let inv = p.wm.inverse();
+    let lp = inv.transform_point3(center);
+    let world_q = finite_rot(p.wm);
+    let r_local = (world_q.inverse() * rot.normalize()).normalize();
+    let prev = [hist_f(&p.h, "cutPlaneRotateX", 0.0), hist_f(&p.h, "cutPlaneRotateY", 0.0), hist_f(&p.h, "cutPlaneRotateZ", 0.0)];
+    let euler = inca_core::math::euler_deg_from_quat_near(r_local, "xyz", prev);
+    let sx = p.wm.transform_vector3(r_local * DVec3::X).length().max(1e-9);
+    let sy = p.wm.transform_vector3(r_local * DVec3::Y).length().max(1e-9);
+    let width = (half_u.abs() * 2.0 / sx).clamp(0.05, 1e6);
+    let height = (half_v.abs() * 2.0 / sy).clamp(0.05, 1e6);
+    app.s.set_history_params(
+        &p.mesh,
+        p.idx,
+        &[
+            ("cutPlaneCenterX".into(), json!(lp.x)),
+            ("cutPlaneCenterY".into(), json!(lp.y)),
+            ("cutPlaneCenterZ".into(), json!(lp.z)),
+            ("cutPlaneRotateX".into(), json!(euler[0])),
+            ("cutPlaneRotateY".into(), json!(euler[1])),
+            ("cutPlaneRotateZ".into(), json!(euler[2])),
+            ("cutPlaneWidth".into(), json!(width)),
+            ("cutPlaneHeight".into(), json!(height)),
+        ],
+    );
 }
 
-/// Draw the current slice-plane rectangle in the viewport.
+/// Draw the current cut-plane rectangle and its centre cross in the viewport.
 pub fn draw_slice_manip_plane(app: &IncaApp, cv: &CamView, rect: Rect, painter: &egui::Painter) {
-    let Some(m) = app.mesh_tool.slice_manip.as_ref() else { return };
-    if !slice_manip_valid(app, m) || !slice_manip_selected(app, m) {
-        return;
-    }
-    let pts: Vec<Pos2> = slice_manip_plane_corners(m).iter().filter_map(|q| cv.project(*q, rect)).collect();
+    let Some(p) = polycut_pose(app) else { return };
+    let x = p.r_local * DVec3::X;
+    let y = p.r_local * DVec3::Y;
+    let hw = p.width * 0.5;
+    let hh = p.height * 0.5;
+    let wp = |u: f64, v: f64| p.wm.transform_point3(p.c_local + x * u + y * v);
+    let corners = [wp(-hw, -hh), wp(hw, -hh), wp(hw, hh), wp(-hw, hh)];
+    let pts: Vec<Pos2> = corners.iter().filter_map(|q| cv.project(*q, rect)).collect();
+    let col = Color32::from_rgba_unmultiplied(220, 228, 234, 190);
     if pts.len() == 4 {
-        let col = Color32::from_rgba_unmultiplied(220, 228, 234, 190);
         for i in 0..4 {
             painter.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.0, col));
         }
     }
-}
-
-fn slice_manip_normal(m: &SliceManip) -> DVec3 {
-    let n = m.rot * m.normal0;
-    if n.length_squared() < 1e-12 { m.normal0 } else { n.normalize() }
-}
-
-fn slice_manip_plane_corners(m: &SliceManip) -> [DVec3; 4] {
-    let c = m.center;
-    let u = m.rot * m.u0;
-    let v = m.rot * m.v0;
-    [
-        c - u * m.half_u - v * m.half_v,
-        c + u * m.half_u - v * m.half_v,
-        c + u * m.half_u + v * m.half_v,
-        c - u * m.half_u + v * m.half_v,
-    ]
-}
-
-fn slice_manip_valid(app: &IncaApp, m: &SliceManip) -> bool {
-    !m.targets.is_empty()
-        && m.targets.iter().all(|t| {
-            app.s.node(&t.id).is_some_and(|n| n.mesh().is_some()) && app.s.history_node(&t.id, t.hidx).is_some_and(|h| h.ty == "polySlicePlane")
-        })
-}
-
-fn slice_manip_selected(app: &IncaApp, m: &SliceManip) -> bool {
-    let hil = app.s.hilite();
-    m.targets.iter().any(|t| hil.contains(&t.id) || app.s.sel.contains(&t.id))
-}
-
-fn slice_manip_apply(app: &mut IncaApp, m: &SliceManip) {
-    let wn = slice_manip_normal(m);
-    let offset_world = m.extract_fields.map(|f| extract_displacement(wn, f));
-    for t in &m.targets {
-        if app.s.history_node(&t.id, t.hidx).is_none_or(|h| h.ty != "polySlicePlane") {
-            continue;
-        }
-        let wm = app.s.world_matrix(&t.id);
-        let inv = wm.inverse();
-        let wc = m.center + m.rot * (t.base_world - m.center0);
-        let lp = inv.transform_point3(wc);
-        let ln = wm.transpose().transform_vector3(wn);
-        let mut vals = vec![
-            ("point".to_string(), json!([lp.x, lp.y, lp.z])),
-            ("normal".to_string(), json!([ln.x, ln.y, ln.z])),
-        ];
-        if let Some(ew) = offset_world {
-            let el = inv.transform_vector3(ew);
-            vals.push(("extractOffset".to_string(), json!([el.x, el.y, el.z])));
-        }
-        app.s.set_history_params(&t.id, t.hidx, &vals);
+    if let (Some(a), Some(b)) = (cv.project(wp(-hw, 0.0), rect), cv.project(wp(hw, 0.0), rect)) {
+        painter.line_segment([a, b], Stroke::new(1.0, col));
+    }
+    if let (Some(a), Some(b)) = (cv.project(wp(0.0, -hh), rect), cv.project(wp(0.0, hh), rect)) {
+        painter.line_segment([a, b], Stroke::new(1.0, col));
     }
 }
 
@@ -4070,13 +4122,8 @@ mod tests {
         assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().mesh.f, before.f, "undo restores the deleted side");
     }
 
-    fn jvec3(v: &serde_json::Value) -> DVec3 {
-        let a = v.as_array().expect("vec3 array");
-        DVec3::new(a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap())
-    }
-
-    /// Slice Along Plane leaves a manipulator pose that moves the plane and updates the
-    /// polySlicePlane history node; scaling the gizmo also grows the drawn plane rectangle.
+    /// Slice Along Plane drops Multi-Cut, creates a Maya polyCut node and arms its Show
+    /// Manipulator; moving/scaling the gizmo edits the node's cutPlane* channels.
     #[test]
     fn slice_along_plane_manipulator_adjusts_slice() {
         let ctx = egui::Context::default();
@@ -4086,30 +4133,35 @@ mod tests {
         app.active_vp = 0;
         app.set_tool(Tool::MultiCut);
         assert!(slice_along_axis(&mut app, 0), "YZ slice should change the cube");
-        let m = app.mesh_tool.slice_manip.clone().expect("slice manipulator appears");
-        assert_eq!(m.axis, 0);
+        assert_eq!(app.tool, Tool::Select, "Multi-Cut is dropped for Show Manipulator");
+        assert!(app.show_manips_tool);
+        assert_eq!(app.polycut_manip.as_ref().map(|(m, _)| m.as_str()), Some(cube.as_str()));
         let (center, rot) = slice_manip_pose(&app).expect("manipulator pose is visible");
-        assert!((center - m.center0).length() < 1e-9);
-        assert!((rot.angle_between(DQuat::IDENTITY)).abs() < 1e-9 || rot.w.abs() > 0.999);
+        assert!(center.length() < 1e-9);
         let hidx = app.s.node(&cube).unwrap().mesh().unwrap().history.len() - 1;
-        let h = app.s.history_node(&cube, hidx).expect("polySlicePlane history node");
-        assert_eq!(h.ty, "polySlicePlane");
-        let base = jvec3(&h.params["point"]);
-        assert!(base.x.abs() < 1e-9);
+        let h = app.s.history_node(&cube, hidx).expect("polyCut history node");
+        assert_eq!(h.ty, "polyCut");
+        assert_eq!(h.name, "polyCut1");
+        assert!(hist_f(&h, "cutPlaneCenterX", 99.0).abs() < 1e-9);
+        let (hu, hv) = slice_manip_extents(&app).expect("gizmo extents");
+        assert!((hu - 6.0).abs() < 1e-6 && (hv - 6.0).abs() < 1e-6, "12-unit cube plane rectangle: {hu}, {hv}");
 
         let expected = 2.0;
         app.s.checkpoint("adjust slice plane");
         slice_manip_set_pose(&mut app, center + DVec3::X * expected, rot, 3.0, 4.0);
-        let (axis, hu, hv) = slice_manip_extents(&app).expect("gizmo extents");
-        assert_eq!((axis, hu, hv), (0, 3.0, 4.0));
+        let (hu2, hv2) = slice_manip_extents(&app).expect("gizmo extents");
+        assert!((hu2 - 3.0).abs() < 1e-6 && (hv2 - 4.0).abs() < 1e-6, "scale channels: {hu2}, {hv2}");
         let (center2, _) = slice_manip_pose(&app).expect("moved pose");
         assert!((center2.x - expected).abs() < 1e-9, "center {:?}", center2);
         let h = app.s.history_node(&cube, hidx).expect("history node survives move");
-        let moved = jvec3(&h.params["point"]);
-        let wm = app.s.world_matrix(&cube);
-        let moved_w = wm.transform_point3(moved);
+        let moved_w = app.s.world_matrix(&cube).transform_point3(DVec3::new(
+            hist_f(&h, "cutPlaneCenterX", 0.0),
+            hist_f(&h, "cutPlaneCenterY", 0.0),
+            hist_f(&h, "cutPlaneCenterZ", 0.0),
+        ));
         assert!((moved_w.x - expected).abs() < 1e-4, "history plane moved to world x={}", moved_w.x);
         let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
+        let wm = app.s.world_matrix(&cube);
         assert!(
             after.v.iter().any(|&p| (wm.transform_point3(p).x - expected).abs() < 1e-4),
             "the evaluated slice seam follows the manipulator"
@@ -4117,11 +4169,11 @@ mod tests {
 
         app.action("undo");
         let h = app.s.history_node(&cube, hidx).expect("history node survives undo");
-        assert!(jvec3(&h.params["point"]).x.abs() < 1e-9, "undo restores the centered slice");
-        assert!(app.mesh_tool.slice_manip.is_none(), "undo drops the manipulator session");
+        assert!(hist_f(&h, "cutPlaneCenterX", 99.0).abs() < 1e-9, "undo restores the centered slice");
+        assert!(slice_manip_pose(&app).is_none(), "undo drops the manipulator session");
     }
 
-    /// The rotation handle turns the slice plane's normal and writes it to polySlicePlane.
+    /// The rotation handle turns the plane and writes cutPlaneRotate on the polyCut node.
     #[test]
     fn slice_along_plane_manipulator_rotates_plane() {
         let ctx = egui::Context::default();
@@ -4131,18 +4183,22 @@ mod tests {
         app.active_vp = 0;
         app.set_tool(Tool::MultiCut);
         assert!(slice_along_axis(&mut app, 0), "YZ slice leaves normal along X");
-        let (center, _) = slice_manip_pose(&app).expect("manipulator pose");
-        let rot = DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
+        let (center, r0) = slice_manip_pose(&app).expect("manipulator pose");
+        let rot = DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2) * r0;
         slice_manip_set_pose(&mut app, center, rot, 1.0, 2.0);
         let (c2, r2) = slice_manip_pose(&app).expect("rotated pose");
         assert!((c2 - center).length() < 1e-9, "rotation keeps the plane centre fixed");
-        assert!(r2.angle_between(rot).abs() < 1e-9);
+        assert!(r2.dot(rot).abs() > 1.0 - 1e-6, "pose rotation follows the gizmo");
         let hidx = app.s.node(&cube).unwrap().mesh().unwrap().history.len() - 1;
         let h = app.s.history_node(&cube, hidx).unwrap();
-        let ln = jvec3(&h.params["normal"]).normalize();
-        let wm = app.s.world_matrix(&cube);
-        let wn = wm.transform_vector3(ln).normalize();
-        assert!(wn.y > 0.999, "history normal follows the rotation: {wn:?}");
+        let q = inca_core::math::quat_from_euler_deg(
+            [hist_f(&h, "cutPlaneRotateX", 0.0), hist_f(&h, "cutPlaneRotateY", 0.0), hist_f(&h, "cutPlaneRotateZ", 0.0)],
+            "xyz",
+        );
+        // polyCut +Z faces the kept side; the internal (delete/extract) normal is its opposite.
+        let kept_n = (finite_rot(app.s.world_matrix(&cube)) * q * DVec3::Z).normalize();
+        let wn = -kept_n;
+        assert!(wn.y > 0.999, "history plane normal follows the rotation: {wn:?}");
     }
 
     /// Extract Faces duplicates the cut seam and offsets the positive shell.
@@ -4592,22 +4648,34 @@ mod tests {
         run(&mut app, vec![egui::Event::PointerMoved(yz)], 0.06);
         run(&mut app, vec![egui::Event::PointerButton { pos: yz, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }], 0.07);
         run(&mut app, vec![egui::Event::PointerButton { pos: yz, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], 0.08);
-        assert!(app.mesh_tool.slice_manip.is_some(), "YZ should create the slice manipulator");
-        assert_eq!(app.tool, Tool::Move, "plane cut must hand over to the normal Move manipulator session");
+        assert!(app.polycut_manip.is_some(), "YZ should create and arm the polyCut manipulator");
+        assert_eq!(app.tool, Tool::Select, "Multi-Cut is dropped: Show Manipulator takes over");
+        assert!(app.show_manips_tool);
+        let hidx = app.s.node(&cube).unwrap().mesh().unwrap().history.len() - 1;
+        let h = app.s.history_node(&cube, hidx).expect("polyCut history node");
+        assert_eq!(h.ty, "polyCut");
+        assert_eq!(h.name, "polyCut1");
+        let polycut_id = h.id.clone();
         assert!(app.mesh_tool.cut.is_empty() && app.mesh_tool.slice_click.is_none(), "entering plane cut drops the knife session");
 
         let rect = app.vps[app.active_vp].rect;
         let vp = app.vps[app.active_vp].clone();
         let cv = viewport::cam_view(&app.s, &vp.camera, [rect.width(), rect.height()]);
-        let center = app.mesh_tool.slice_manip.as_ref().unwrap().center;
+        let (center, rot) = slice_manip_pose(&app).expect("manipulator pose is visible");
         let center_px = cv.project(center, rect).unwrap();
         let edge_px = point_on_edge(&mut app, &cube, &cv, rect, 0.25).0;
 
-        // The plane manipulator uses the normal transform cursor, not the Multi-Cut knife.
-        let x_px = center_px + (cv.project(center + DVec3::X, rect).unwrap() - center_px).normalized() * 55.0;
+        // The knife is gone: the plane manipulator uses the normal arrow cursor, not the knife.
+        let x_px = center_px + (cv.project(center + rot * DVec3::X, rect).unwrap() - center_px).normalized() * 55.0;
         let out = run(&mut app, vec![egui::Event::PointerMoved(x_px)], 0.1);
-        assert!(cursor_is(&out, crate::icons::transform_cursor()), "plane manipulator cursor must be the normal transform cursor");
+        assert!(cursor_is(&out, crate::icons::default_cursor()), "plane manipulator must not show the Multi-Cut knife");
         assert!(app.vp_state.gizmos[app.active_vp].is_focused(), "the +X handle should be under the cursor");
+
+        // Enter (Complete Tool) must not end the Show Manipulator session.
+        let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        run(&mut app, vec![enter(true)], 0.102);
+        run(&mut app, vec![enter(false)], 0.104);
+        assert!(slice_manip_pose(&app).is_some(), "Complete Tool hotkey must leave the plane manipulator alive");
 
         // Component modes can still be switched (F10 -> Edge) and the plane manipulator stays.
         let f10 = |pressed| egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
@@ -4616,36 +4684,36 @@ mod tests {
         assert_eq!(app.s.comp_mode, Some(inca_core::scene::CompMode::Edge), "F10 must switch component mode during plane cut");
         assert!(slice_manip_pose(&app).is_some(), "the plane manipulator must survive a component mode switch");
 
-        // Away from the handles the cursor stays the transform cursor; clicking an edge selects it
-        // as a normal Move-tool click instead of placing a Multi-Cut point.
+        // MMB away from a handle drives the manipulator's active handle, never Multi-Cut's slice.
+        run(&mut app, vec![egui::Event::PointerMoved(edge_px)], 0.11);
+        run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE }], 0.112);
+        run(&mut app, vec![egui::Event::PointerMoved(edge_px + vec2(24.0, 0.0))], 0.114);
+        assert!(app.mesh_tool.slice_click.is_none() && app.mesh_tool.slice.is_none(), "MMB must not start a Multi-Cut slice line");
+        assert!(app.vp_state.mmb.is_some() || app.vp_state.drag.is_some(), "MMB should drive the plane manipulator");
+        run(&mut app, vec![egui::Event::PointerButton { pos: edge_px + vec2(24.0, 0.0), button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE }], 0.116);
+        assert!(slice_manip_pose(&app).is_some());
+
+        // Clicking an edge drops the plane show (tool dropped) and selects the edge normally;
+        // no Multi-Cut point is placed.
+        let history_before = app.s.node(&cube).unwrap().mesh().unwrap().history.len();
         run(&mut app, vec![egui::Event::PointerMoved(edge_px)], 0.12);
-        let out = run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }], 0.13);
-        assert!(cursor_is(&out, crate::icons::transform_cursor()));
+        run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }], 0.13);
         run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], 0.14);
         assert!(!app.s.comp_sel(&cube).e.is_empty(), "clicking an edge must select it in plane cut mode");
         assert!(app.mesh_tool.cut.is_empty() && app.mesh_tool.cut_drag.is_none(), "Multi-Cut must not place points during plane cut");
-        // Multi-Cut's Ctrl+click loop insertion is suspended too.
-        let history_before = app.s.node(&cube).unwrap().mesh().unwrap().history.len();
-        let ctrl = egui::Modifiers::CTRL;
-        run(&mut app, vec![egui::Event::ModifiersChanged(ctrl), egui::Event::PointerMoved(edge_px)], 0.15);
-        run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Primary, pressed: true, modifiers: ctrl }], 0.16);
-        run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Primary, pressed: false, modifiers: ctrl }], 0.17);
-        run(&mut app, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)], 0.18);
-        assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().history.len(), history_before, "Multi-Cut options must not fire during plane cut");
+        assert!(app.polycut_manip.is_none() && app.manip_node.is_none(), "a selection click drops the plane manipulator show");
+        assert!(slice_manip_pose(&app).is_none());
+        assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().history.len(), history_before);
 
-        // MMB away from a handle drives the normal manipulator (active handle drag), not
-        // Multi-Cut's slice point / midpoint cut.
-        run(&mut app, vec![egui::Event::PointerMoved(edge_px)], 0.2);
-        run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE }], 0.21);
-        let out = run(&mut app, vec![egui::Event::PointerMoved(edge_px + vec2(24.0, 0.0))], 0.22);
-        assert!(cursor_is(&out, crate::icons::transform_cursor()));
-        assert!(app.mesh_tool.slice_click.is_none() && app.mesh_tool.slice.is_none(), "MMB must not start a Multi-Cut slice line");
-        assert!(app.vp_state.mmb.is_some() || app.vp_state.drag.is_some(), "MMB should drive the plane manipulator like the Move tool");
-        run(&mut app, vec![egui::Event::PointerButton { pos: edge_px + vec2(24.0, 0.0), button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE }], 0.23);
-        // Enter (Complete Tool) must not end the plane-manipulator session like Multi-Cut's finish.
-        let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
-        run(&mut app, vec![enter(true)], 0.24);
-        run(&mut app, vec![enter(false)], 0.25);
-        assert!(app.mesh_tool.slice_manip.is_some(), "Complete Tool hotkey must leave the plane manipulator alive");
+        // The polyCut node is exposed in the Outliner and its Show Manipulator can be recalled:
+        // selecting polyCut1 and pressing T (Show Manipulator) brings the plane manipulator back.
+        let rows = crate::panels::outliner_dep_rows(&app.s);
+        assert!(rows.iter().any(|(_, n, k)| k == "polyCut" && n == "polyCut1"), "polyCut1 must be listed in the Outliner: {rows:?}");
+        app.dep_sel = Some(polycut_id.clone());
+        app.manip_node = Some((cube.clone(), hidx));
+        app.show_manips_tool = true;
+        app.show_manipulator();
+        assert_eq!(app.polycut_manip, Some((cube.clone(), hidx)), "T must recall polyCut1's Show Manipulator");
+        assert!(slice_manip_pose(&app).is_some(), "the plane manipulator returns for polyCut1");
     }
 }
