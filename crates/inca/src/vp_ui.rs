@@ -203,8 +203,8 @@ pub struct GizmoDrag {
     pub mirror: Vec<Option<Vec<i64>>>,
     /// Extrude manipulator drag: the node's translate and local transform at drag start.
     pub extrude: Option<ExtrudeDrag>,
-    /// polyCut Show Manipulator drag: initial world half-extents of the plane rectangle.
-    pub slice: Option<(f64, f64)>,
+    /// polyCut Show Manipulator drag: normal gizmo axis and initial world half-extents.
+    pub slice: Option<(usize, f64, f64)>,
     /// the handle being dragged
     pub handle: Option<GizmoMode>,
     /// Ctrl+LMB/MMB on a Scale axis: the axis that stays locked while the other two scale.
@@ -4100,10 +4100,10 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
                 }
             }
             let slice_drag = app.vp_state.drag.as_ref().and_then(|d| d.slice.map(|s| (s, d.cur, d.start)));
-            if let Some(((hu0, hv0), cur, start)) = slice_drag {
+            if let Some(((axis, hu0, hv0), cur, start)) = slice_drag {
                 let sf = DVec3::from(cur.scale) / DVec3::from(start.scale);
-                let hu = hu0 * sf.x;
-                let hv = hv0 * sf.y;
+                let hu = hu0 * sf[(axis + 1) % 3];
+                let hv = hv0 * sf[(axis + 2) % 3];
                 crate::mesh_tools::slice_manip_set_pose(app, DVec3::from(cur.translation), DQuat::from(cur.rotation), hu, hv);
                 if !interaction.dragging {
                     if let Some(d) = app.vp_state.drag.take() {

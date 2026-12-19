@@ -1248,6 +1248,11 @@ fn polycut_params(
     p.insert("cutPlaneRotateX".into(), json!(euler[0]));
     p.insert("cutPlaneRotateY".into(), json!(euler[1]));
     p.insert("cutPlaneRotateZ".into(), json!(euler[2]));
+    // Hidden initial plane frame: the Show Manipulator starts world-aligned and rotates
+    // relative to this frame (so YZ shows world XYZ arrows like Maya's polyCut manipulator).
+    p.insert("baseRotateX".into(), json!(euler[0]));
+    p.insert("baseRotateY".into(), json!(euler[1]));
+    p.insert("baseRotateZ".into(), json!(euler[2]));
     p.insert("cutPlaneWidth".into(), json!(hw * 2.0));
     p.insert("cutPlaneHeight".into(), json!(hh * 2.0));
     p.insert("deleteFaces".into(), json!(mode == inca_core::mesh::SliceMode::Delete));
@@ -1351,6 +1356,7 @@ struct PolyCutPose {
     h: inca_core::scene::HistoryNode,
     c_local: DVec3,
     r_local: DQuat,
+    base_local: DQuat,
     width: f64,
     height: f64,
     wm: DMat4,
@@ -1360,19 +1366,22 @@ fn polycut_pose(app: &IncaApp) -> Option<PolyCutPose> {
     let (mesh, idx) = polycut_active(app)?;
     let h = app.s.history_node(&mesh, idx)?;
     let c_local = DVec3::new(hist_f(&h, "cutPlaneCenterX", 0.0), hist_f(&h, "cutPlaneCenterY", 0.0), hist_f(&h, "cutPlaneCenterZ", 0.0));
-    let r_local = inca_core::math::quat_from_euler_deg(
-        [hist_f(&h, "cutPlaneRotateX", 0.0), hist_f(&h, "cutPlaneRotateY", 0.0), hist_f(&h, "cutPlaneRotateZ", 0.0)],
-        "xyz",
-    )
-    .normalize();
+    let rot = [hist_f(&h, "cutPlaneRotateX", 0.0), hist_f(&h, "cutPlaneRotateY", 0.0), hist_f(&h, "cutPlaneRotateZ", 0.0)];
+    let r_local = inca_core::math::quat_from_euler_deg(rot, "xyz").normalize();
+    let base = [hist_f(&h, "baseRotateX", rot[0]), hist_f(&h, "baseRotateY", rot[1]), hist_f(&h, "baseRotateZ", rot[2])];
+    let base_local = inca_core::math::quat_from_euler_deg(base, "xyz").normalize();
     let width = hist_f(&h, "cutPlaneWidth", 1.0).abs().max(1e-4);
     let height = hist_f(&h, "cutPlaneHeight", 1.0).abs().max(1e-4);
     let wm = app.s.world_matrix(&mesh);
-    Some(PolyCutPose { mesh, idx, h, c_local, r_local, width, height, wm })
+    Some(PolyCutPose { mesh, idx, h, c_local, r_local, base_local, width, height, wm })
 }
 
+/// World pose of the plane manipulator: centre, and the rotation applied to the initial plane
+/// frame (identity right after Slice Along Plane, so YZ shows world-aligned RGB axes like Maya).
 fn polycut_world_pose(p: &PolyCutPose) -> (DVec3, DQuat) {
-    (p.wm.transform_point3(p.c_local), finite_rot(p.wm) * p.r_local)
+    let wq = finite_rot(p.wm);
+    let g = wq * p.r_local * p.base_local.inverse() * wq.inverse();
+    (p.wm.transform_point3(p.c_local), g.normalize())
 }
 
 /// Slice selected meshes through the center of each mesh's world bounding box along a world
@@ -1443,12 +1452,18 @@ pub fn slice_manip_pose(app: &IncaApp) -> Option<(DVec3, DQuat)> {
     Some(polycut_world_pose(&p))
 }
 
-/// Half width and half height of the cut-plane rectangle in world units.
-pub fn slice_manip_extents(app: &IncaApp) -> Option<(f64, f64)> {
+/// (normal gizmo axis index, half width, half height) in world units. Width is the plane frame's
+/// X axis (gizmo local axis `(normal+1)%3`), height its Y axis (`(normal+2)%3`).
+pub fn slice_manip_extents(app: &IncaApp) -> Option<(usize, f64, f64)> {
     let p = polycut_pose(app)?;
+    let wq = finite_rot(p.wm);
+    // Normal axis index in the world-aligned gizmo frame (X for YZ, Y for ZX, Z for XY).
+    let normal_w = (wq * p.base_local * DVec3::Z).normalize_or_zero();
+    let a = normal_w.abs();
+    let axis = if a.x >= a.y && a.x >= a.z { 0 } else if a.y >= a.z { 1 } else { 2 };
     let sx = p.wm.transform_vector3(p.r_local * DVec3::X).length().max(1e-9);
     let sy = p.wm.transform_vector3(p.r_local * DVec3::Y).length().max(1e-9);
-    Some((p.width * 0.5 * sx, p.height * 0.5 * sy))
+    Some((axis, p.width * 0.5 * sx, p.height * 0.5 * sy))
 }
 
 /// Apply a world pose from the shared transform gizmo to the polyCut history node.
@@ -1457,7 +1472,8 @@ pub fn slice_manip_set_pose(app: &mut IncaApp, center: DVec3, rot: DQuat, half_u
     let inv = p.wm.inverse();
     let lp = inv.transform_point3(center);
     let world_q = finite_rot(p.wm);
-    let r_local = (world_q.inverse() * rot.normalize()).normalize();
+    // Gizmo rotation `rot` is the delta from the initial world-aligned plane frame.
+    let r_local = (world_q.inverse() * rot.normalize() * world_q * p.base_local).normalize();
     let prev = [hist_f(&p.h, "cutPlaneRotateX", 0.0), hist_f(&p.h, "cutPlaneRotateY", 0.0), hist_f(&p.h, "cutPlaneRotateZ", 0.0)];
     let euler = inca_core::math::euler_deg_from_quat_near(r_local, "xyz", prev);
     let sx = p.wm.transform_vector3(r_local * DVec3::X).length().max(1e-9);
@@ -4138,18 +4154,21 @@ mod tests {
         assert_eq!(app.polycut_manip.as_ref().map(|(m, _)| m.as_str()), Some(cube.as_str()));
         let (center, rot) = slice_manip_pose(&app).expect("manipulator pose is visible");
         assert!(center.length() < 1e-9);
+        assert!(rot.dot(DQuat::IDENTITY).abs() > 1.0 - 1e-6, "YZ plane manipulator must start world-aligned like Maya: {rot:?}");
         let hidx = app.s.node(&cube).unwrap().mesh().unwrap().history.len() - 1;
         let h = app.s.history_node(&cube, hidx).expect("polyCut history node");
         assert_eq!(h.ty, "polyCut");
         assert_eq!(h.name, "polyCut1");
         assert!(hist_f(&h, "cutPlaneCenterX", 99.0).abs() < 1e-9);
-        let (hu, hv) = slice_manip_extents(&app).expect("gizmo extents");
+        let (axis, hu, hv) = slice_manip_extents(&app).expect("gizmo extents");
+        assert_eq!(axis, 0, "YZ normal is gizmo X (red arrow)");
         assert!((hu - 6.0).abs() < 1e-6 && (hv - 6.0).abs() < 1e-6, "12-unit cube plane rectangle: {hu}, {hv}");
 
         let expected = 2.0;
         app.s.checkpoint("adjust slice plane");
         slice_manip_set_pose(&mut app, center + DVec3::X * expected, rot, 3.0, 4.0);
-        let (hu2, hv2) = slice_manip_extents(&app).expect("gizmo extents");
+        let (axis2, hu2, hv2) = slice_manip_extents(&app).expect("gizmo extents");
+        assert_eq!(axis2, 0);
         assert!((hu2 - 3.0).abs() < 1e-6 && (hv2 - 4.0).abs() < 1e-6, "scale channels: {hu2}, {hv2}");
         let (center2, _) = slice_manip_pose(&app).expect("moved pose");
         assert!((center2.x - expected).abs() < 1e-9, "center {:?}", center2);
