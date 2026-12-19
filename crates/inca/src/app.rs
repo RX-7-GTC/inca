@@ -2078,6 +2078,34 @@ mod tests {
     }
 
     #[test]
+    fn undo_keeps_an_extrude_show_while_its_node_exists() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        let id = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
+        app.s.select(std::slice::from_ref(&id), SelMode::Replace);
+        app.s.checkpoint("before extrude");
+        let mut p = inca_core::params::Params::new();
+        p.insert("thickness".into(), serde_json::json!(0.2));
+        app.s.add_history(&id, "polyExtrudeFace", p);
+        app.show_manips_tool = true;
+        app.extrude_manip = Some((id.clone(), 1));
+        app.inview = Some((id.clone(), 1));
+        app.manip_node = Some((id.clone(), 1));
+        app.s.checkpoint("extrude");
+        app.s.set_history_param(&id, 1, "thickness", serde_json::json!(0.5));
+        app.action("undo");
+        assert_eq!(app.extrude_manip, Some((id.clone(), 1)), "undo keeps the Extrude manipulator while its node exists");
+        assert_eq!(app.inview, Some((id.clone(), 1)), "undo keeps the Extrude In-View Editor");
+        let thickness = app.s.history_node(&id, 1).and_then(|h| h.params.get("thickness").and_then(|v| v.as_f64()));
+        assert_eq!(thickness, Some(0.2), "undo restores the previous extrude value");
+        app.action("undo");
+        assert!(app.extrude_manip.is_none() && app.inview.is_none(), "undoing the extrude node closes its show");
+        assert!(app.show_manips_tool, "the Show Manipulator tool stays active");
+    }
+
+    #[test]
     fn t_recalls_a_selected_mesh_polycut_after_selection_changes() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);

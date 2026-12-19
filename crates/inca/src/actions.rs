@@ -687,6 +687,33 @@ pub(crate) fn open_scene_with_confirm(app: &mut IncaApp, path: std::path::PathBu
     }
 }
 
+/// Undo/redo keeps the active tool and Show Manipulator live; only a show whose history node
+/// was removed by the scene restore is closed.
+fn prune_stale_shows(app: &mut IncaApp) {
+    if let Some(t) = app.polycut_manip.clone() {
+        if !app.s.history_meta(&t.0, t.1).is_some_and(|h| h.ty == "polyCut") {
+            app.end_polycut();
+            if app.manip_node.as_ref() == Some(&t) {
+                app.manip_node = None;
+            }
+        }
+    }
+    if let Some(t) = app.extrude_manip.clone() {
+        if !app.s.history_meta(&t.0, t.1).is_some_and(|h| h.ty == "polyExtrudeFace") {
+            app.end_extrude();
+            if app.manip_node.as_ref() == Some(&t) {
+                app.manip_node = None;
+            }
+        }
+    }
+    if app.inview.as_ref().is_some_and(|t| app.s.history_meta(&t.0, t.1).is_none()) {
+        app.inview = None;
+    }
+    if app.manip_node.as_ref().is_some_and(|t| app.s.history_meta(&t.0, t.1).is_none()) {
+        app.manip_node = None;
+    }
+}
+
 /// Actions that aren't plain MEL.
 pub fn builtin(app: &mut IncaApp, id: &str) {
     let vp = app.active_vp;
@@ -715,8 +742,7 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
                 }
                 None => app.last_result = "// Warning: There are no more commands to undo.".into(),
             }
-            app.mesh_tool.clear_cut();
-            app.end_polycut();
+            prune_stale_shows(app);
         }
         "redo" => {
             let cameras = app.view_cameras();
@@ -729,8 +755,7 @@ pub fn builtin(app: &mut IncaApp, id: &str) {
                 }
                 None => app.last_result = "// Warning: There are no more commands to redo.".into(),
             }
-            app.mesh_tool.clear_cut();
-            app.end_polycut();
+            prune_stale_shows(app);
         }
         "repeatLast" => {
             if let Some(a) = app.last_action.clone() {

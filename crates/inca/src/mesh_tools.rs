@@ -4172,7 +4172,19 @@ mod tests {
         app.action("undo");
         let h = app.s.history_node(&cube, hidx).expect("history node survives undo");
         assert!(hist_f(&h, "cutPlaneCenterX", 99.0).abs() < 1e-9, "undo restores the centered slice");
-        assert!(slice_manip_pose(&app).is_none(), "undo drops the manipulator session");
+        let (c_undo, _) = slice_manip_pose(&app).expect("undo keeps the plane manipulator live");
+        assert!(c_undo.length() < 1e-9, "the manipulator returns to the restored plane center");
+        assert_eq!(app.inview, Some((cube.clone(), hidx)), "undo keeps the In-View Editor open");
+        // Undoing the slice itself removes the node, so the show closes; redo restores the node
+        // and T brings the manipulator back.
+        app.action("undo");
+        assert!(app.s.history_node(&cube, hidx).is_none(), "second undo removes the polyCut node");
+        assert!(app.polycut_manip.is_none() && slice_manip_pose(&app).is_none(), "the show closes when its node is undone");
+        assert!(app.show_manips_tool, "the Show Manipulator tool stays active");
+        app.action("redo");
+        assert!(app.s.history_node(&cube, hidx).is_some(), "redo restores the polyCut node");
+        app.show_manipulator();
+        assert!(slice_manip_pose(&app).is_some(), "T recalls the redone polyCut manipulator");
     }
 
     /// Axis slices write the same polyCut plane frames as Maya's polyCut -cd X/Y/Z, and the
