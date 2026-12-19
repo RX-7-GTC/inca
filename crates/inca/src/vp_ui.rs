@@ -602,11 +602,17 @@ fn create_image_plane_from_file(app: &mut IncaApp, cam: &str, path: &std::path::
 }
 
 fn panel_menus(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize) {
-    use crate::menus::{menu_check, menu_item, menu_item_ext, menu_radio, menu_selectable, menu_submenu, panel_bar, MenuSource};
+    use crate::menus::{panel_bar, MenuSource};
     ui.spacing_mut().button_padding = vec2(4.0, 0.0);
-    let cam = app.vps[idx].camera.clone();
     let titles = ["View", "Shading", "Lighting", "Show", "Renderer", "Panels"];
-    panel_bar(app, ui, MenuSource::Panel(idx), &titles, true, |app, ui, title| match title {
+    panel_bar(app, ui, MenuSource::Panel(idx), &titles, true, |app, ui, title| panel_menu_body(app, ui, idx, title));
+}
+
+/// The active panel's menu items for one title (also used by the hotbox's pane-specific row).
+pub(crate) fn panel_menu_body(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, title: &str) {
+    use crate::menus::{menu_check, menu_item, menu_item_ext, menu_radio, menu_selectable, menu_submenu};
+    let cam = app.vps[idx].camera.clone();
+    match title {
         "View" => {
         if menu_item(app, ui, "Select Camera") {
             select_camera(app, idx);
@@ -900,7 +906,7 @@ fn panel_menus(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize) {
         });
         }
         _ => {}
-    });
+    }
 }
 
 /// View > Predefined Bookmarks (label, translate, rotate) from the JS panel menu.

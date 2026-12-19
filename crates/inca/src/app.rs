@@ -367,11 +367,22 @@ pub struct IncaApp {
     pub last_dup: Option<(Vec<String>, Vec<String>)>,
     /// viewport background (Alt+B cycles viewport::BG_MODES)
     pub bg_mode: usize,
-    /// Space: tap toggles the layout, hold shows the hotbox
+    /// Space: a tap toggles the layout, holding it shows the hotbox until Space is released.
     pub space_down: Option<f64>,
+    /// Whether this Space hold already opened the hotbox (keeps Esc from reopening it).
+    pub space_hotbox_opened: bool,
+    /// Whether this Space hold was used for a click or Esc (suppresses the tap layout toggle).
+    pub space_hotbox_used: bool,
     /// On Release bindings waiting for their key to come up
     pub release_keys: std::collections::HashMap<egui::Key, String>,
     pub hotbox: Option<egui::Pos2>,
+    /// Hotbox Controls (Maya's hotBox optionVars): which rows are shown, menu background
+    /// transparency, and the recent-command list shown in the center row.
+    pub hotbox_show_common: bool,
+    pub hotbox_show_pane: bool,
+    pub hotbox_rows: [bool; 5],
+    pub hotbox_transparency: u8,
+    pub recent_cmds: Vec<String>,
     /// top-level menu currently open (main menu bar or hotbox)
     pub open_menu: Option<crate::menus::OpenMenu>,
     /// screen rect of the open menu popup (tells hotbox menu clicks from outside clicks)
@@ -640,6 +651,8 @@ impl IncaApp {
             }),
             shelf_edit: (0, None),
             space_down: None,
+            space_hotbox_opened: false,
+            space_hotbox_used: false,
             release_keys: Default::default(),
             select_hierarchy: false,
             last_comp_mode: CompMode::Vertex,
@@ -704,6 +717,11 @@ impl IncaApp {
             last_dup: None,
             bg_mode: cc.storage.and_then(|s| eframe::get_value(s, "bgMode")).unwrap_or(0),
             hotbox: None,
+            hotbox_show_common: true,
+            hotbox_show_pane: true,
+            hotbox_rows: [true; 5],
+            hotbox_transparency: 25,
+            recent_cmds: Vec::new(),
             open_menu: None,
             menu_popup_rect: None,
         };
@@ -1450,7 +1468,11 @@ impl IncaApp {
     /// Run a named action (menus, shelves, hotkeys all go through here).
     pub fn action(&mut self, id: &str) {
         self.open_menu = None;
-        self.hotbox = None;
+        // The hotbox stays up while Space is held, so a command picked from it leaves the
+        // hotbox available for the next command until Space is released.
+        if self.space_down.is_none() {
+            self.hotbox = None;
+        }
         let panel = match id {
             "panelShelf" => Some("shelf"),
             "panelToolbox" => Some("toolbox"),
@@ -1479,6 +1501,9 @@ impl IncaApp {
         }
         if crate::actions::repeatable(id) {
             self.last_action = Some(id.to_string());
+            self.recent_cmds.retain(|r| r != id);
+            self.recent_cmds.insert(0, id.to_string());
+            self.recent_cmds.truncate(16);
         }
         if let Some(mel) = crate::actions::mel_for(self, id) {
             let label = crate::actions::label(id);
@@ -1540,6 +1565,13 @@ impl IncaApp {
     fn end_holds(&mut self) {
         self.end_pivot_hold();
         self.end_snap_hold();
+        if self.space_down.take().is_some() {
+            self.space_hotbox_opened = false;
+            self.space_hotbox_used = false;
+            self.hotbox = None;
+            self.open_menu = None;
+            self.menu_popup_rect = None;
+        }
     }
 
     fn hotkeys(&mut self, ctx: &egui::Context) {
@@ -1593,26 +1625,47 @@ impl IncaApp {
         }
         let events = ctx.input(|i| i.events.clone());
         let now = ctx.input(|i| i.time);
+        // Maya's HotboxMenus.mel: hotBox -noClickCommand "panePopAt" -noClickPosition -noClickDelay 0.4.
+        // The hotbox itself appears immediately on Space press; releasing Space within 400 ms
+        // without clicking toggles the pane layout instead (Maya's quick Space tap).
+        const HOTBOX_NO_CLICK_DELAY: f64 = 0.4;
         for e in &events {
-            // Space: a tap toggles single/four view, holding it opens the hotbox
+            // Space: a tap toggles single/four view, holding shows the hotbox while held.
             if let egui::Event::Key { key: egui::Key::Space, pressed, repeat: false, modifiers, .. } = e {
-                if modifiers.is_none() {
-                    if *pressed {
+                if *pressed {
+                    if modifiers.is_none() {
                         self.space_down = Some(now);
-                    } else if let Some(t0) = self.space_down.take() {
-                        if now - t0 < 0.25 && self.hotbox.is_none() {
-                            self.action("toggleLayout");
-                        }
+                        self.space_hotbox_opened = false;
+                        self.space_hotbox_used = false;
+                    }
+                } else if let Some(t0) = self.space_down.take() {
+                    let quick = now - t0 < HOTBOX_NO_CLICK_DELAY;
+                    let used = self.space_hotbox_used;
+                    // Releasing Space hides the hotbox and any hotbox menu it opened.
+                    self.space_hotbox_opened = false;
+                    self.space_hotbox_used = false;
+                    self.hotbox = None;
+                    self.open_menu = None;
+                    self.menu_popup_rect = None;
+                    ctx.data_mut(|data| data.remove_by_type::<egui::menu::MenuState>());
+                    if quick && !used {
+                        self.action("toggleLayout");
                     }
                 }
             }
         }
-        if let Some(t0) = self.space_down {
-            if now - t0 >= 0.25 && self.hotbox.is_none() {
-                self.hotbox = ctx.input(|i| i.pointer.hover_pos()).or(Some(ctx.content_rect().center()));
-                self.open_menu = None;
+        if self.space_down.is_some() && !self.space_hotbox_opened {
+            let p = ctx.input(|i| i.pointer.hover_pos()).or(Some(ctx.content_rect().center()));
+            // The pane-specific row and the center view menu act on the viewport under
+            // the pointer, like Maya's panel-specific hotbox row.
+            if let Some(p) = p {
+                if let Some(i) = self.vps.iter().position(|vp| vp.rect.contains(p)) {
+                    self.active_vp = i;
+                }
             }
-            ctx.request_repaint();
+            self.hotbox = p;
+            self.open_menu = None;
+            self.space_hotbox_opened = true;
         }
         for e in events {
             match e {
@@ -2103,6 +2156,51 @@ mod tests {
         app.action("undo");
         assert!(app.extrude_manip.is_none() && app.inview.is_none(), "undoing the extrude node closes its show");
         assert!(app.show_manips_tool, "the Show Manipulator tool stays active");
+    }
+
+    #[test]
+    fn space_hold_keeps_hotbox_until_release() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let run = |ctx: &egui::Context, app: &mut IncaApp, t: f64, events: Vec<egui::Event>| {
+            let mut raw = raw_with(events);
+            raw.time = Some(t);
+            let mut out = ctx.run_ui(raw, |ui| app.hotkeys(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        // Pressing Space shows the hotbox immediately and keeps it up while held.
+        run(&ctx, &mut app, 0.0, vec![key_event(egui::Key::Space, false, true)]);
+        assert!(app.hotbox.is_some(), "pressing Space shows the hotbox immediately");
+        run(&ctx, &mut app, 0.30, vec![]);
+        assert!(app.hotbox.is_some(), "the hotbox stays while Space is held");
+        // Commands picked from the hotbox do not drop it while Space is still held.
+        app.action("polyCube");
+        assert!(app.hotbox.is_some(), "the hotbox stays up after a command while Space is held");
+        // Escape hides it for this hold without reopening it on the next frame.
+        app.hotbox = None;
+        run(&ctx, &mut app, 0.45, vec![]);
+        assert!(app.hotbox.is_none(), "Escape must not be undone by the still-held Space");
+        // Release Space after the no-click delay: the hotbox disappears without toggling layout.
+        let layout = app.layout;
+        run(&ctx, &mut app, 0.60, vec![key_event(egui::Key::Space, false, false)]);
+        assert!(app.hotbox.is_none() && app.space_down.is_none(), "releasing Space hides the hotbox");
+        assert_eq!(app.layout, layout, "a long hold without clicks does not toggle the layout");
+        // Releasing Space while a hotbox menu is open closes both and counts as a click.
+        run(&ctx, &mut app, 1.0, vec![key_event(egui::Key::Space, false, true)]);
+        assert!(app.hotbox.is_some());
+        app.open_menu = Some(crate::menus::OpenMenu { source: crate::menus::MenuSource::HotboxRow(0), title: "File" });
+        app.space_hotbox_used = true;
+        run(&ctx, &mut app, 1.40, vec![key_event(egui::Key::Space, false, false)]);
+        assert!(app.hotbox.is_none() && app.open_menu.is_none(), "releasing Space hides the hotbox and its menu");
+        assert_eq!(app.layout, layout, "a click during the hold does not toggle the layout");
+        // A quick Space tap still toggles the layout and never leaves the hotbox open.
+        run(&ctx, &mut app, 2.0, vec![key_event(egui::Key::Space, false, true)]);
+        assert!(app.hotbox.is_some(), "even a quick tap shows the hotbox immediately");
+        run(&ctx, &mut app, 2.1, vec![key_event(egui::Key::Space, false, false)]);
+        assert!(app.hotbox.is_none());
+        assert_ne!(app.layout, layout, "a quick tap toggles single/four view");
     }
 
     #[test]

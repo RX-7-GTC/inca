@@ -11,6 +11,8 @@ use inca_core::scene::LIGHT_TYPES;
 pub enum MenuSource {
     Main,
     Hotbox,
+    /// A row of the hotbox; row indices keep duplicate titles in different rows distinct.
+    HotboxRow(usize),
     Outliner,
     AttrEditor,
     ChannelBox,
@@ -24,6 +26,9 @@ pub enum MenuSource {
 impl MenuSource {
     fn with(self, title: &'static str) -> OpenMenu {
         OpenMenu { source: self, title }
+    }
+    fn is_hotbox(self) -> bool {
+        matches!(self, MenuSource::Hotbox | MenuSource::HotboxRow(_))
     }
 }
 
@@ -201,9 +206,9 @@ pub fn set_menus(ms: MenuSet) -> Vec<(&'static str, Vec<M>)> {
             ("Edit Mesh", vec![A("addDivisions"), A("bevel"), A("bridge"), A("collapse"), A("connect"), A("chamferVertex"), A("extrude"), A("merge"), A("mergeToCenter"), A("poke"), Sep, A("deleteEdgeVertex"), Sep, A("extract"), A("duplicateFaces"), Sep, A("curveFromEdges")]),
             ("Mesh Tools", vec![A("createPolygonTool"), A("insertEdgeLoopTool"), A("multiCutTool"), A("quadDrawTool"), A("targetWeldTool"), A("sculptTool"), Sub("Sculpt Brushes", vec![A("smoothSculptTool"), A("relaxSculptTool"), A("grabSculptTool"), A("pinchSculptTool"), A("flattenSculptTool"), A("inflateSculptTool")]), A("makeLive"), Sep, A("insertEdgeLoop")]),
             ("Mesh Display", vec![A("softenEdge"), A("hardenEdge"), A("softHardAngle"), Sep, A("reverseNormals"), Sep, A("toggleNormals"), A("toggleBorderEdges"), Sep, A("smoothOff"), A("smoothOn")]),
-            ("UV", vec![A("uvEditor"), Sep, A("planarMap"), A("cylindricalMap"), A("sphericalMap"), A("automaticMap")]),
-            ("Surfaces", vec![A("revolve"), A("loft"), A("extrudeCurve"), A("planarSurface")]),
             ("Curves", vec![A("cvCurveTool"), A("epCurveTool"), A("pencilCurveTool"), Sep, A("reverseCurve"), A("rebuildCurve"), A("openCloseCurve"), Sep, A("curveFromEdges")]),
+            ("Surfaces", vec![A("revolve"), A("loft"), A("extrudeCurve"), A("planarSurface")]),
+            ("UV", vec![A("uvEditor"), Sep, A("planarMap"), A("cylindricalMap"), A("sphericalMap"), A("automaticMap")]),
         ],
         MenuSet::Rigging => vec![
             ("Skeleton", vec![A("jointTool"), A("ikHandleTool"), Sep, A("insertJoint"), A("mirrorJoint"), A("orientJoint"), Sep, A("humanIK"), Sub("HumanIK", vec![A("hikCreateSkeleton"), A("hikDefineCharacter"), A("hikCreateControlRig"), Sep, A("hikBakeCharacter")])]),
@@ -954,65 +959,300 @@ pub fn menu_selectable(app: &mut IncaApp, ui: &mut egui::Ui, on: bool, label: &s
     activated(app, ui, &r)
 }
 
-/// Maya's hotbox: every menu around the cursor while Space is held (stays until a click outside or Esc).
+/// One entry in a hotbox row: its title and what opens below it.
+enum HotboxMenu {
+    List(Vec<M>),
+    Panel(&'static str),
+    Recent,
+    Center,
+    Controls,
+}
+
+struct HotboxEntry {
+    title: &'static str,
+    menu: HotboxMenu,
+}
+
+struct HotboxRow {
+    id: &'static str,
+    entries: Vec<HotboxEntry>,
+    center: bool,
+}
+
+/// Maya's hotbox rows: common menus, the active pane's menus, the Recent Commands / Maya /
+/// Hotbox Controls center row, then the rows of every visible menu set (Show All by default).
+fn hotbox_rows(app: &IncaApp) -> Vec<HotboxRow> {
+    let mut rows = Vec::new();
+    if app.hotbox_show_common {
+        let mut entries: Vec<HotboxEntry> = ["File", "Edit", "Create", "Select", "Modify", "Display", "Windows"]
+            .into_iter()
+            .map(|name| HotboxEntry { title: name, menu: HotboxMenu::List(common(name)) })
+            .collect();
+        entries.push(HotboxEntry { title: "Help", menu: HotboxMenu::List(common("Help")) });
+        rows.push(HotboxRow { id: "common", entries, center: false });
+    }
+    if app.hotbox_show_pane {
+        let entries = ["View", "Shading", "Lighting", "Show", "Renderer", "Panels"]
+            .into_iter()
+            .map(|title| HotboxEntry { title, menu: HotboxMenu::Panel(title) })
+            .collect();
+        rows.push(HotboxRow { id: "pane", entries, center: false });
+    }
+    rows.push(HotboxRow {
+        id: "center",
+        entries: vec![
+            HotboxEntry { title: "Recent Commands", menu: HotboxMenu::Recent },
+            HotboxEntry { title: "Inca", menu: HotboxMenu::Center },
+            HotboxEntry { title: "Hotbox Controls", menu: HotboxMenu::Controls },
+        ],
+        center: true,
+    });
+    for (i, ms) in MenuSet::ALL.into_iter().enumerate() {
+        if !app.hotbox_rows[i] {
+            continue;
+        }
+        let entries = set_menus(ms)
+            .into_iter()
+            .map(|(title, list)| HotboxEntry { title, menu: HotboxMenu::List(list) })
+            .collect();
+        rows.push(HotboxRow { id: ["modeling", "rigging", "animation", "fx", "rendering"][i], entries, center: false });
+    }
+    rows
+}
+
+/// Hotbox title button: Maya's dark translucent row buttons, blue while open/hovered.
+fn hotbox_title_button(ui: &mut egui::Ui, label: &str, open: bool, big: bool, alpha: u8) -> egui::Response {
+    ui.scope(|ui| {
+        menu_hover(ui);
+        let v = &mut ui.style_mut().visuals.widgets;
+        let base = egui::Color32::from_rgba_unmultiplied(0x3a, 0x3a, 0x3a, alpha);
+        v.inactive.bg_fill = base;
+        v.inactive.weak_bg_fill = base;
+        v.inactive.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(0x24, 0x24, 0x24, alpha));
+        let hi = egui::Color32::from_rgba_unmultiplied(crate::theme::HI.r(), crate::theme::HI.g(), crate::theme::HI.b(), alpha.max(170));
+        v.hovered.bg_fill = hi;
+        v.hovered.weak_bg_fill = hi;
+        v.active.bg_fill = hi;
+        v.active.weak_bg_fill = hi;
+        ui.spacing_mut().button_padding = if big { egui::vec2(10.0, 5.0) } else { egui::vec2(8.0, 3.0) };
+        ui.spacing_mut().interact_size.y = if big { 30.0 } else { 22.0 };
+        let mut b = egui::Button::new(egui::RichText::new(label).size(if big { 13.0 } else { 12.0 })).selected(open);
+        if big {
+            b = b.min_size(egui::vec2(64.0, 30.0));
+        }
+        ui.add(b)
+    })
+    .inner
+}
+
+fn hotbox_menu_body(app: &mut IncaApp, ui: &mut egui::Ui, menu: &HotboxMenu) {
+    match menu {
+        HotboxMenu::List(list) => items(app, ui, list),
+        HotboxMenu::Panel(title) => crate::vp_ui::panel_menu_body(app, ui, app.active_vp, title),
+        HotboxMenu::Recent => {
+            if app.recent_cmds.is_empty() {
+                menu_disabled(ui, "(none)");
+            } else {
+                for id in app.recent_cmds.clone() {
+                    let name = label(&id);
+                    if menu_item(app, ui, &name) {
+                        app.action(&id);
+                    }
+                }
+            }
+        }
+        HotboxMenu::Center => {
+            let idx = app.active_vp;
+            for (text, cam) in [
+                ("Perspective View", "persp"),
+                ("Side View", "side"),
+                ("Front View", "front"),
+                ("Top View", "top"),
+                ("Left View", "left"),
+                ("Back View", "back"),
+                ("Bottom View", "bottom"),
+            ] {
+                if !app.s.nodes.values().any(|n| n.name == cam && matches!(n.shape, inca_core::scene::Shape::Camera(_))) {
+                    continue;
+                }
+                let on = app.vps.get(idx).is_some_and(|vp| vp.camera == cam);
+                if menu_radio(app, ui, on, text) && !on && idx < app.vps.len() {
+                    app.push_view_change(idx);
+                    app.vps[idx].camera = cam.to_string();
+                }
+            }
+        }
+        HotboxMenu::Controls => {
+            for (i, ms) in MenuSet::ALL.into_iter().enumerate() {
+                menu_submenu(ui, &format!("Show {}", ms.label()), |ui| {
+                    if menu_item(app, ui, &format!("{} Only", ms.label())) {
+                        app.hotbox_rows = [false; 5];
+                        app.hotbox_rows[i] = true;
+                        app.menu_set = ms;
+                    }
+                    let on = app.hotbox_rows[i];
+                    if menu_check(app, ui, on, &format!("Show/Hide {}", ms.label())) {
+                        app.hotbox_rows[i] = !on;
+                    }
+                });
+            }
+            ui.separator();
+            if menu_item(app, ui, "Show All") {
+                app.hotbox_show_common = true;
+                app.hotbox_show_pane = true;
+                app.hotbox_rows = [true; 5];
+            }
+            if menu_item(app, ui, "Hide All") {
+                app.hotbox_show_common = false;
+                app.hotbox_show_pane = false;
+                app.hotbox_rows = [false; 5];
+            }
+            ui.separator();
+            if menu_check(app, ui, app.hotbox_show_common, "Show Common Menus") {
+                app.hotbox_show_common = !app.hotbox_show_common;
+            }
+            if menu_check(app, ui, app.hotbox_show_pane, "Show Pane Specific Menus") {
+                app.hotbox_show_pane = !app.hotbox_show_pane;
+            }
+            ui.separator();
+            menu_submenu(ui, "Set Transparency", |ui| {
+                for pct in [0u8, 25, 50, 75, 100] {
+                    if menu_radio(app, ui, app.hotbox_transparency == pct, &format!("{pct}")) {
+                        app.hotbox_transparency = pct;
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Maya's hotbox: rows of menus centered on the pointer. The common row and the active pane's
+/// row sit above the Recent Commands / Maya / Hotbox Controls center row; the menu-set rows
+/// sit below it, all centered like Maya's "Zones and Menu Rows" hotbox.
 pub fn hotbox(app: &mut IncaApp, ctx: &egui::Context) {
     let Some(pos) = app.hotbox else { return };
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.hotbox = None;
         app.open_menu = None;
+        app.menu_popup_rect = None;
+        ctx.data_mut(|data| data.remove_by_type::<egui::menu::MenuState>());
+        if app.space_down.is_some() {
+            app.space_hotbox_used = true;
+        }
         return;
     }
-    let mut titles: Vec<(&'static str, egui::Response)> = Vec::new();
-    let mut entries: Vec<(&'static str, Vec<M>)> = Vec::new();
-    let open = open_title(app.open_menu, MenuSource::Hotbox);
-    let r = egui::Area::new(egui::Id::new("hotbox")).fixed_pos(pos - egui::vec2(260.0, 70.0)).order(egui::Order::Foreground).show(ctx, |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for m in MenuSet::ALL {
-                    if ui.selectable_label(app.menu_set == m, m.label()).clicked() {
-                        app.menu_set = m;
-                    }
-                }
-            });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.set_max_width(520.0);
-                for name in ["File", "Edit", "Create", "Select", "Modify", "Display", "Windows"] {
-                    let list = common(name);
-                    titles.push((name, title_button(ui, name, open == Some(name))));
-                    entries.push((name, list));
-                }
-                for (name, list) in set_menus(app.menu_set) {
-                    titles.push((name, title_button(ui, name, open == Some(name))));
-                    entries.push((name, list));
-                }
-                let help = common("Help");
-                titles.push(("Help", title_button(ui, "Help", open == Some("Help"))));
-                entries.push(("Help", help));
-            });
-        });
-    });
+    // Any click during a Space hold marks it as a click (so releasing Space won't toggle layout).
+    if app.space_down.is_some() && ctx.input(|i| i.pointer.any_pressed()) {
+        app.space_hotbox_used = true;
+    }
+    let rows = hotbox_rows(app);
+    let center_idx = rows.iter().position(|r| r.center).unwrap_or(0);
+    let screen = ctx.content_rect();
+    const PITCH: f32 = 38.0;
+    let above = center_idx as f32;
+    let below = rows.len().saturating_sub(1 + center_idx) as f32;
+    let min_y = screen.top() + 26.0 + above * PITCH;
+    let max_y = screen.bottom() - 26.0 - below * PITCH;
+    let cy = if min_y <= max_y { pos.y.clamp(min_y, max_y) } else { screen.center().y };
+    let half_w = 310.0_f32.min((screen.width() * 0.5 - 8.0).max(0.0));
+    let cx = if screen.left() + half_w <= screen.right() - half_w {
+        pos.x.clamp(screen.left() + half_w, screen.right() - half_w)
+    } else {
+        screen.center().x
+    };
+    let alpha = (((100u16.saturating_sub(app.hotbox_transparency as u16)) as f32 / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8;
 
-    // The JS hotbox opens menus on press but (unlike the main menu bar) does not switch on hover.
-    update_open_menu(ctx, app, &titles, MenuSource::Hotbox, false);
-    if let Some(name) = open_title(app.open_menu, MenuSource::Hotbox) {
-        if let Some((_, resp)) = titles.iter().find(|(n, _)| *n == name) {
-            if let Some((_, list)) = entries.iter().find(|(n, _)| *n == name) {
-                let suppress = released_on_title(ctx, &titles);
-                app.menu_popup_rect = show_menu_popup(app, resp, list, suppress);
+    // Invisible blocker on the Middle layer: stops clicks from reaching the panels and
+    // viewports under the hotbox while leaving the Foreground rows and menu popups on top.
+    let _block = egui::Area::new(egui::Id::new("hotbox_block"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let _ = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+        });
+
+    let mut responses: Vec<(usize, usize, egui::Response)> = Vec::new();
+    for (ri, row) in rows.iter().enumerate() {
+        let y = cy + (ri as f32 - center_idx as f32) * PITCH;
+        let area = egui::Area::new(egui::Id::new(("hotbox_row", row.id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(cx, y))
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                ui.horizontal(|ui| {
+                    let mut out = Vec::new();
+                    for (ei, entry) in row.entries.iter().enumerate() {
+                        if row.center && ei > 0 {
+                            ui.add_space(96.0);
+                        }
+                        let source = MenuSource::HotboxRow(ri);
+                        let open = app.open_menu == Some(source.with(entry.title));
+                        let big = row.center && entry.title == "Inca";
+                        out.push((ei, hotbox_title_button(ui, entry.title, open, big, alpha)));
+                    }
+                    out
+                })
+                .inner
+            });
+        for (ei, r) in area.inner {
+            responses.push((ri, ei, r));
+        }
+    }
+
+    let all_titles: Vec<(&'static str, egui::Response)> = responses
+        .iter()
+        .map(|(ri, ei, r)| (rows[*ri].entries[*ei].title, r.clone()))
+        .collect();
+    // A row hidden from Hotbox Controls also closes its menu.
+    if let Some(open) = app.open_menu {
+        if let MenuSource::HotboxRow(ri) = open.source {
+            if !rows.get(ri).is_some_and(|row| row.entries.iter().any(|e| e.title == open.title)) {
+                app.open_menu = None;
+            }
+        }
+    }
+    // Maya opens hotbox menus on mouse press and does not switch them on hover.
+    if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
+        if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+            for (ri, ei, resp) in &responses {
+                if resp.contains_pointer() && resp.rect.contains(p) {
+                    let source = MenuSource::HotboxRow(*ri);
+                    let title = rows[*ri].entries[*ei].title;
+                    let same = app.open_menu.is_some_and(|m| m.source == source && m.title == title);
+                    app.open_menu = if same { None } else { Some(source.with(title)) };
+                    break;
+                }
+            }
+        }
+    }
+    let mut popup_rect = None;
+    if let Some(open) = app.open_menu {
+        if let MenuSource::HotboxRow(ri) = open.source {
+            if let Some((ei, resp)) = responses
+                .iter()
+                .find(|(r, e, _)| *r == ri && rows[*r].entries[*e].title == open.title)
+                .map(|(r, e, resp)| (*e, resp.clone()))
+            {
+                let menu = &rows[ri].entries[ei].menu;
+                let suppress = released_on_title(ctx, &all_titles);
+                popup_rect = show_menu_popup_ui(app, &resp, suppress, |app, ui| hotbox_menu_body(app, ui, menu));
             } else {
                 app.open_menu = None;
             }
-        } else {
-            app.open_menu = None;
         }
     }
+    app.menu_popup_rect = popup_rect;
     let pointer = ctx.input(|i| i.pointer.interact_pos());
     let in_menu = app.menu_popup_rect.is_some_and(|rect| pointer.is_some_and(|p| rect.contains(p)));
-    let clicked_outside = ctx.input(|i| i.pointer.any_click()) && !r.response.contains_pointer() && !in_menu && !ctx.any_popup_open();
+    let over_rows = responses.iter().any(|(_, _, r)| r.contains_pointer());
+    let clicked_outside = ctx.input(|i| i.pointer.any_click()) && !over_rows && !in_menu && !ctx.any_popup_open();
     if clicked_outside && app.space_down.is_none() {
         app.hotbox = None;
-        if app.open_menu.is_some_and(|m| m.source == MenuSource::Hotbox) {
+        app.menu_popup_rect = None;
+        if app.open_menu.is_some_and(|m| m.source.is_hotbox()) {
             app.open_menu = None;
         }
     }
@@ -1108,6 +1348,201 @@ mod tests {
         let r = titles();
         let open = next_open(MenuSource::Main, None, None, Some(pos2(40.0, 10.0)), &r, true);
         assert_eq!(open, None);
+    }
+
+    #[test]
+    fn hotbox_click_opens_menu_and_runs_items_while_space_held() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::IncaApp::new(&cc);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1000.0)));
+        let mut t = 0.0;
+        let mut run = |app: &mut crate::app::IncaApp, events: Vec<egui::Event>| {
+            t += 0.05;
+            raw.time = Some(t);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw.clone(), |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            out
+        };
+        let key = |pressed| vec![egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }];
+        let find = |out: &egui::FullOutput, text: &str| -> Option<egui::Rect> {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(g) if g.galley.text().trim() == text => {
+                    let rect = g.galley.rect.translate(g.pos.to_vec2());
+                    (rect.center().y > 300.0 && rect.center().x < 1300.0).then_some(rect)
+                }
+                _ => None,
+            })
+        };
+        let click = |app: &mut crate::app::IncaApp, p: egui::Pos2, run: &mut dyn FnMut(&mut crate::app::IncaApp, Vec<egui::Event>) -> egui::FullOutput| {
+            run(app, vec![egui::Event::PointerMoved(p)]);
+            run(app, vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+            run(app, vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        };
+        let _ = run(&mut app, vec![]);
+        let _ = run(&mut app, key(true));
+        assert!(app.hotbox.is_some(), "Space press opens the hotbox");
+        let _ = run(&mut app, vec![]);
+        let out = run(&mut app, vec![]);
+        let file = find(&out, "File").expect("hotbox File title");
+        click(&mut app, file.center(), &mut run);
+        assert_eq!(app.open_menu.map(|m| (m.source, m.title)), Some((MenuSource::HotboxRow(0), "File")));
+        let _ = run(&mut app, vec![]); // popup sizing pass
+        let out = run(&mut app, vec![]);
+        assert!(find(&out, "New Scene").is_some(), "the File menu is visible");
+        // Open Display from the hotbox and click Grid in its popup while Space is still held.
+        let display = find(&out, "Display").expect("hotbox Display title");
+        click(&mut app, display.center(), &mut run);
+        let _ = run(&mut app, vec![]); // popup sizing pass
+        let out = run(&mut app, vec![]);
+        let grid = find(&out, "Grid").expect("Display > Grid item");
+        let before = app.vps[app.active_vp].grid;
+        click(&mut app, grid.center(), &mut run);
+        let _ = run(&mut app, vec![]);
+        assert_ne!(app.vps[app.active_vp].grid, before, "clicking Grid in the hotbox Display menu runs it");
+        assert!(app.hotbox.is_some(), "the hotbox stays up while Space is held after running an item");
+    }
+
+    #[test]
+    fn hotbox_rows_follow_maya_layout() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = crate::app::IncaApp::new(&cc);
+        let labels = |r: &HotboxRow| r.entries.iter().map(|e| e.title).collect::<Vec<_>>();
+        let rows = hotbox_rows(&app);
+        assert_eq!(rows.len(), 8, "common, pane, center and five menu-set rows");
+        assert_eq!(labels(&rows[0]), vec!["File", "Edit", "Create", "Select", "Modify", "Display", "Windows", "Help"]);
+        assert_eq!(labels(&rows[1]), vec!["View", "Shading", "Lighting", "Show", "Renderer", "Panels"]);
+        assert_eq!(labels(&rows[2]), vec!["Recent Commands", "Inca", "Hotbox Controls"]);
+        assert!(rows[2].center && rows[3..].iter().all(|r| !r.center));
+        assert_eq!(labels(&rows[3]), vec!["Mesh", "Edit Mesh", "Mesh Tools", "Mesh Display", "Curves", "Surfaces", "UV"]);
+        assert_eq!(labels(&rows[4]), vec!["Skeleton", "Skin", "Deform", "Constrain", "Control"]);
+        assert_eq!(labels(&rows[5]), vec!["Key", "Playback", "Visualize"]);
+        assert_eq!(labels(&rows[6]), vec!["Particles", "Fields/Solvers", "Effects"]);
+        assert_eq!(labels(&rows[7]), vec!["Lighting/Shading", "Texturing", "Render"]);
+        // Recent Commands records repeatable actions once, newest first.
+        app.action("polyCube");
+        app.action("polyCube");
+        assert_eq!(app.recent_cmds.first().map(String::as_str), Some("polyCube"));
+        assert_eq!(app.recent_cmds.iter().filter(|c| *c == "polyCube").count(), 1, "duplicates move to the top");
+        // Hotbox Controls hide/show rows; Maya's default is Show All.
+        app.hotbox_show_common = false;
+        app.hotbox_show_pane = false;
+        app.hotbox_rows[2] = false;
+        let rows = hotbox_rows(&app);
+        assert_eq!(rows.len(), 5, "center row plus the remaining four menu-set rows");
+        assert!(rows.iter().all(|r| r.entries.iter().all(|e| !["Shading", "Key"].contains(&e.title))));
+    }
+
+    #[test]
+    fn hotbox_lays_rows_centered_and_opens_menu_on_press() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::IncaApp::new(&cc);
+        app.hotbox = Some(pos2(800.0, 500.0));
+        app.space_down = Some(0.0);
+        app.space_hotbox_opened = true;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1000.0)));
+        raw.time = Some(0.0);
+        let mut run = |app: &mut crate::app::IncaApp, events: Vec<egui::Event>, t: f64| {
+            raw.events = events;
+            raw.time = Some(t);
+            let mut out = ctx.run_ui(raw.clone(), |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            out
+        };
+        // Areas do a sizing pass on their first frame, so let the hotbox settle for a frame.
+        let _ = run(&mut app, vec![], 0.0);
+        let out = run(&mut app, vec![], 0.02);
+        let find = |out: &egui::FullOutput, text: &str| -> Option<egui::Rect> {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    let rect = t.galley.rect.translate(t.pos.to_vec2());
+                    (rect.center().y > 350.0 && rect.center().y < 650.0 && rect.center().x > 300.0 && rect.center().x < 1300.0).then_some(rect)
+                }
+                _ => None,
+            })
+        };
+        let file = find(&out, "File").expect("hotbox File title");
+        let edit = find(&out, "Edit").expect("hotbox Edit title");
+        let help = find(&out, "Help").expect("hotbox Help title");
+        let mesh = find(&out, "Mesh").expect("hotbox Mesh title");
+        let center_btn = find(&out, "Inca").expect("hotbox Inca center");
+        assert!((file.center().y - edit.center().y).abs() < 1.0, "row titles share one line: {file:?} {edit:?}");
+        assert!(file.center().x < edit.center().x, "titles run left to right");
+        assert!(mesh.center().y > center_btn.center().y + 20.0, "menu-set rows are below the center row");
+        assert!((center_btn.center().y - 500.0).abs() < 16.0, "center row sits on the hotbox point: {center_btn:?}");
+        let mid = (file.left() + help.right()) * 0.5;
+        assert!((mid - 800.0).abs() < 20.0, "the common row is centered on the hotbox point: {mid}");
+        // Pressing a title opens its menu; releasing the press keeps it open; pressing it again closes it.
+        let p = file.center();
+        let press = |pressed| vec![egui::Event::PointerMoved(p), egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }];
+        run(&mut app, press(true), 0.1);
+        assert_eq!(app.open_menu.map(|m| (m.source, m.title)), Some((MenuSource::HotboxRow(0), "File")));
+        assert!(app.space_hotbox_used, "clicking a hotbox menu marks the Space hold as a click");
+        run(&mut app, press(false), 0.12);
+        assert!(app.open_menu.is_some(), "releasing the press keeps the menu open");
+        assert!(app.hotbox.is_some(), "the hotbox stays while its menu is open");
+        run(&mut app, press(true), 0.14);
+        assert!(app.open_menu.is_none(), "pressing the open title closes it");
+    }
+
+    #[test]
+    fn hotbox_controls_menu_hides_rows_above_the_blocker() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::IncaApp::new(&cc);
+        app.hotbox = Some(pos2(800.0, 500.0));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1000.0)));
+        let mut t = 0.0;
+        let mut run = |app: &mut crate::app::IncaApp, events: Vec<egui::Event>| {
+            t += 0.05;
+            raw.time = Some(t);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw.clone(), |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            out
+        };
+        let find = |out: &egui::FullOutput, text: &str| -> Option<egui::Rect> {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(g) if g.galley.text().trim() == text => {
+                    let rect = g.galley.rect.translate(g.pos.to_vec2());
+                    (rect.center().y > 300.0).then_some(rect)
+                }
+                _ => None,
+            })
+        };
+        let click = |app: &mut crate::app::IncaApp, p: egui::Pos2, run: &mut dyn FnMut(&mut crate::app::IncaApp, Vec<egui::Event>) -> egui::FullOutput| {
+            run(app, vec![egui::Event::PointerMoved(p)]);
+            run(app, vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+            run(app, vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+        };
+        let _ = run(&mut app, vec![]);
+        let out = run(&mut app, vec![]);
+        let controls = find(&out, "Hotbox Controls").expect("Hotbox Controls title");
+        click(&mut app, controls.center(), &mut run);
+        assert!(matches!(app.open_menu.map(|m| m.title), Some("Hotbox Controls")));
+        let _ = run(&mut app, vec![]); // popup sizing pass
+        let out = run(&mut app, vec![]);
+        let hide_all = find(&out, "Hide All").expect("Hide All item in the Hotbox Controls menu");
+        click(&mut app, hide_all.center(), &mut run);
+        assert!(!app.hotbox_show_common && !app.hotbox_show_pane && app.hotbox_rows == [false; 5], "Hide All hides every optional row");
+        assert!(app.hotbox.is_some(), "changing Hotbox Controls keeps the hotbox open");
+        let _ = run(&mut app, vec![]);
+        let out = run(&mut app, vec![]);
+        assert!(find(&out, "File").is_none(), "the common row is hidden");
+        assert!(find(&out, "Inca").is_some(), "the center row stays");
     }
 
     #[test]
