@@ -1178,10 +1178,13 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
         return;
     }
     // ---- mesh tools and creation tools take the clicks
-    if crate::mesh_tools::is_mesh_tool(app.tool) {
+    // Maya keeps Multi-Cut active while its Slice Along Plane manipulator is shown, so the
+    // plane-cut session owns viewport input even if the active tool drifted to a transform tool.
+    let slice_manip_active = crate::mesh_tools::slice_manip_pose(app).is_some();
+    if crate::mesh_tools::is_mesh_tool(app.tool) || slice_manip_active {
         // The Slice Along Plane manipulator uses the shared transform gizmo; when it is
-        // active it gets first pick on the mouse before Multi-Cut gestures.
-        if crate::mesh_tools::slice_manip_pose(app).is_some() && gizmo(app, ui, idx, resp, cv, painter, true) {
+        // active its handles get first pick on the mouse before Multi-Cut gestures.
+        if slice_manip_active && gizmo(app, ui, idx, resp, cv, painter, true) {
             return;
         }
         crate::mesh_tools::interact(app, idx, resp, cv, painter);
@@ -3393,8 +3396,9 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             }
         }
         app.vp_state.active_handles[mi] = set_active;
-    } else if mmb_pressed {
-        // MMB away from a handle: Shift picks an axis from the drag, otherwise the remembered one
+    } else if mmb_pressed && !slice_active {
+        // MMB away from a handle: Shift picks an axis from the drag, otherwise the remembered one.
+        // The Slice Along Plane manipulator leaves MMB to Multi-Cut (slice line / midpoint cut).
         if mods.shift && mode_tool != Tool::Rotate {
             start_auto = true;
         } else {
@@ -3623,7 +3627,10 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             }
         }
     }
-    let active_draw = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| d.handle).or_else(|| app.vp_state.active_handles[mi].filter(|m| modes.contains(*m)));
+    // The Show Manipulator (Extrude / Slice Along Plane) does not carry over a remembered Move
+    // handle highlight from the transform tools; only a handle being dragged is highlighted.
+    let remembered_active = if show_manip_active { None } else { app.vp_state.active_handles[mi] };
+    let active_draw = app.vp_state.drag.as_ref().filter(|d| d.vp == idx).and_then(|d| d.handle).or_else(|| remembered_active.filter(|m| modes.contains(*m)));
     let plane_lock = if mode_tool == Tool::Move { active_draw.and_then(plane_lock_axis) } else { None };
     let snap = app.snap_grid || app.snap_point || app.snap_curve || ui.input(|i| i.key_down(egui::Key::X) || i.key_down(egui::Key::V) || i.key_down(egui::Key::C));
     let move_center = mode_tool == Tool::Move

@@ -1901,7 +1901,10 @@ impl eframe::App for IncaApp {
         crate::test_hook::step(self, &ctx);
         // Tool cursors over the 3D view. Elsewhere our own default arrow replaces the OS pointer,
         // except where a widget asks for a semantic cursor (text, hand, resize, ...).
-        let tool_cursor = match self.tool {
+        // The Slice Along Plane manipulator is part of Multi-Cut: keep Multi-Cut's cursor, not
+        // the transform / Pivot Edit cursor, while it is shown.
+        let cursor_tool = if crate::mesh_tools::slice_manip_pose(self).is_some() { Tool::MultiCut } else { self.tool };
+        let tool_cursor = match cursor_tool {
             Tool::MultiCut if self.mesh_tool.move_drag.is_some() || self.mesh_tool.hover_point.is_some() || self.mesh_tool.slice_move_cursor => crate::icons::move_point_cursor(),
             Tool::MultiCut => crate::icons::multicut_cursor(),
             Tool::Move | Tool::Rotate | Tool::Scale => crate::icons::transform_cursor(),

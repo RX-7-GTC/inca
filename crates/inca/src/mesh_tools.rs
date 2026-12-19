@@ -495,7 +495,10 @@ const RED: Color32 = Color32::from_rgb(255, 64, 64);
 /// Viewport input for the active mesh tool.
 pub fn interact(app: &mut IncaApp, idx: usize, resp: &egui::Response, cv: &CamView, painter: &egui::Painter) {
     let rect = app.vps[idx].rect;
-    match app.tool {
+    // The Slice Along Plane manipulator is part of Multi-Cut: keep Multi-Cut gestures and
+    // highlights alive while the plane manipulator is shown.
+    let tool = if slice_manip_pose(app).is_some() { Tool::MultiCut } else { app.tool };
+    match tool {
         Tool::EdgeLoop => edge_loop(app, idx, resp, cv, rect, painter),
         Tool::MultiCut => multi_cut(app, idx, resp, cv, rect, painter),
         Tool::TargetWeld => target_weld(app, idx, resp, cv, rect, painter),
@@ -4542,5 +4545,95 @@ mod tests {
         // without the preview the brush aims at the cage as before
         app.s.nodes.get_mut(&cube).and_then(|n| n.mesh_mut()).unwrap().smooth_level = 0;
         assert!(hit_mesh_on(&app, &cv, rect, p, &objs, true).is_some());
+    }
+
+    /// The Slice Along Plane manipulator lives inside Multi-Cut: cutting, hover picks, MMB
+    /// gestures and the Multi-Cut cursor must keep working while the plane manipulator is shown.
+    #[test]
+    fn plane_cut_manipulator_keeps_multicut_active() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        let cube = app.s.create_mesh("polyCube", &Params::new(), None);
+        for a in ["sx", "sy", "sz"] {
+            app.s.set_attr_f(&cube, a, 12.0);
+        }
+        app.s.select(std::slice::from_ref(&cube), SelMode::Replace);
+        app.set_tool(Tool::MultiCut);
+        app.show_right = true;
+        app.right_tab = crate::app::RightTab::ToolSettings;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut IncaApp, events: Vec<egui::Event>, t: f64| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)));
+            raw.time = Some(t);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+            out
+        };
+        let cursor_is = |out: &egui::FullOutput, want: Option<egui::CustomCursorImage>| {
+            let cur = out.platform_output.cursor_image.as_ref();
+            want.is_some_and(|ic| cur.is_some_and(|c| c.rgba == ic.rgba && c.size == ic.size))
+        };
+        run(&mut app, vec![], 0.0);
+        let out = run(&mut app, vec![], 0.05);
+        // Click the Slice Along Plane YZ button in the Multi-Cut Tool Settings.
+        let yz = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text() == "YZ" => Some(t.pos + t.galley.rect.center().to_vec2()),
+                _ => None,
+            })
+            .expect("YZ slice button");
+        run(&mut app, vec![egui::Event::PointerMoved(yz)], 0.06);
+        run(&mut app, vec![egui::Event::PointerButton { pos: yz, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }], 0.07);
+        run(&mut app, vec![egui::Event::PointerButton { pos: yz, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], 0.08);
+        assert!(app.mesh_tool.slice_manip.is_some(), "YZ should create the slice manipulator");
+        assert_eq!(app.tool, Tool::MultiCut, "Slice Along Plane must stay in Multi-Cut");
+
+        let rect = app.vps[app.active_vp].rect;
+        let vp = app.vps[app.active_vp].clone();
+        let cv = viewport::cam_view(&app.s, &vp.camera, [rect.width(), rect.height()]);
+        let center = app.mesh_tool.slice_manip.as_ref().unwrap().center;
+        let center_px = cv.project(center, rect).unwrap();
+        let edge_px = point_on_edge(&mut app, &cube, &cv, rect, 0.25).0;
+
+        // Hovering a manipulator arrow keeps the Multi-Cut knife cursor (not the transform /
+        // Pivot Edit cursor).
+        let x_px = center_px + (cv.project(center + DVec3::X, rect).unwrap() - center_px).normalized() * 55.0;
+        let out = run(&mut app, vec![egui::Event::PointerMoved(x_px)], 0.1);
+        assert!(cursor_is(&out, crate::icons::multicut_cursor()), "cursor over the plane manipulator must stay Multi-Cut's");
+        assert!(app.vp_state.gizmos[app.active_vp].is_focused(), "the +X handle should be under the cursor");
+
+        // MMB away from the manipulator belongs to Multi-Cut (starts a slice point), not a gizmo drag.
+        run(&mut app, vec![egui::Event::PointerMoved(edge_px)], 0.12);
+        let out = run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE }], 0.13);
+        assert!(cursor_is(&out, crate::icons::multicut_cursor()));
+        run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE }], 0.14);
+        assert!(app.vp_state.drag.is_none(), "MMB off the manipulator must not drag a gizmo handle");
+        assert!(app.mesh_tool.slice_click.is_some(), "MMB on the mesh must reach Multi-Cut");
+        app.mesh_tool.slice_click = None;
+
+        // LMB on an edge places a Multi-Cut point while the plane manipulator stays available.
+        run(&mut app, vec![egui::Event::PointerMoved(edge_px)], 0.16);
+        run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }], 0.17);
+        let out = run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], 0.18);
+        assert!(cursor_is(&out, crate::icons::multicut_cursor()));
+        assert_eq!(app.mesh_tool.cut.len(), 1, "Multi-Cut must still place cut points");
+        assert!(app.mesh_tool.slice_manip.is_some(), "placing a cut point keeps the plane manipulator");
+
+        // Even if the active tool drifted to a transform tool, the plane-cut session still owns
+        // the viewport as Multi-Cut (cursor, highlights and cuts), not Move/Pivot Edit.
+        app.tool = Tool::Move;
+        let (edge2, _, _) = point_on_edge(&mut app, &cube, &cv, rect, 0.2);
+        let out = run(&mut app, vec![egui::Event::PointerMoved(edge2)], 0.2);
+        assert!(cursor_is(&out, crate::icons::multicut_cursor()), "plane-cut mode must not show the Pivot Edit cursor");
+        run(&mut app, vec![egui::Event::PointerButton { pos: edge2, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }], 0.21);
+        run(&mut app, vec![egui::Event::PointerButton { pos: edge2, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], 0.22);
+        assert_eq!(app.mesh_tool.cut.len(), 2, "Multi-Cut must stay usable in the plane-cut session");
+        app.tool = Tool::MultiCut;
     }
 }
