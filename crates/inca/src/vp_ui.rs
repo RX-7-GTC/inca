@@ -1100,7 +1100,9 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
         if let Some(p) = pointer.press_origin().filter(|_| pointer.button_pressed(egui::PointerButton::Secondary)) {
             // Maya's Multi-Cut owns RMB once a cut point exists: RMB commits the cut and the
             // marking menu is suppressed, except Ctrl+Shift+RMB for the Multi-Cut tool menu.
-            let cut_menu = app.tool == Tool::MultiCut && mods.shift && (mods.ctrl || mods.command);
+            // The plane manipulator suspends Multi-Cut, so its menu is not offered there.
+            let plane_cut = crate::mesh_tools::slice_manip_pose(app).is_some();
+            let cut_menu = app.tool == Tool::MultiCut && !plane_cut && mods.shift && (mods.ctrl || mods.command);
             if cut_menu || !(app.tool == Tool::MultiCut && app.mesh_tool.has_cut_session()) {
                 crate::marking::open_rmb(app, idx, cv, p, mods, now);
                 return;
@@ -1178,15 +1180,13 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
         return;
     }
     // ---- mesh tools and creation tools take the clicks
-    // Maya keeps Multi-Cut active while its Slice Along Plane manipulator is shown, so the
-    // plane-cut session owns viewport input even if the active tool drifted to a transform tool.
-    let slice_manip_active = crate::mesh_tools::slice_manip_pose(app).is_some();
-    if crate::mesh_tools::is_mesh_tool(app.tool) || slice_manip_active {
-        // The Slice Along Plane manipulator uses the shared transform gizmo; when it is
-        // active its handles get first pick on the mouse before Multi-Cut gestures.
-        if slice_manip_active && gizmo(app, ui, idx, resp, cv, painter, true) {
-            return;
-        }
+    // Slice Along Plane puts Multi-Cut into its own plane-manipulator mode: the knife, its
+    // highlights and cut/slice gestures are suspended so only the manipulator is interactive.
+    if crate::mesh_tools::slice_manip_pose(app).is_some() {
+        gizmo(app, ui, idx, resp, cv, painter, true);
+        return;
+    }
+    if crate::mesh_tools::is_mesh_tool(app.tool) {
         crate::mesh_tools::interact(app, idx, resp, cv, painter);
         return;
     }
@@ -3396,9 +3396,8 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
             }
         }
         app.vp_state.active_handles[mi] = set_active;
-    } else if mmb_pressed && !slice_active {
-        // MMB away from a handle: Shift picks an axis from the drag, otherwise the remembered one.
-        // The Slice Along Plane manipulator leaves MMB to Multi-Cut (slice line / midpoint cut).
+    } else if mmb_pressed {
+        // MMB away from a handle: Shift picks an axis from the drag, otherwise the remembered one
         if mods.shift && mode_tool != Tool::Rotate {
             start_auto = true;
         } else {
