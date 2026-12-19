@@ -2,7 +2,8 @@ use crate::math::{DVec3, intersect_plane, ray_to_ray, round_to_interval};
 
 use crate::subgizmo::common::{
     draw_arrow, draw_circle, draw_plane, gizmo_color, gizmo_normal, inner_circle_radius,
-    pick_arrow, pick_circle, pick_plane, plane_bitangent, plane_global_origin, plane_tangent,
+    pick_circle, pick_plane, pick_translate_arrow, plane_bitangent, plane_global_origin,
+    plane_tangent,
 };
 use crate::subgizmo::{SubGizmoConfig, SubGizmoKind, common::TransformKind};
 use crate::{GizmoDirection, GizmoDrawData, GizmoMode, GizmoOrientation, GizmoResult, gizmo::Ray};
@@ -44,7 +45,7 @@ impl SubGizmoKind for Translation {
             ),
             (TransformKind::Plane, _) => pick_plane(&subgizmo.config, ray, subgizmo.direction),
             (TransformKind::Axis, _) => {
-                pick_arrow(&subgizmo.config, ray, subgizmo.direction, subgizmo.mode)
+                pick_translate_arrow(&subgizmo.config, ray, subgizmo.direction, subgizmo.mode)
             }
         }
     }

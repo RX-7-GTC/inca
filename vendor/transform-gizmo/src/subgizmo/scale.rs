@@ -2,11 +2,12 @@ use glam::DVec3;
 use ecolor::Color32;
 use std::ops::Add;
 
-use crate::math::{ray_to_plane_origin, round_to_interval, world_to_screen, Pos2, Vec2};
+use crate::math::{round_to_interval, world_to_screen, Pos2, Vec2};
 
 use crate::subgizmo::common::{
-    arrow_end, draw_arrow, draw_gizmo_cube, draw_plane, gizmo_color_solid, gizmo_local_normal,
-    inner_circle_radius, pick_arrow, pick_circle, pick_plane, plane_bitangent, plane_tangent,
+    SCALE_CUBE_HALF_PX, cube_center, draw_arrow, draw_gizmo_cube, draw_plane, gizmo_color_solid,
+    gizmo_local_normal, inner_circle_radius, pick_arrow, pick_circle, pick_plane, pick_scale_cube,
+    plane_bitangent, plane_tangent, scale_overlaps_translate,
 };
 use crate::subgizmo::{SubGizmoConfig, SubGizmoKind, common::TransformKind};
 use crate::{GizmoDirection, GizmoDrawData, GizmoMode, GizmoResult, gizmo::Ray};
@@ -56,11 +57,16 @@ impl SubGizmoKind for Scale {
             ),
             (TransformKind::Plane, _) => pick_plane(&subgizmo.config, ray, subgizmo.direction),
             (TransformKind::Axis, _) => {
-                let pick = pick_arrow(&subgizmo.config, ray, subgizmo.direction, subgizmo.mode);
-                if pick.picked {
-                    pick
+                if scale_overlaps_translate(&subgizmo.config, subgizmo.mode) {
+                    // Combined Move+Scale: only the cube is the scale handle; the arrow belongs to Move.
+                    pick_scale_cube(&subgizmo.config, subgizmo.direction, ray)
                 } else {
-                    pick_cube(subgizmo, ray, subgizmo.mode)
+                    let pick = pick_arrow(&subgizmo.config, ray, subgizmo.direction, subgizmo.mode);
+                    if pick.picked {
+                        pick
+                    } else {
+                        pick_scale_cube(&subgizmo.config, subgizmo.direction, ray)
+                    }
                 }
             }
         }
@@ -124,24 +130,25 @@ impl SubGizmoKind for Scale {
     fn draw(subgizmo: &ScaleSubGizmo) -> GizmoDrawData {
         match (subgizmo.transform_kind, subgizmo.direction) {
             (TransformKind::Axis, _) => {
-                let mut draw_data = draw_arrow(
-                    &subgizmo.config,
-                    subgizmo.focused,
-                    subgizmo.direction,
-                    subgizmo.mode,
-                );
-                let end = arrow_end(&subgizmo.config, subgizmo.direction, subgizmo.mode);
-                let center = if subgizmo.config.local_space() {
-                    subgizmo.config.rotation * end + subgizmo.config.translation
+                // Combined Move+Scale: the shaft belongs to the Move arrow, so the scale handle
+                // draws only its cube (hovering the cube highlights the cube alone).
+                let mut draw_data = if scale_overlaps_translate(&subgizmo.config, subgizmo.mode) {
+                    GizmoDrawData::default()
                 } else {
-                    end + subgizmo.config.translation
+                    draw_arrow(
+                        &subgizmo.config,
+                        subgizmo.focused,
+                        subgizmo.direction,
+                        subgizmo.mode,
+                    )
                 };
+                let center = cube_center(&subgizmo.config, subgizmo.direction);
                 let color = gizmo_color_solid(
                     &subgizmo.config,
                     subgizmo.focused || subgizmo.active,
                     subgizmo.direction,
                 );
-                draw_data = draw_data.add(draw_gizmo_cube(&subgizmo.config, center, 5.2, color));
+                draw_data = draw_data.add(draw_gizmo_cube(&subgizmo.config, center, SCALE_CUBE_HALF_PX, color));
                 draw_data
             }
             (TransformKind::Plane, GizmoDirection::View) => {
@@ -156,23 +163,6 @@ impl SubGizmoKind for Scale {
                 draw_plane(&subgizmo.config, subgizmo.focused, subgizmo.direction)
             }
         }
-    }
-}
-
-/// Maya picks the whole scale cube at the end of an axis, not only the shaft end point. The cube
-/// is drawn with a 5.2 px half-size, so test a screen circle of that radius plus the normal focus
-/// distance around its centre.
-fn pick_cube(subgizmo: &ScaleSubGizmo, ray: Ray, mode: GizmoMode) -> PickResult {
-    const CUBE_HALF_PX: f32 = 5.2;
-    let config = &subgizmo.config;
-    let end = arrow_end(config, subgizmo.direction, mode);
-    let center = if config.local_space() { config.rotation * end + config.translation } else { end + config.translation };
-    let radius = (config.scale_factor * CUBE_HALF_PX) as f64;
-    let (t, dist) = ray_to_plane_origin(-config.view_forward(), center, ray.origin, ray.direction);
-    PickResult {
-        subgizmo_point: center,
-        picked: dist <= radius + config.focus_distance as f64,
-        t,
     }
 }
 

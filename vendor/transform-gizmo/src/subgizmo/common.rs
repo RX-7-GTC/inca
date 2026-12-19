@@ -259,13 +259,71 @@ pub(crate) fn cone_size_px(arrow_len: f32) -> (f32, f32) {
 }
 
 /// Local-space endpoint of an axis arrow. Used to place the scale cube on the gizmo's own tip.
-pub(crate) fn arrow_end(
-    config: &PreparedGizmoConfig,
-    direction: GizmoDirection,
-    _mode: GizmoMode,
-) -> DVec3 {
+pub(crate) fn arrow_end(config: &PreparedGizmoConfig, direction: GizmoDirection) -> DVec3 {
     let direction = gizmo_local_normal(config, direction);
     arrow_params(config, direction).end
+}
+
+/// Half-size in points of the scale cube drawn at an axis arrow tip.
+pub(crate) const SCALE_CUBE_HALF_PX: f32 = 5.2;
+
+/// A Scale axis that shares its arrow with an enabled Translate axis (combined Show Manipulator).
+pub(crate) fn scale_overlaps_translate(config: &PreparedGizmoConfig, mode: GizmoMode) -> bool {
+    match mode {
+        GizmoMode::ScaleX => config.modes.contains(GizmoMode::TranslateX),
+        GizmoMode::ScaleY => config.modes.contains(GizmoMode::TranslateY),
+        GizmoMode::ScaleZ => config.modes.contains(GizmoMode::TranslateZ),
+        _ => false,
+    }
+}
+
+/// A Translate axis that shares its arrow with an enabled Scale axis (combined Show Manipulator).
+pub(crate) fn translate_overlaps_scale(config: &PreparedGizmoConfig, mode: GizmoMode) -> bool {
+    match mode {
+        GizmoMode::TranslateX => config.modes.contains(GizmoMode::ScaleX),
+        GizmoMode::TranslateY => config.modes.contains(GizmoMode::ScaleY),
+        GizmoMode::TranslateZ => config.modes.contains(GizmoMode::ScaleZ),
+        _ => false,
+    }
+}
+
+/// World-space centre of the scale cube at the tip of an axis arrow.
+pub(crate) fn cube_center(config: &PreparedGizmoConfig, direction: GizmoDirection) -> DVec3 {
+    let end = arrow_end(config, direction);
+    if config.local_space() {
+        config.rotation * end + config.translation
+    } else {
+        end + config.translation
+    }
+}
+
+/// Maya picks the whole scale cube at the end of an axis, not only the shaft end point. The cube
+/// is drawn with a 5.2 px half-size, so test a screen circle of that radius plus the normal focus
+/// distance around its centre.
+pub(crate) fn pick_scale_cube(config: &PreparedGizmoConfig, direction: GizmoDirection, ray: Ray) -> PickResult {
+    let center = cube_center(config, direction);
+    let radius = (config.scale_factor * SCALE_CUBE_HALF_PX) as f64;
+    let (t, dist) = ray_to_plane_origin(-config.view_forward(), center, ray.origin, ray.direction);
+    PickResult {
+        subgizmo_point: center,
+        picked: dist <= radius + config.focus_distance as f64,
+        t,
+    }
+}
+
+/// Pick a Translate axis arrow. In the combined Move+Scale manipulator the cube at the tip belongs
+/// to Scale, so the arrow yields that small region and picks the shaft and cone only.
+pub(crate) fn pick_translate_arrow(
+    config: &PreparedGizmoConfig,
+    ray: Ray,
+    direction: GizmoDirection,
+    mode: GizmoMode,
+) -> PickResult {
+    let hit = pick_arrow(config, ray, direction, mode);
+    if hit.picked && translate_overlaps_scale(config, mode) && pick_scale_cube(config, direction, ray).picked {
+        return PickResult { picked: false, ..hit };
+    }
+    hit
 }
 
 /// A small solid cube in gizmo space, drawn with the same projection as the rest of the gizmo.
@@ -636,7 +694,12 @@ pub(crate) fn gizmo_color(
 
 #[cfg(test)]
 mod cone_tests {
-    use super::cone_size_px;
+    use super::*;
+    use crate::config::{GizmoConfig, PreparedGizmoConfig};
+    use crate::gizmo::Ray;
+    use crate::math::{Pos2, Transform};
+    use emath::{Rect, pos2, vec2};
+    use enumset::EnumSet;
 
     /// Maya's 5 x 20 px cone on a normal arrow, never more than 40 % of a tiny one.
     #[test]
@@ -646,5 +709,48 @@ mod cone_tests {
         let (r, h) = cone_size_px(20.0);
         assert!((h - 8.0).abs() < 1e-6 && (r - 2.0).abs() < 1e-6);
         assert_eq!(cone_size_px(-1.0), (0.0, 0.0));
+    }
+
+    fn prepared(modes: EnumSet<GizmoMode>) -> PreparedGizmoConfig {
+        let view = DMat4::look_at_rh(DVec3::new(0.0, 0.0, 10.0), DVec3::ZERO, DVec3::Y);
+        let proj = DMat4::perspective_rh(45.0_f64.to_radians(), 800.0 / 600.0, 0.1, 100.0);
+        let mut config = GizmoConfig {
+            view_matrix: view.into(),
+            projection_matrix: proj.into(),
+            viewport: Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)),
+            modes,
+            ..Default::default()
+        };
+        config.visuals.stroke_width = 3.0;
+        config.visuals.pick_padding = 9.8;
+        let mut cfg = PreparedGizmoConfig::default();
+        cfg.update_for_config(config);
+        cfg.update_for_targets(&[Transform::from_scale_rotation_translation(DVec3::ONE, DQuat::IDENTITY, DVec3::ZERO)]);
+        cfg
+    }
+
+    fn ray_to(point: DVec3) -> Ray {
+        let origin = DVec3::new(0.0, 0.0, 10.0);
+        Ray { screen_pos: Pos2::ZERO, origin, direction: (point - origin).normalize() }
+    }
+
+    /// Combined Move+Scale: the cube is the Scale handle alone (no shaft highlight), and Move's
+    /// arrow only owns the shaft and cone outside the cube.
+    #[test]
+    fn combined_gizmo_splits_cube_and_arrow_pick_regions() {
+        let combined = prepared(GizmoMode::all_translate() | GizmoMode::all_scale() | GizmoMode::RotateView);
+        let cube = cube_center(&combined, GizmoDirection::X);
+        assert!(pick_scale_cube(&combined, GizmoDirection::X, ray_to(cube)).picked, "cube must pick Scale");
+        assert!(!pick_translate_arrow(&combined, ray_to(cube), GizmoDirection::X, GizmoMode::TranslateX).picked, "cube must not pick Move");
+
+        let direction = gizmo_local_normal(&combined, GizmoDirection::X);
+        let arrow = arrow_params(&combined, direction);
+        let shaft = direction * ((arrow.start.length() + arrow.end.length()) * 0.5);
+        assert!(pick_translate_arrow(&combined, ray_to(shaft), GizmoDirection::X, GizmoMode::TranslateX).picked, "shaft must pick Move");
+        assert!(!pick_scale_cube(&combined, GizmoDirection::X, ray_to(shaft)).picked, "shaft must not pick Scale");
+
+        // Standalone Move still owns its whole arrow including the tip.
+        let move_only = prepared(EnumSet::only(GizmoMode::TranslateX));
+        assert!(pick_translate_arrow(&move_only, ray_to(cube), GizmoDirection::X, GizmoMode::TranslateX).picked);
     }
 }
