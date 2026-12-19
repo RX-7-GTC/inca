@@ -1132,10 +1132,58 @@ impl IncaApp {
         }
     }
 
+    fn polycut_selected(&self, mesh: &str, idx: usize) -> bool {
+        self.s.hilite().iter().any(|m| m == mesh)
+            || self.s.lead().is_some_and(|m| m == mesh)
+            || self.s.history_id(mesh, idx).is_some_and(|hid| self.dep_sel.as_deref() == Some(hid.as_str()))
+    }
+
+    /// The selected mesh's latest polyCut node, for T recall after a selection click dropped
+    /// the plane show (Maya's Show Manipulator on the mesh brings back its last operation).
+    fn selected_polycut_node(&self) -> Option<(String, usize)> {
+        if let Some(hid) = self.dep_sel.as_deref() {
+            if self.s.deps.node(hid).is_some_and(|n| n.kind == "polyCut") {
+                return self.s.history_owner(hid);
+            }
+        }
+        let mut cands: Vec<String> = Vec::new();
+        if let Some(lead) = self.s.lead() {
+            cands.push(lead.clone());
+        }
+        for id in self.s.hilite() {
+            if !cands.contains(&id) {
+                cands.push(id);
+            }
+        }
+        for mesh in cands {
+            let len = self.s.node(&mesh).and_then(|n| n.mesh()).map(|m| m.history.len()).unwrap_or(0);
+            if len == 0 {
+                continue;
+            }
+            let idx = len - 1;
+            if self.s.history_meta(&mesh, idx).is_some_and(|h| h.ty == "polyCut") {
+                return Some((mesh, idx));
+            }
+        }
+        None
+    }
+
     /// T: Maya's Show Manipulator Tool. It only recalls the remembered node; any viewport click
-    /// has already dropped that, so T cannot revive the Extrude after a selection.
+    /// has already dropped that, so T cannot revive the Extrude after a selection. A polyCut
+    /// node is the exception: it is object-level history, so T recalls the selected mesh's
+    /// latest polyCut like Maya's Show Manipulator on the object.
     pub fn show_manipulator(&mut self) {
-        let node = self.manip_node.clone();
+        let node = match self.manip_node.clone() {
+            Some((mesh, idx)) if self.s.history_meta(&mesh, idx).is_some_and(|h| h.ty == "polyCut") => {
+                if self.polycut_selected(&mesh, idx) {
+                    Some((mesh, idx))
+                } else {
+                    self.selected_polycut_node()
+                }
+            }
+            Some(node) => Some(node),
+            None => self.selected_polycut_node(),
+        };
         // Show Manipulator supersedes the Channel Box virtual-slider manipulator; clicking a
         // channel name re-arms that, and T disarms it again.
         self.panels.cb_armed = false;
@@ -2027,6 +2075,44 @@ mod tests {
         app.show_manipulator();
         assert!(app.extrude_manip.is_none(), "T must not recall Extrude after a click");
         assert!(app.inview.is_none());
+    }
+
+    #[test]
+    fn t_recalls_a_selected_mesh_polycut_after_selection_changes() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = IncaApp::new(&cc);
+        let id = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
+        let mut p = inca_core::params::Params::new();
+        p.insert("cutPlaneRotateY".into(), serde_json::json!(90.0));
+        app.s.add_history(&id, "polyCut", p);
+        app.s.select(std::slice::from_ref(&id), SelMode::Replace);
+        app.manip_node = None;
+        app.show_manipulator();
+        assert_eq!(app.polycut_manip, Some((id.clone(), 1)), "T recalls the selected mesh's latest polyCut node");
+        assert_eq!(app.inview, Some((id.clone(), 1)));
+        // Switching tools keeps the remembered polyCut, but selecting another sliced mesh makes T
+        // recall that mesh's polyCut instead of the stale one.
+        let other = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
+        let mut p = inca_core::params::Params::new();
+        p.insert("cutPlaneRotateY".into(), serde_json::json!(90.0));
+        app.s.add_history(&other, "polyCut", p);
+        app.set_tool(Tool::Move);
+        app.select_names(std::slice::from_ref(&other), SelMode::Replace);
+        app.show_manipulator();
+        assert_eq!(app.polycut_manip, Some((other.clone(), 1)), "T must recall the newly selected mesh's polyCut");
+        assert_eq!(app.inview, Some((other.clone(), 1)));
+        // A mesh with no polyCut history must not recall the previous mesh's plane.
+        let plain = app.s.create_mesh("polyCube", &inca_core::params::Params::new(), None);
+        app.set_tool(Tool::Move);
+        app.select_names(std::slice::from_ref(&plain), SelMode::Replace);
+        app.show_manipulator();
+        assert!(app.polycut_manip.is_none() && app.inview.is_none());
+        // Selecting the sliced mesh again restores the T recall.
+        app.select_names(std::slice::from_ref(&id), SelMode::Replace);
+        app.show_manipulator();
+        assert_eq!(app.polycut_manip, Some((id, 1)));
     }
 
     #[test]

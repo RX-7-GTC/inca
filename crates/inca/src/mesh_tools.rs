@@ -4733,13 +4733,18 @@ mod tests {
         assert!(slice_manip_pose(&app).is_none());
         assert_eq!(app.s.node(&cube).unwrap().mesh().unwrap().history.len(), history_before);
 
-        // The polyCut node is exposed in the Outliner and its Show Manipulator can be recalled:
-        // selecting polyCut1 and pressing T (Show Manipulator) brings the plane manipulator back.
+        // Selecting the mesh and pressing T recalls the polyCut manipulator even though the
+        // selection click cleared the remembered node.
+        assert!(app.manip_node.is_none(), "the selection click cleared the remembered node");
+        app.show_manipulator();
+        assert_eq!(app.polycut_manip, Some((cube.clone(), hidx)), "T on the mesh must recall polyCut1's Show Manipulator");
+        assert!(slice_manip_pose(&app).is_some(), "the plane manipulator returns for polyCut1");
+        // polyCut1 is exposed in the Outliner; selecting the node and pressing T also recalls it.
         let rows = crate::panels::outliner_dep_rows(&app.s);
         assert!(rows.iter().any(|(_, n, k)| k == "polyCut" && n == "polyCut1"), "polyCut1 must be listed in the Outliner: {rows:?}");
+        app.disarm_manip();
         app.dep_sel = Some(polycut_id.clone());
         app.manip_node = Some((cube.clone(), hidx));
-        app.show_manips_tool = true;
         app.show_manipulator();
         assert_eq!(app.polycut_manip, Some((cube.clone(), hidx)), "T must recall polyCut1's Show Manipulator");
         assert!(slice_manip_pose(&app).is_some(), "the plane manipulator returns for polyCut1");
