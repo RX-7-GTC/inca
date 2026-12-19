@@ -1177,21 +1177,22 @@ fn active_slice_cam(app: &IncaApp) -> Option<CamView> {
     Some(viewport::cam_view(&app.s, &vp.camera, [vp.rect.width(), vp.rect.height()]))
 }
 
-/// World axes of the cut-plane rectangle for an internal (delete/extract side) normal.
-/// `u x v = n`, matching the world-axis convention of the YZ / ZX / XY slice buttons.
-fn plane_axes_for_normal(n: DVec3) -> (DVec3, DVec3) {
-    let n = n.normalize_or_zero();
-    if n.x.abs() >= 0.999 {
-        (DVec3::Y, if n.x > 0.0 { DVec3::Z } else { -DVec3::Z })
-    } else if n.y.abs() >= 0.999 {
-        (DVec3::Z, if n.y > 0.0 { DVec3::X } else { -DVec3::X })
-    } else if n.z.abs() >= 0.999 {
-        (DVec3::X, if n.z > 0.0 { DVec3::Y } else { -DVec3::Y })
-    } else {
-        let up = if n.y.abs() < 0.99 { DVec3::Y } else { DVec3::X };
-        let u = up.cross(n).normalize_or_zero();
-        (u, n.cross(u).normalize_or_zero())
+/// Rotation of Maya's polyCut plane frame: the shortest rotation taking the frame's +Z onto
+/// the kept-side normal `k`. For the axis planes this is exactly what Maya's Slice Along Plane
+/// writes: YZ (0,90,0), ZX (-90,0,0), XY (0,0,0).
+fn plane_frame_for_kept_normal(k: DVec3) -> DQuat {
+    let k = k.normalize_or_zero();
+    if k.length_squared() < 0.5 {
+        return DQuat::IDENTITY;
     }
+    let c = DVec3::Z.dot(k).clamp(-1.0, 1.0);
+    if c > 1.0 - 1e-9 {
+        return DQuat::IDENTITY;
+    }
+    if c < -1.0 + 1e-9 {
+        return DQuat::from_rotation_y(std::f64::consts::PI);
+    }
+    DQuat::from_axis_angle(DVec3::Z.cross(k).normalize(), c.acos())
 }
 
 /// Maya polyCut node params for a plane through `point` with internal normal `normal` (the
@@ -1209,18 +1210,9 @@ fn polycut_params(
 ) -> Params {
     let lp = inv.transform_point3(point);
     let ln = wm.transpose().transform_vector3(normal).normalize_or_zero();
-    let (uw, _vw) = plane_axes_for_normal(normal);
-    let z = -ln;
-    let mut x = inv.transform_vector3(uw).normalize_or_zero();
-    let mut y = z.cross(x).normalize_or_zero();
-    if x.length_squared() < 0.5 || y.length_squared() < 0.5 {
-        let helper = if z.y.abs() < 0.99 { DVec3::Y } else { DVec3::X };
-        x = helper.cross(z).normalize_or_zero();
-        y = z.cross(x).normalize_or_zero();
-    } else {
-        x = y.cross(z).normalize_or_zero();
-    }
-    let rot_q = DQuat::from_mat3(&glam::DMat3::from_cols(x, y, z));
+    let rot_q = plane_frame_for_kept_normal(-ln);
+    let x = rot_q * DVec3::X;
+    let y = rot_q * DVec3::Y;
     let euler = inca_core::math::euler_deg_from_quat(rot_q, "xyz");
     // The Tool Settings extract offset is in world-space fields along the plane normal; polyCut
     // evaluates component-wise along its local normal, so store local-space field values.
@@ -1248,11 +1240,6 @@ fn polycut_params(
     p.insert("cutPlaneRotateX".into(), json!(euler[0]));
     p.insert("cutPlaneRotateY".into(), json!(euler[1]));
     p.insert("cutPlaneRotateZ".into(), json!(euler[2]));
-    // Hidden initial plane frame: the Show Manipulator starts world-aligned and rotates
-    // relative to this frame (so YZ shows world XYZ arrows like Maya's polyCut manipulator).
-    p.insert("baseRotateX".into(), json!(euler[0]));
-    p.insert("baseRotateY".into(), json!(euler[1]));
-    p.insert("baseRotateZ".into(), json!(euler[2]));
     p.insert("cutPlaneWidth".into(), json!(hw * 2.0));
     p.insert("cutPlaneHeight".into(), json!(hh * 2.0));
     p.insert("deleteFaces".into(), json!(mode == inca_core::mesh::SliceMode::Delete));
@@ -1356,7 +1343,6 @@ struct PolyCutPose {
     h: inca_core::scene::HistoryNode,
     c_local: DVec3,
     r_local: DQuat,
-    base_local: DQuat,
     width: f64,
     height: f64,
     wm: DMat4,
@@ -1368,30 +1354,29 @@ fn polycut_pose(app: &IncaApp) -> Option<PolyCutPose> {
     let c_local = DVec3::new(hist_f(&h, "cutPlaneCenterX", 0.0), hist_f(&h, "cutPlaneCenterY", 0.0), hist_f(&h, "cutPlaneCenterZ", 0.0));
     let rot = [hist_f(&h, "cutPlaneRotateX", 0.0), hist_f(&h, "cutPlaneRotateY", 0.0), hist_f(&h, "cutPlaneRotateZ", 0.0)];
     let r_local = inca_core::math::quat_from_euler_deg(rot, "xyz").normalize();
-    let base = [hist_f(&h, "baseRotateX", rot[0]), hist_f(&h, "baseRotateY", rot[1]), hist_f(&h, "baseRotateZ", rot[2])];
-    let base_local = inca_core::math::quat_from_euler_deg(base, "xyz").normalize();
     let width = hist_f(&h, "cutPlaneWidth", 1.0).abs().max(1e-4);
     let height = hist_f(&h, "cutPlaneHeight", 1.0).abs().max(1e-4);
     let wm = app.s.world_matrix(&mesh);
-    Some(PolyCutPose { mesh, idx, h, c_local, r_local, base_local, width, height, wm })
+    Some(PolyCutPose { mesh, idx, h, c_local, r_local, width, height, wm })
 }
 
-/// World pose of the plane manipulator: centre, and the rotation applied to the initial plane
-/// frame (identity right after Slice Along Plane, so YZ shows world-aligned RGB axes like Maya).
+/// World pose of the plane manipulator: its axes are the polyCut plane frame (cutPlaneRotate),
+/// exactly like Maya's Show Manipulator for polyCut (red = width, green = height, blue = normal).
 fn polycut_world_pose(p: &PolyCutPose) -> (DVec3, DQuat) {
-    let wq = finite_rot(p.wm);
-    let g = wq * p.r_local * p.base_local.inverse() * wq.inverse();
-    (p.wm.transform_point3(p.c_local), g.normalize())
+    (p.wm.transform_point3(p.c_local), (finite_rot(p.wm) * p.r_local).normalize())
 }
 
 /// Slice selected meshes through the center of each mesh's world bounding box along a world
-/// axis plane: 0 = YZ (X normal), 1 = ZX (Y normal), 2 = XY (Z normal). Each slice creates a
-/// polyCut history node; the first one is armed in Show Manipulator like Maya's polyCut plane.
+/// axis plane: 0 = YZ (X normal), 1 = ZX (Y normal), 2 = XY (Z normal). Like Maya's polyCut
+/// -cd X/Y/Z the positive axis side is kept and delete/extract act on the negative side. Each
+/// slice creates a polyCut history node; the first one is armed in Show Manipulator like Maya.
 fn slice_along_axis(app: &mut IncaApp, axis: usize) -> bool {
+    // Maya's polyCut -cd X/Y/Z keeps the positive axis side and deletes/extracts the negative
+    // one, with cutPlaneRotate +Z pointing at the kept side.
     let normal = match axis {
-        0 => DVec3::X,
-        1 => DVec3::Y,
-        _ => DVec3::Z,
+        0 => -DVec3::X,
+        1 => -DVec3::Y,
+        _ => -DVec3::Z,
     };
     let cam = active_slice_cam(app);
     let mut work: Vec<(String, DVec3)> = vec![];
@@ -1452,18 +1437,13 @@ pub fn slice_manip_pose(app: &IncaApp) -> Option<(DVec3, DQuat)> {
     Some(polycut_world_pose(&p))
 }
 
-/// (normal gizmo axis index, half width, half height) in world units. Width is the plane frame's
-/// X axis (gizmo local axis `(normal+1)%3`), height its Y axis (`(normal+2)%3`).
+/// (normal gizmo axis index, half width, half height) in world units. The Show Manipulator is
+/// aligned to the plane frame: width is local X (red), height local Y (green), normal local Z.
 pub fn slice_manip_extents(app: &IncaApp) -> Option<(usize, f64, f64)> {
     let p = polycut_pose(app)?;
-    let wq = finite_rot(p.wm);
-    // Normal axis index in the world-aligned gizmo frame (X for YZ, Y for ZX, Z for XY).
-    let normal_w = (wq * p.base_local * DVec3::Z).normalize_or_zero();
-    let a = normal_w.abs();
-    let axis = if a.x >= a.y && a.x >= a.z { 0 } else if a.y >= a.z { 1 } else { 2 };
     let sx = p.wm.transform_vector3(p.r_local * DVec3::X).length().max(1e-9);
     let sy = p.wm.transform_vector3(p.r_local * DVec3::Y).length().max(1e-9);
-    Some((axis, p.width * 0.5 * sx, p.height * 0.5 * sy))
+    Some((2, p.width * 0.5 * sx, p.height * 0.5 * sy))
 }
 
 /// Apply a world pose from the shared transform gizmo to the polyCut history node.
@@ -1472,8 +1452,7 @@ pub fn slice_manip_set_pose(app: &mut IncaApp, center: DVec3, rot: DQuat, half_u
     let inv = p.wm.inverse();
     let lp = inv.transform_point3(center);
     let world_q = finite_rot(p.wm);
-    // Gizmo rotation `rot` is the delta from the initial world-aligned plane frame.
-    let r_local = (world_q.inverse() * rot.normalize() * world_q * p.base_local).normalize();
+    let r_local = (world_q.inverse() * rot.normalize()).normalize();
     let prev = [hist_f(&p.h, "cutPlaneRotateX", 0.0), hist_f(&p.h, "cutPlaneRotateY", 0.0), hist_f(&p.h, "cutPlaneRotateZ", 0.0)];
     let euler = inca_core::math::euler_deg_from_quat_near(r_local, "xyz", prev);
     let sx = p.wm.transform_vector3(r_local * DVec3::X).length().max(1e-9);
@@ -4154,21 +4133,25 @@ mod tests {
         assert_eq!(app.polycut_manip.as_ref().map(|(m, _)| m.as_str()), Some(cube.as_str()));
         let (center, rot) = slice_manip_pose(&app).expect("manipulator pose is visible");
         assert!(center.length() < 1e-9);
-        assert!(rot.dot(DQuat::IDENTITY).abs() > 1.0 - 1e-6, "YZ plane manipulator must start world-aligned like Maya: {rot:?}");
+        let yz_frame = inca_core::math::quat_from_euler_deg([0.0, 90.0, 0.0], "xyz");
+        assert!(rot.dot(yz_frame).abs() > 1.0 - 1e-6, "YZ plane manipulator must use Maya's (0,90,0) plane frame: {rot:?}");
         let hidx = app.s.node(&cube).unwrap().mesh().unwrap().history.len() - 1;
         let h = app.s.history_node(&cube, hidx).expect("polyCut history node");
         assert_eq!(h.ty, "polyCut");
         assert_eq!(h.name, "polyCut1");
         assert!(hist_f(&h, "cutPlaneCenterX", 99.0).abs() < 1e-9);
+        assert!(hist_f(&h, "cutPlaneRotateX", 99.0).abs() < 1e-6, "YZ cutPlaneRotate matches Maya -cd X: {:?}", h.params.get("cutPlaneRotateX"));
+        assert!((hist_f(&h, "cutPlaneRotateY", 0.0) - 90.0).abs() < 1e-6);
+        assert!(hist_f(&h, "cutPlaneRotateZ", 99.0).abs() < 1e-6);
         let (axis, hu, hv) = slice_manip_extents(&app).expect("gizmo extents");
-        assert_eq!(axis, 0, "YZ normal is gizmo X (red arrow)");
+        assert_eq!(axis, 2, "YZ plane normal is gizmo Z (blue arrow), width red X and height green Y");
         assert!((hu - 6.0).abs() < 1e-6 && (hv - 6.0).abs() < 1e-6, "12-unit cube plane rectangle: {hu}, {hv}");
 
         let expected = 2.0;
         app.s.checkpoint("adjust slice plane");
         slice_manip_set_pose(&mut app, center + DVec3::X * expected, rot, 3.0, 4.0);
         let (axis2, hu2, hv2) = slice_manip_extents(&app).expect("gizmo extents");
-        assert_eq!(axis2, 0);
+        assert_eq!(axis2, 2);
         assert!((hu2 - 3.0).abs() < 1e-6 && (hv2 - 4.0).abs() < 1e-6, "scale channels: {hu2}, {hv2}");
         let (center2, _) = slice_manip_pose(&app).expect("moved pose");
         assert!((center2.x - expected).abs() < 1e-9, "center {:?}", center2);
@@ -4190,6 +4173,30 @@ mod tests {
         let h = app.s.history_node(&cube, hidx).expect("history node survives undo");
         assert!(hist_f(&h, "cutPlaneCenterX", 99.0).abs() < 1e-9, "undo restores the centered slice");
         assert!(slice_manip_pose(&app).is_none(), "undo drops the manipulator session");
+    }
+
+    /// Axis slices write the same polyCut plane frames as Maya's polyCut -cd X/Y/Z, and the
+    /// Show Manipulator uses that node frame directly (red = width, green = height, blue = normal).
+    #[test]
+    fn slice_along_plane_frames_match_maya() {
+        let ctx = egui::Context::default();
+        for (axis, euler) in [(0, [0.0, 90.0, 0.0]), (1, [-90.0, 0.0, 0.0]), (2, [0.0, 0.0, 0.0])] {
+            let (mut app, cube, _cv, rect) = cube_scene(&ctx);
+            app.vps[0].rect = rect;
+            app.vps[0].camera = "persp".into();
+            app.active_vp = 0;
+            app.set_tool(Tool::MultiCut);
+            assert!(slice_along_axis(&mut app, axis), "axis {axis} slice");
+            let hidx = app.s.node(&cube).unwrap().mesh().unwrap().history.len() - 1;
+            let h = app.s.history_node(&cube, hidx).unwrap();
+            for (k, want) in [("cutPlaneRotateX", euler[0]), ("cutPlaneRotateY", euler[1]), ("cutPlaneRotateZ", euler[2])] {
+                assert!((hist_f(&h, k, 999.0) - want).abs() < 1e-6, "axis {axis} {k}: {:?}", h.params.get(k));
+            }
+            let (_, rot) = slice_manip_pose(&app).unwrap();
+            let want = inca_core::math::quat_from_euler_deg(euler, "xyz");
+            assert!(rot.dot(want).abs() > 1.0 - 1e-6, "axis {axis} manipulator follows the node frame");
+            assert_eq!(slice_manip_extents(&app).unwrap().0, 2, "normal is gizmo Z");
+        }
     }
 
     /// The rotation handle turns the plane and writes cutPlaneRotate on the polyCut node.
@@ -4214,10 +4221,9 @@ mod tests {
             [hist_f(&h, "cutPlaneRotateX", 0.0), hist_f(&h, "cutPlaneRotateY", 0.0), hist_f(&h, "cutPlaneRotateZ", 0.0)],
             "xyz",
         );
-        // polyCut +Z faces the kept side; the internal (delete/extract) normal is its opposite.
+        // polyCut +Z faces the kept side and follows the rotated manipulator.
         let kept_n = (finite_rot(app.s.world_matrix(&cube)) * q * DVec3::Z).normalize();
-        let wn = -kept_n;
-        assert!(wn.y > 0.999, "history plane normal follows the rotation: {wn:?}");
+        assert!(kept_n.y > 0.999, "history plane kept-side normal follows the rotation: {kept_n:?}");
     }
 
     /// Extract Faces duplicates the cut seam and offsets the positive shell.
@@ -4240,8 +4246,11 @@ mod tests {
         let wm = app.s.world_matrix(&cube);
         let max_before = before.v.iter().map(|&v| wm.transform_point3(v)).map(|v| v.x).fold(f64::NEG_INFINITY, f64::max);
         let max_after = after.v.iter().map(|&v| wm.transform_point3(v)).map(|v| v.x).fold(f64::NEG_INFINITY, f64::max);
-        assert!((max_after - (max_before + 0.5)).abs() < 1e-6, "positive shell moved by the world X offset: {max_before} -> {max_after}");
-        assert!(after.v.iter().any(|&v| (wm.transform_point3(v).x - 0.5).abs() < 1e-6), "duplicated seam vertex moved by the offset");
+        assert!((max_after - max_before).abs() < 1e-6, "positive shell stayed put: {max_before} -> {max_after}");
+        let min_before = before.v.iter().map(|&v| wm.transform_point3(v)).map(|v| v.x).fold(f64::INFINITY, f64::min);
+        let min_after = after.v.iter().map(|&v| wm.transform_point3(v)).map(|v| v.x).fold(f64::INFINITY, f64::min);
+        assert!((min_after - (min_before - 0.5)).abs() < 1e-6, "negative shell moved by the world X offset: {min_before} -> {min_after}");
+        assert!(after.v.iter().any(|&v| (wm.transform_point3(v).x + 0.5).abs() < 1e-6), "duplicated seam vertex moved by the offset");
         assert!(after.v.iter().any(|&v| wm.transform_point3(v).x.abs() < 1e-6), "original seam vertex stayed");
     }
 
@@ -4286,9 +4295,9 @@ mod tests {
         );
     }
 
-    /// Slice Along Plane deletes the positive world-axis side chosen by the button.
+    /// Slice Along Plane deletes the negative world-axis side like Maya's polyCut -cd/-df.
     #[test]
-    fn slice_along_plane_delete_removes_positive_axis_side() {
+    fn slice_along_plane_delete_removes_negative_axis_side() {
         let ctx = egui::Context::default();
         let (mut app, cube, _cv, rect) = cube_scene(&ctx);
         app.vps[0].rect = rect;
@@ -4300,11 +4309,11 @@ mod tests {
         assert!(slice_along_axis(&mut app, 1), "ZX slice should change the cube");
         let after = app.s.node(&cube).unwrap().mesh().unwrap().mesh.clone();
         assert_eq!(after.f.len(), 5, "half cube with four side halves and one cap");
-        assert_eq!(after.v.len(), 8, "positive-only vertices compacted");
+        assert_eq!(after.v.len(), 8, "negative-only vertices compacted");
         let wm = app.s.world_matrix(&cube);
-        assert!(after.v.iter().all(|&v| wm.transform_point3(v).y <= 1e-9), "positive Y side removed");
-        let max_before = before.v.iter().map(|&v| wm.transform_point3(v).y).fold(f64::NEG_INFINITY, f64::max);
-        assert!(max_before > 0.0 && after.v.iter().any(|&v| wm.transform_point3(v).y < -1e-9));
+        assert!(after.v.iter().all(|&v| wm.transform_point3(v).y >= -1e-9), "negative Y side removed");
+        let min_before = before.v.iter().map(|&v| wm.transform_point3(v).y).fold(f64::INFINITY, f64::min);
+        assert!(min_before < 0.0 && after.v.iter().any(|&v| wm.transform_point3(v).y > 1e-9));
     }
 
     /// Ignore Backfaces passes the active camera's front-facing faces to the slice op.
