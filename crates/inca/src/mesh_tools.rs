@@ -1342,6 +1342,9 @@ fn slice_along_axis(app: &mut IncaApp, axis: usize) -> bool {
             _ => (DVec3::X, DVec3::Y, (ext.x * 0.5).max(0.05), (ext.y * 0.5).max(0.05)),
         };
         let center = (glo + ghi) * 0.5;
+        // Slice Along Plane leaves Multi-Cut for a normal transform-tool session (the Move
+        // manipulator's cursor and gizmo) so selection and component modes keep working.
+        app.set_tool(Tool::Move);
         app.mesh_tool.slice_manip = Some(SliceManip {
             axis,
             center0: center,
@@ -4544,11 +4547,11 @@ mod tests {
         assert!(hit_mesh_on(&app, &cv, rect, p, &objs, true).is_some());
     }
 
-    /// Slice Along Plane switches Multi-Cut into its own normal plane-manipulator mode: the
-    /// Multi-Cut knife cursor, hover highlights, cut points and slice gestures are suspended so
-    /// only the manipulator is interactive.
+    /// Slice Along Plane leaves Multi-Cut for the normal Move-tool session: the Multi-Cut knife
+    /// cursor, hover highlights, cut points and slice gestures are suspended, while selection,
+    /// component-mode switching and the plane manipulator keep working.
     #[test]
-    fn plane_cut_manipulator_suspends_multicut() {
+    fn plane_cut_manipulator_uses_move_tool_and_keeps_selection() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -4590,6 +4593,7 @@ mod tests {
         run(&mut app, vec![egui::Event::PointerButton { pos: yz, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }], 0.07);
         run(&mut app, vec![egui::Event::PointerButton { pos: yz, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], 0.08);
         assert!(app.mesh_tool.slice_manip.is_some(), "YZ should create the slice manipulator");
+        assert_eq!(app.tool, Tool::Move, "plane cut must hand over to the normal Move manipulator session");
         assert!(app.mesh_tool.cut.is_empty() && app.mesh_tool.slice_click.is_none(), "entering plane cut drops the knife session");
 
         let rect = app.vps[app.active_vp].rect;
@@ -4605,12 +4609,20 @@ mod tests {
         assert!(cursor_is(&out, crate::icons::transform_cursor()), "plane manipulator cursor must be the normal transform cursor");
         assert!(app.vp_state.gizmos[app.active_vp].is_focused(), "the +X handle should be under the cursor");
 
-        // Away from the handles the Multi-Cut knife stays off: cursor stays the transform cursor
-        // and LMB clicks on the mesh do not place cut points or drop a slice point.
+        // Component modes can still be switched (F10 -> Edge) and the plane manipulator stays.
+        let f10 = |pressed| egui::Event::Key { key: egui::Key::F10, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        run(&mut app, vec![f10(true)], 0.105);
+        run(&mut app, vec![f10(false)], 0.108);
+        assert_eq!(app.s.comp_mode, Some(inca_core::scene::CompMode::Edge), "F10 must switch component mode during plane cut");
+        assert!(slice_manip_pose(&app).is_some(), "the plane manipulator must survive a component mode switch");
+
+        // Away from the handles the cursor stays the transform cursor; clicking an edge selects it
+        // as a normal Move-tool click instead of placing a Multi-Cut point.
         run(&mut app, vec![egui::Event::PointerMoved(edge_px)], 0.12);
         let out = run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }], 0.13);
         assert!(cursor_is(&out, crate::icons::transform_cursor()));
         run(&mut app, vec![egui::Event::PointerButton { pos: edge_px, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], 0.14);
+        assert!(!app.s.comp_sel(&cube).e.is_empty(), "clicking an edge must select it in plane cut mode");
         assert!(app.mesh_tool.cut.is_empty() && app.mesh_tool.cut_drag.is_none(), "Multi-Cut must not place points during plane cut");
         // Multi-Cut's Ctrl+click loop insertion is suspended too.
         let history_before = app.s.node(&cube).unwrap().mesh().unwrap().history.len();

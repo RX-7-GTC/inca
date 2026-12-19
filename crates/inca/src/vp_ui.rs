@@ -24,6 +24,8 @@ const MOVE_CONE_HEIGHT: f32 = 20.0;
 const MANIP_HOVER: Color32 = Color32::from_rgb(255, 211, 149);
 /// Colour of the remembered / active handle.
 const MANIP_SELECTED: Color32 = Color32::from_rgb(255, 255, 0);
+/// Cyan of the Rotate tool's rings; the Show Manipulator's outer view-rotation ring uses it too.
+const VIEW_ROTATE_CYAN: Color32 = Color32::from_rgb(120, 190, 255);
 /// Manipulator axis colours, Maya's pure red / green / blue for X / Y / Z.
 const AXIS_COLORS: [Color32; 3] = [Color32::from_rgb(255, 0, 0), Color32::from_rgb(0, 255, 0), Color32::from_rgb(0, 0, 255)];
 /// The Move centre square at rest: Maya's bright yellow.
@@ -1100,9 +1102,7 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
         if let Some(p) = pointer.press_origin().filter(|_| pointer.button_pressed(egui::PointerButton::Secondary)) {
             // Maya's Multi-Cut owns RMB once a cut point exists: RMB commits the cut and the
             // marking menu is suppressed, except Ctrl+Shift+RMB for the Multi-Cut tool menu.
-            // The plane manipulator suspends Multi-Cut, so its menu is not offered there.
-            let plane_cut = crate::mesh_tools::slice_manip_pose(app).is_some();
-            let cut_menu = app.tool == Tool::MultiCut && !plane_cut && mods.shift && (mods.ctrl || mods.command);
+            let cut_menu = app.tool == Tool::MultiCut && mods.shift && (mods.ctrl || mods.command);
             if cut_menu || !(app.tool == Tool::MultiCut && app.mesh_tool.has_cut_session()) {
                 crate::marking::open_rmb(app, idx, cv, p, mods, now);
                 return;
@@ -1180,12 +1180,6 @@ fn interact(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Respo
         return;
     }
     // ---- mesh tools and creation tools take the clicks
-    // Slice Along Plane puts Multi-Cut into its own plane-manipulator mode: the knife, its
-    // highlights and cut/slice gestures are suspended so only the manipulator is interactive.
-    if crate::mesh_tools::slice_manip_pose(app).is_some() {
-        gizmo(app, ui, idx, resp, cv, painter, true);
-        return;
-    }
     if crate::mesh_tools::is_mesh_tool(app.tool) {
         crate::mesh_tools::interact(app, idx, resp, cv, painter);
         return;
@@ -2195,7 +2189,7 @@ fn manip_visuals(tool: Tool, manip_size: f32) -> GizmoVisuals {
     }
     [visuals.x_color, visuals.y_color, visuals.z_color] = AXIS_COLORS;
     visuals.s_color = match tool {
-        Tool::Rotate => Color32::from_rgb(120, 190, 255),
+        Tool::Rotate => VIEW_ROTATE_CYAN,
         Tool::Move => MOVE_CENTER_IDLE,
         _ => Color32::from_rgb(220, 220, 220),
     };
@@ -3287,8 +3281,8 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
     let g = &mut app.vp_state.gizmos[idx];
     let mut visuals = manip_visuals(mode_tool, app.manip_size);
     if show_manip_active {
-        // The combined Show Manipulator's outer ring is the cyan view-rotation ring.
-        visuals.s_color = Color32::from_rgb(120, 190, 255);
+        // The combined Show Manipulator's outer ring is the same cyan view-rotation ring as Rotate.
+        visuals.s_color = VIEW_ROTATE_CYAN;
         visuals.ring_width = Some(1.0);
     }
     if pivot_mode {
@@ -3793,7 +3787,8 @@ fn gizmo(app: &mut IncaApp, ui: &mut egui::Ui, idx: usize, resp: &egui::Response
         }
         draw_base.visuals.show_cones = false;
     }
-    if mode_tool == Tool::Move {
+    // Move's centre-square state colour must not leak into the Show Manipulator's cyan view ring.
+    if mode_tool == Tool::Move && !show_manip_active {
         draw_base.visuals.s_color = center_color;
     }
     let mut draw_gizmo = Gizmo::new(draw_base);
