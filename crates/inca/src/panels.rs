@@ -2076,7 +2076,7 @@ pub fn channel_box(app: &mut IncaApp, ui: &mut egui::Ui) {
             let name = node.name.clone();
             let kind = node.kind.clone();
             ui.label(RichText::new(shown_node_name(app, &name)).heading());
-            ui.label(RichText::new(kind).color(theme::TEXT_DIM));
+            ui.label(RichText::new(&kind).color(theme::TEXT_DIM));
             let mut inputs: Vec<String> = app
                 .s
                 .deps
@@ -2093,22 +2093,20 @@ pub fn channel_box(app: &mut IncaApp, ui: &mut egui::Ui) {
                     ui.label(RichText::new(src).color(theme::TEXT));
                 }
             }
+            // History nodes (polyCube1, polyCut1, ...) edit through their owning mesh's
+            // History ref so channel changes re-evaluate the construction history.
+            let mut cb_rows = Vec::new();
+            if dep_history_channels_cb(app, ui, &id, &mut cb_rows) {
+                finish_cb_rows(app, ui, &cb_rows);
+                return;
+            }
             app.panels.cb_fields.clear();
             app.panels.cb_editing = None;
             app.panels.cb_row_rects.clear();
-            // A polyCut history node edits through its owning mesh's History ref so channel
-            // changes re-evaluate the construction history.
-            if node.kind == "polyCut" {
-                if let Some((mesh, idx)) = app.s.history_owner(&id) {
-                    let mut cb_rows = Vec::new();
-                    polycut_history_channels_cb(app, ui, &mesh, idx, &mut cb_rows);
-                    finish_cb_rows(app, ui, &cb_rows);
-                    return;
-                }
-            }
+            app.panels.cb_numeric_rects.clear();
             // Maya's Channel Box does not list a displayLayer's override attributes; they live
             // in the Attribute Editor under Drawing Override Options.
-            if node.kind != "displayLayer" {
+            if kind != "displayLayer" {
                 dep_attrs_editor(app, ui, &id);
             }
             return;
@@ -8236,34 +8234,42 @@ pub fn ae_copies(app: &mut IncaApp, ctx: &egui::Context) {
     app.panels.ae_copies = keep;
 }
 
-/// Edit a dependency-selected polyCut node through its owning mesh's History ref so edits
-/// re-evaluate the mesh (Maya's polyCut1 in the Outliner/Channel Box).
+/// Edit a dependency-selected history node (polyCube1, polyCut1, ...) through its owning
+/// mesh's History ref so edits re-evaluate the mesh (Maya's history nodes in the Outliner).
 fn dep_history_channels(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) -> bool {
-    if app.s.deps.node(id).is_some_and(|n| n.kind == "polyCut") {
-        if let Some((mesh, idx)) = app.s.history_owner(id) {
-            history_channels(app, ui, &mesh, idx);
-            return true;
-        }
+    let Some((mesh, idx)) = app.s.history_owner(id) else { return false };
+    let ty = app.s.history_node(&mesh, idx).map(|h| h.ty).unwrap_or_default();
+    if !ops::info(&ty).is_some_and(|(_, _, c)| !c.is_empty()) {
+        return false;
     }
-    false
+    if theme::fold(ui, &format!("{} History", ops::nice_name(&ty))) {
+        history_channels(app, ui, &mesh, idx);
+    }
+    true
 }
 
-/// polyCut channels as interactive Channel Box rows (used when polyCut1 is selected as a
-/// dependency node in the Outliner).
-fn polycut_history_channels_cb(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, i: usize, rows: &mut Vec<CbRow>) {
-    let r = NodeRef::History(id.to_string(), i);
-    let Some((_, _, chans)) = ops::info("polyCut") else { return };
-    for key in [
-        "cutPlaneCenterX", "cutPlaneCenterY", "cutPlaneCenterZ",
-        "cutPlaneRotateX", "cutPlaneRotateY", "cutPlaneRotateZ",
-        "cutPlaneWidth", "cutPlaneHeight",
-        "deleteFaces", "extractFaces",
-        "extractOffsetX", "extractOffsetY", "extractOffsetZ",
-    ] {
-        let Some(c) = chans.iter().find(|c| c.key == key) else { continue };
-        let label = c.label.map(String::from).unwrap_or_else(|| ops::nice_name(c.key));
+/// A history node's channels as interactive Channel Box rows (used when polyCube1, polyCut1,
+/// ... is selected as a dependency node in the Outliner).
+fn dep_history_channels_cb(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, rows: &mut Vec<CbRow>) -> bool {
+    let Some((mesh, idx)) = app.s.history_owner(id) else { return false };
+    let ty = app.s.history_node(&mesh, idx).map(|h| h.ty).unwrap_or_default();
+    let Some((_, _, chans)) = ops::info(&ty) else { return false };
+    if chans.is_empty() {
+        return false;
+    }
+    let r = NodeRef::History(mesh, idx);
+    for c in chans {
+        if !cb_custom_shown(app, c.key) {
+            continue;
+        }
+        let label = match app.panels.cb_names {
+            1 => c.key.to_string(),
+            2 => cb_short_name(c.key).to_string(),
+            _ => c.label.map(String::from).unwrap_or_else(|| ops::nice_name(c.key)),
+        };
         channel_row_cb(app, ui, rows, std::slice::from_ref(&r), c.key, &label, c.kind, c.min, c.max);
     }
+    true
 }
 
 /// The channels of one history node (Attribute Editor tab, In-View Editor).
@@ -9896,6 +9902,60 @@ mod tests {
         let names: Vec<&String> = app.panels.cb_row_rects.iter().map(|(_, a, _, _)| a).collect();
         assert!(names.iter().any(|n| n.as_str() == "cutPlaneCenterX"), "polyCut channels missing: {names:?}");
         assert!(names.iter().any(|n| n.as_str() == "cutPlaneRotateY"), "polyCut channels missing: {names:?}");
+    }
+
+    #[test]
+    fn outliner_history_node_channels_are_editable_in_channel_box_and_ae() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = IncaApp::new(&cc);
+        app.show_right = true;
+        app.right_tab = crate::app::RightTab::ChannelBox;
+        let id = app.s.create_mesh("polyCube", &Params::new(), None);
+        let hid = app.s.history_id(&id, 0).expect("polyCube history node");
+        app.dep_sel = Some(hid);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut IncaApp, events: Vec<egui::Event>, t: f64| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0)));
+            raw.time = Some(t);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, &mut frame));
+            out.textures_delta.clear();
+        };
+        for i in 0..4 {
+            run(&mut app, vec![], 1.0 + i as f64 * 0.1);
+        }
+        let rows: Vec<&str> = app.panels.cb_row_rects.iter().map(|(_, a, _, _)| a.as_str()).collect();
+        assert!(rows.contains(&"width") && rows.contains(&"subdivisionsDepth"), "history channels missing from Channel Box: {rows:?}");
+        assert!(!app.panels.cb_numeric_rects.is_empty(), "history channels are read-only in the Channel Box");
+        let field = app.panels.cb_row_rects.iter().find(|(_, a, _, _)| a == "width").map(|(_, _, _, f)| *f).expect("width field");
+        let type_into = |app: &mut IncaApp, run: &mut dyn FnMut(&mut IncaApp, Vec<egui::Event>, f64), r: egui::Rect, t: f64, text: &str| {
+            let c = r.center();
+            run(app, vec![egui::Event::PointerMoved(c)], t);
+            run(app, vec![egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], t + 0.1);
+            run(app, vec![egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], t + 0.2);
+            run(app, vec![], t + 0.25);
+            run(app, vec![egui::Event::Text(text.into())], t + 0.3);
+            run(app, vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }], t + 0.4);
+            run(app, vec![], t + 0.5);
+        };
+        type_into(&mut app, &mut run, field, 1.5, "2");
+        let r = NodeRef::History(id.clone(), 0);
+        assert_eq!(app.s.get_attr(&r, "width"), Some(json!(2.0)), "Channel Box edit did not reach polyCube1");
+        let max_x = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.v.iter().map(|v| v.x).fold(f64::MIN, f64::max)).unwrap_or(0.0);
+        assert!((max_x - 1.0).abs() < 1e-6, "Channel Box edit did not re-evaluate the mesh: max x = {max_x}");
+        // The Attribute Editor shows the same history channels as editable fields.
+        app.right_tab = crate::app::RightTab::AttributeEditor;
+        for i in 0..4 {
+            run(&mut app, vec![], 2.1 + i as f64 * 0.1);
+        }
+        let height = app.panels.history_field_rects.iter().find(|(a, _)| a == "height").map(|(_, r)| *r).expect("height field in AE");
+        type_into(&mut app, &mut run, height, 2.6, "3");
+        assert_eq!(app.s.get_attr(&r, "height"), Some(json!(3.0)), "Attribute Editor edit did not reach polyCube1");
+        let max_y = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.v.iter().map(|v| v.y).fold(f64::MIN, f64::max)).unwrap_or(0.0);
+        assert!((max_y - 1.5).abs() < 1e-6, "Attribute Editor edit did not re-evaluate the mesh: max y = {max_y}");
     }
 
     #[test]
