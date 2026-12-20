@@ -15,13 +15,13 @@ is an undocumented format Inca can't read: in Maya, save the scene as Maya ASCII
 
 ## Contributing
 
-Write an issue on the [GitHub issues page](https://github.com/v3ai/inca/issues). Pull requests are welcome;
+Write an issue on the [GitHub issues page](https://github.com/RX-7-GTC/inca/issues). Pull requests are welcome;
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the code is organised, and
 [docs/NODES.md](docs/NODES.md) lists the Maya node types Inca implements and how close each one is.
 
 ## Download and run
 
-Go to the [Releases page](https://github.com/v3ai/inca/releases) and open the newest release. Under **Assets**, download the file for your computer.
+Go to the [Releases page](https://github.com/RX-7-GTC/inca/releases) and open the newest release. Under **Assets**, download the file for your computer.
 
 ### Windows
 1. Download **`Inca-<version>-win-x64-portable.exe`**.
@@ -96,7 +96,7 @@ packaging/package.sh mac aarch64-apple-darwin       # dist/Inca-<ver>-mac-arm64.
 ## Releases
 Bump `version` under `[workspace.package]` in `Cargo.toml` and push to `master`. The
 [release workflow](.github/workflows/release.yml) tags `v<version>`, builds Windows, Linux and macOS
-packages and publishes them on the [Releases page](https://github.com/v3ai/inca/releases). Pushing a
+packages and publishes them on the [Releases page](https://github.com/RX-7-GTC/inca/releases). Pushing a
 `v*` tag does the same. Every push and pull request also runs the [CI workflow](.github/workflows/ci.yml)
 (tests and release builds on all three platforms).
 
