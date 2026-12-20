@@ -13,6 +13,20 @@ Inca saves `.inca` scenes, opens, imports and exports Maya ASCII (`.ma`) and FBX
 weights and animation), imports OBJ, glTF/GLB, STL and 3MF, and exports OBJ, GLB, STL and 3MF. Maya Binary (`.mb`)
 is an undocumented format Inca can't read: in Maya, save the scene as Maya ASCII instead.
 
+## What's new in Inca 3.0
+
+Inca 3.0 is a major update focused on Maya-parity modeling, history editing, image planes and the Hotbox.
+
+- **Multi-Cut & Slice Along Plane:** expanded Maya-style Multi-Cut workflow — midpoint cuts, quick slice, slice-plane preview, Ctrl+Shift loop paths, protractor constraint, Edge Flow, live constraint options, subdivisions and smoothing angle — plus a live Slice Along Plane manipulator backed by a Maya-style `polyCut` history node.
+- **Extrude & Bevel:** Extrude with a live manipulator and In-View workflow; new Bevel tool with rounded/sharp chamfer and stable UV layout.
+- **History nodes in the Outliner & editors:** `polyCut1`, `polyCube1` and other history nodes appear in the Outliner and are editable in both the Channel Box and Attribute Editor, with immediate mesh re-evaluation. The Attribute Editor now shows history parameters with its own slider/field layout.
+- **Hotbox:** rebuilt around Maya's layout — centered menu rows, pane-specific menus, Recent Commands, Hotbox Controls, and Maya-style press/hold/release behavior with a no-click delay.
+- **Image planes:** camera image planes, image sequences and movie planes (using system FFmpeg), look-through cameras, frame cache/eviction, coverage and color controls, and View > Image Plane menu options.
+- **Content Browser:** Maya-style Content Browser with example scenes, material presets and animation examples, plus background thumbnail loading.
+- **File dialogs & scene safety:** Maya-style in-app file browser for every dialog, image previews, sortable columns, and save prompts before replacing or closing a scene.
+- **Viewport & modeling polish:** reversed-depth perspective, studio reflections for metals under default lighting, Make Live surfaces, soft/hard edge display, shared UV counting/export, sculpt Smooth Mesh Preview behavior, joint bone display, and Maya-style Move/Rotate/Scale manipulators and Edit Pivot snapping.
+- **Formats & testing:** 3MF import/export and a headless `egui_kittest` UI test harness.
+
 ## Contributing
 
 Write an issue on the [GitHub issues page](https://github.com/RX-7-GTC/inca/issues). Pull requests are welcome;
