@@ -5,7 +5,7 @@ use crate::theme;
 use egui::{pos2, vec2, Color32, Rect, RichText};
 use inca_core::math::fmt_num;
 use inca_core::ops;
-use inca_core::primitives::ChanKind;
+use inca_core::primitives::{ChanKind, Channel};
 use inca_core::scene::{Limit, NodeRef, SelMode, Shape, CHANNELS};
 use serde_json::{json, Value};
 
@@ -8008,8 +8008,11 @@ pub fn attribute_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
             }
             app.panels.ae_dep_tab = tab;
             let (title, tid) = &tabs[tab];
+            let history_node = app.s.history_owner(tid).is_some_and(|(mesh, idx)| {
+                app.s.history_node(&mesh, idx).is_some_and(|h| ops::info(&h.ty).is_some_and(|(_, _, c)| !c.is_empty()))
+            });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("node:").color(theme::TEXT_DIM));
+                ui.label(RichText::new(if history_node { "history:" } else { "node:" }).color(theme::TEXT_DIM));
                 ui.label(RichText::new(title).strong());
             });
             let h = ui.available_height() - 26.0;
@@ -8242,9 +8245,7 @@ fn dep_history_channels(app: &mut IncaApp, ui: &mut egui::Ui, id: &str) -> bool 
     if !ops::info(&ty).is_some_and(|(_, _, c)| !c.is_empty()) {
         return false;
     }
-    if theme::fold(ui, &format!("{} History", ops::nice_name(&ty))) {
-        history_channels(app, ui, &mesh, idx);
-    }
+    ae_history_channels(app, ui, &mesh, idx);
     true
 }
 
@@ -8272,30 +8273,133 @@ fn dep_history_channels_cb(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, rows:
     true
 }
 
-/// The channels of one history node (Attribute Editor tab, In-View Editor).
+/// The channels of one history node in display order (shared by the In-View Editor and AE).
+fn history_ordered_channels(ty: &str) -> Vec<Channel> {
+    let Some((_, _, chans)) = ops::info(ty) else { return vec![] };
+    if ty == "polyExtrudeFace" {
+        ["thickness", "localTranslateZ", "localRotateX", "localRotateY", "localRotateZ", "localScaleX", "localScaleY", "localScaleZ", "offset", "divisions", "keepFacesTogether"].iter().filter_map(|k| chans.iter().find(|c| c.key == *k)).copied().collect()
+    } else if ty == "polyCut" {
+        ["cutPlaneCenterX", "cutPlaneCenterY", "cutPlaneCenterZ", "cutPlaneRotateX", "cutPlaneRotateY", "cutPlaneRotateZ", "cutPlaneWidth", "cutPlaneHeight", "deleteFaces", "extractFaces", "extractOffsetX", "extractOffsetY", "extractOffsetZ"].iter().filter_map(|k| chans.iter().find(|c| c.key == *k)).copied().collect()
+    } else {
+        chans.to_vec()
+    }
+}
+
+/// The channels of one history node (In-View Editor). Uses compact channel rows; the Attribute
+/// Editor renders the same channels with `ae_history_channels`.
 pub fn history_channels(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, i: usize) {
     #[cfg(test)]
     app.panels.history_field_rects.clear();
     let r = NodeRef::History(id.to_string(), i);
     let ty = app.s.history_node(id, i).map(|h| h.ty).unwrap_or_default();
-    if let Some((_, _, chans)) = ops::info(&ty) {
-        let ordered: Vec<_> = if ty == "polyExtrudeFace" {
-            ["thickness", "localTranslateZ", "localRotateX", "localRotateY", "localRotateZ", "localScaleX", "localScaleY", "localScaleZ", "offset", "divisions", "keepFacesTogether"].iter().filter_map(|k| chans.iter().find(|c| c.key == *k)).cloned().collect()
-        } else if ty == "polyCut" {
-            ["cutPlaneCenterX", "cutPlaneCenterY", "cutPlaneCenterZ", "cutPlaneRotateX", "cutPlaneRotateY", "cutPlaneRotateZ", "cutPlaneWidth", "cutPlaneHeight", "deleteFaces", "extractFaces", "extractOffsetX", "extractOffsetY", "extractOffsetZ"].iter().filter_map(|k| chans.iter().find(|c| c.key == *k)).cloned().collect()
-        } else {
-            chans.to_vec()
-        };
-        for c in ordered {
-            // Maya's Bevel tool panel doesn't expose the node-only channels; they stay on the
-            // node and in the Channel Box.
-            if ty == "polyBevel" && !["fraction", "segments", "depth", "mitering", "miterAlong", "chamfer"].contains(&c.key) {
-                continue;
-            }
-            let label = c.label.map(String::from).unwrap_or_else(|| ops::nice_name(c.key));
-            channel_row(app, ui, std::slice::from_ref(&r), c.key, &label, c.kind, c.min, c.max);
+    for c in history_ordered_channels(&ty) {
+        // Maya's Bevel tool panel doesn't expose the node-only channels; they stay on the
+        // node and in the Channel Box.
+        if ty == "polyBevel" && !["fraction", "segments", "depth", "mitering", "miterAlong", "chamfer"].contains(&c.key) {
+            continue;
         }
+        let label = c.label.map(String::from).unwrap_or_else(|| ops::nice_name(c.key));
+        channel_row(app, ui, std::slice::from_ref(&r), c.key, &label, c.kind, c.min, c.max);
     }
+}
+
+/// Attribute Editor parameters for a history node (Maya's `Poly Cube History` fold): sliders and
+/// typed fields laid out like the rest of the Attribute Editor, not Channel Box rows.
+fn ae_history_channels(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, i: usize) {
+    #[cfg(test)]
+    app.panels.history_field_rects.clear();
+    let r = NodeRef::History(id.to_string(), i);
+    let ty = app.s.history_node(id, i).map(|h| h.ty).unwrap_or_default();
+    let chans = history_ordered_channels(&ty);
+    if chans.is_empty() || !theme::fold_ae(ui, &format!("{} History", ops::nice_name(&ty))) {
+        return;
+    }
+    egui::Grid::new(("ae_history", id, i)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+        for c in chans {
+            let label = c.label.map(String::from).unwrap_or_else(|| ops::nice_name(c.key));
+            ui.allocate_ui_with_layout(egui::vec2(108.0, 18.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(label).truncate());
+            });
+            let Some(cur) = app.s.get_attr(&r, c.key) else { ui.end_row(); continue };
+            let resp = match c.kind {
+                ChanKind::Float => {
+                    let mut x = cur.as_f64().unwrap_or(0.0);
+                    let (lo, hi) = ae_soft_range(c.min, c.max, x);
+                    let resp = ae_slider(ui, egui::Slider::new(&mut x, lo..=hi).max_decimals(3).clamping(egui::SliderClamping::Never));
+                    if resp.changed() {
+                        edit_channel(app, std::slice::from_ref(&r), c.key, json!(x), &resp);
+                    }
+                    finish_edit(app, std::slice::from_ref(&r), c.key, &resp);
+                    resp
+                }
+                ChanKind::Int => {
+                    let mut x = cur.as_f64().unwrap_or(0.0).round() as i64;
+                    let (lo, hi) = ae_soft_range(c.min, c.max, x as f64);
+                    let lo = lo.round() as i64;
+                    let hi = (hi.round() as i64).max(lo + 1);
+                    let resp = ae_slider(ui, egui::Slider::new(&mut x, lo..=hi).integer());
+                    if resp.changed() {
+                        edit_channel(app, std::slice::from_ref(&r), c.key, json!(x), &resp);
+                    }
+                    finish_edit(app, std::slice::from_ref(&r), c.key, &resp);
+                    resp
+                }
+                ChanKind::Bool => {
+                    let mut b = cur.as_bool().unwrap_or(cur.as_f64().unwrap_or(0.0) != 0.0);
+                    let resp = ui.checkbox(&mut b, "");
+                    if resp.changed() {
+                        edit_channel(app, std::slice::from_ref(&r), c.key, json!(b), &resp);
+                    }
+                    finish_edit(app, std::slice::from_ref(&r), c.key, &resp);
+                    resp
+                }
+                ChanKind::Enum(opts) => {
+                    let mut idx = cur.as_f64().map(|x| x as usize).or_else(|| cur.as_str().and_then(|s| opts.iter().position(|o| *o == s))).unwrap_or(0);
+                    let before = idx;
+                    let w = (ui.available_width() - 8.0).max(40.0);
+                    let resp = egui::ComboBox::from_id_salt(("ae_history_enum", id, i, c.key)).width(w).selected_text(opts.get(idx).copied().unwrap_or("?")).show_index(ui, &mut idx, opts.len(), |k| opts[k].to_string());
+                    if idx != before {
+                        let v = if cur.is_string() { json!(opts[idx]) } else { json!(idx) };
+                        app.s.checkpoint(&format!("setAttr {}", c.key));
+                        app.s.set_attr(&r, c.key, v);
+                        app.echo(format!("setAttr \"{}.{}\" {idx};", app.s.ref_name(&r), c.key));
+                    }
+                    resp
+                }
+            };
+            #[cfg(test)]
+            app.panels.history_field_rects.push((c.key.to_string(), resp.rect));
+            ui.end_row();
+        }
+    });
+}
+
+/// A soft slider range for an AE history channel: hard bounds when present, otherwise a finite
+/// default; typed values outside the soft range are still accepted (`SliderClamping::Never`).
+fn ae_soft_range(min: Option<f64>, max: Option<f64>, x: f64) -> (f64, f64) {
+    let (mut lo, mut hi) = match (min, max) {
+        (Some(lo), Some(hi)) => (lo, hi),
+        (Some(lo), None) => (lo, (lo + 10.0).max(10.0)),
+        (None, Some(hi)) => ((hi - 10.0).min(-10.0), hi),
+        (None, None) => (-10.0, 10.0),
+    };
+    if x > hi && max.is_none() {
+        hi = x + 10.0;
+    } else if x < lo && min.is_none() {
+        lo = x - 10.0;
+    }
+    if hi <= lo {
+        hi = lo + 1.0;
+    }
+    (lo, hi)
+}
+
+fn ae_slider(ui: &mut egui::Ui, slider: egui::Slider<'_>) -> egui::Response {
+    let old = ui.spacing().slider_width;
+    ui.spacing_mut().slider_width = (ui.available_width() - 74.0).max(40.0);
+    let resp = ui.add(slider);
+    ui.spacing_mut().slider_width = old;
+    resp
 }
 
 fn dep_attr_set(app: &mut IncaApp, id: &str, name: &str, v: Value) {
@@ -8627,17 +8731,7 @@ fn ae_body(app: &mut IncaApp, ui: &mut egui::Ui, tabs: &[(String, NodeRef)], tab
             }
         }
         NodeRef::Dag(id) => shape_tab(app, ui, id),
-        NodeRef::History(id, i) => {
-            let ty = app.s.history_node(id, *i).map(|h| h.ty).unwrap_or_default();
-            if theme::fold(ui, &format!("{ty} History")) {
-                if let Some((_, _, chans)) = ops::info(&ty) {
-                    for c in chans {
-                        let label = c.label.map(String::from).unwrap_or_else(|| ops::nice_name(c.key));
-                        channel_row_cb(app, ui, &mut cb_rows, std::slice::from_ref(&r), c.key, &label, c.kind, c.min, c.max);
-                    }
-                }
-            }
-        }
+        NodeRef::History(id, i) => ae_history_channels(app, ui, id, *i),
         NodeRef::Place2D(pid) => place_fields_editor(app, ui, pid),
         NodeRef::Material(mid) => crate::windows::material_editor(app, ui, mid, true),
         NodeRef::Texture(tid) => {
@@ -9946,16 +10040,22 @@ mod tests {
         assert_eq!(app.s.get_attr(&r, "width"), Some(json!(2.0)), "Channel Box edit did not reach polyCube1");
         let max_x = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.v.iter().map(|v| v.x).fold(f64::MIN, f64::max)).unwrap_or(0.0);
         assert!((max_x - 1.0).abs() < 1e-6, "Channel Box edit did not re-evaluate the mesh: max x = {max_x}");
-        // The Attribute Editor shows the same history channels as editable fields.
+        // The Attribute Editor shows the same history channels as slider rows, not Channel Box rows.
         app.right_tab = crate::app::RightTab::AttributeEditor;
         for i in 0..4 {
             run(&mut app, vec![], 2.1 + i as f64 * 0.1);
         }
         let height = app.panels.history_field_rects.iter().find(|(a, _)| a == "height").map(|(_, r)| *r).expect("height field in AE");
-        type_into(&mut app, &mut run, height, 2.6, "3");
-        assert_eq!(app.s.get_attr(&r, "height"), Some(json!(3.0)), "Attribute Editor edit did not reach polyCube1");
+        let hc = height.center();
+        run(&mut app, vec![egui::Event::PointerMoved(hc)], 2.6);
+        run(&mut app, vec![egui::Event::PointerButton { pos: hc, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }], 2.7);
+        run(&mut app, vec![egui::Event::PointerMoved(hc + vec2(40.0, 0.0))], 2.8);
+        run(&mut app, vec![egui::Event::PointerButton { pos: hc + vec2(40.0, 0.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }], 2.9);
+        run(&mut app, vec![], 3.0);
+        let hv = app.s.get_attr(&r, "height").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        assert!(hv > 1.0, "dragging the Attribute Editor height slider did not change polyCube1: {hv}");
         let max_y = app.s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.v.iter().map(|v| v.y).fold(f64::MIN, f64::max)).unwrap_or(0.0);
-        assert!((max_y - 1.5).abs() < 1e-6, "Attribute Editor edit did not re-evaluate the mesh: max y = {max_y}");
+        assert!((max_y - hv / 2.0).abs() < 1e-6, "Attribute Editor edit did not re-evaluate the mesh: max y = {max_y}, height = {hv}");
     }
 
     #[test]
