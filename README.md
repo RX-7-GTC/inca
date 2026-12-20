@@ -5,7 +5,7 @@ workflow and layout of Autodesk Maya. Inca is a native app written in Rust (egui
 
 Website and downloads: **https://incacad.com**
 
-![INCA](inca.png)
+![INCA](inca-3.0.png)
 
 See [FEATURES.md](FEATURES.md) for the full feature list.
 
