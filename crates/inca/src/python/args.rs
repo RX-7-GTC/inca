@@ -171,5 +171,12 @@ mod tests {
         run("move", &[Arg::Int(1), Arg::Int(2), Arg::Int(3), s("box")], &[kw("r", Arg::Bool(true))], &mut sc, &mut i).unwrap();
         let t = run("xform", &[s("box")], &[kw("q", Arg::Bool(true)), kw("t", Arg::Bool(true)), kw("ws", Arg::Bool(true))], &mut sc, &mut i).unwrap();
         assert_eq!(t.list().iter().map(|v| v.num()).collect::<Vec<_>>(), vec![1.0, 2.0, 3.0]);
+        // a presence-only flag set to False is off: the layer gets the selected box
+        run("select", &[s("box")], &[], &mut sc, &mut i).unwrap();
+        run("createDisplayLayer", &[], &[kw("n", s("full")), kw("empty", Arg::Bool(false))], &mut sc, &mut i).unwrap();
+        let id = sc.find("box").unwrap();
+        assert!(sc.node(&id).unwrap().layer.is_some());
+        let p = run("imagePlane", &[], &[kw("camera", s("persp")), kw("width", Arg::Int(4)), kw("maintainRatio", Arg::Bool(false)), kw("name", s("ref"))], &mut sc, &mut i).unwrap();
+        assert_eq!(p.str(), "ref");
     }
 }

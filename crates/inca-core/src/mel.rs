@@ -1478,5 +1478,11 @@ mod tests {
         assert_eq!(flag_arity("polyCube", "ch"), Some(1));
         assert_eq!(flag_arity("polyCube", "bogus"), None);
         assert_eq!(flag_arity("polyType", "text"), Some(1));
+        assert_eq!(flag_arity("imagePlane", "fileName"), Some(1));
+        // flags the commands only test for presence take no value
+        assert_eq!(flag_arity("about", "version"), Some(0));
+        assert_eq!(flag_arity("createDisplayLayer", "empty"), Some(0));
+        // maya.cmds is built from this list, so it has to name every command that runs
+        assert!(crate::commands::exists("imagePlane") && crate::commands::exists("polyBevel3"));
     }
 }

@@ -112,14 +112,14 @@ fn strs(v: Vec<String>) -> Val {
 }
 
 pub const CORE_COMMANDS: &[&str] = &[
-    "sphere", "cylinder", "cone", "torus", "circle", "nurbsSquare", "curve", "spaceLocator", "group", "camera", "ambientLight", "directionalLight", "pointLight", "spotLight",
+    "sphere", "cylinder", "cone", "torus", "circle", "nurbsSquare", "curve", "spaceLocator", "group", "camera", "imagePlane", "ambientLight", "directionalLight", "pointLight", "spotLight",
     "areaLight", "skyDomeLight", "shadingNode", "createNode", "container", "move", "rotate", "scale", "xform", "makeIdentity", "CenterPivot", "centerPivot", "setAttr", "getAttr", "select", "ls",
     "objExists", "nodeType", "listRelatives", "listHistory", "rename", "parent", "delete", "duplicate", "hide", "showHidden", "currentTime", "playbackOptions", "setKeyframe",
     "cutKey", "keyframe", "hyperShade", "sets", "polyEvaluate", "polyExtrudeFacet", "polyExtrudeFace", "polyExtrudeEdge", "polySmooth", "polySubdivideFacet", "polyTriangulate",
     "polyQuad", "polyNormal", "polyPoke", "polyCloseBorder", "polyMirrorFace", "polyMergeVertex", "polyDelFacet", "polyDelEdge", "polyDelVertex", "polyUnite", "polySeparate",
     "polyCBoolOp", "polyBoolOp", "polyBridgeEdge", "polySoftEdge", "polyProjection", "polySplitRing", "polyChipOff", "polyDuplicateAndConnect", "revolve", "loft", "extrude", "planarSrf",
     "rebuildCurve", "reverseCurve", "file", "undo", "redo", "connectAttr", "disconnectAttr", "listConnections", "isConnected", "warning", "error", "about", "selectMode", "selectType",
-    "polyCreateFacet", "polyBevel", "nonLinear", "emitter", "fireEffect", "smokeEffect", "gravity", "drag", "turbulence", "radial", "vortex", "air", "rigidBody", "joint", "skinCluster", "parentConstraint", "pointConstraint", "orientConstraint", "scaleConstraint", "aimConstraint", "assignMaterial", "nurbsToPoly", "displaySmoothness", "toggle", "layerEditor", "createDisplayLayer", "editDisplayLayerMembers", "help", "whatIs",
+    "polyCreateFacet", "polyBevel", "polyBevel3", "nonLinear", "emitter", "fireEffect", "smokeEffect", "gravity", "drag", "turbulence", "radial", "vortex", "air", "rigidBody", "joint", "skinCluster", "parentConstraint", "pointConstraint", "orientConstraint", "scaleConstraint", "aimConstraint", "assignMaterial", "nurbsToPoly", "displaySmoothness", "toggle", "layerEditor", "createDisplayLayer", "editDisplayLayerMembers", "help", "whatIs",
     "matchTransform", "addAttr", "deleteAttr", "polyChamferVtx", "polyConnectComponents", "polyCollapseEdge", "polyCollapseFacet", "polyToCurve", "polyCleanup", "closeCurve", "openCurve",
     "distanceDimension", "instance", "connectionInfo", "python", "echo", "particle", "connectDynamic", "deleteRigidBody", "ikHandle", "insertJoint", "mirrorJoint", "cluster", "softMod", "lattice", "blendShape", "poleVectorConstraint", "setDrivenKeyframe", "pathAnimation", "removeConstraints", "deleteDeformers",
     "hikCreateSkeleton", "hikCreateCharacter", "hikCreateControlRig", "hikDeleteControlRig", "hikDeleteCharacter", "hikSetSource", "hikSetSlot", "hikBake", "hikListCharacters",
@@ -617,6 +617,9 @@ pub fn flag_table(name: &str) -> &'static [(&'static str, usize)] {
         "listConnections" => &[("s|source", 1), ("d|destination", 1), ("p|plugs", 1), ("c|connections", 1)],
         "spaceLocator" => &[("p|position", 3), ("n|name", 1), ("a|absolute", 0)],
         "camera" => &[("n|name", 1), ("fl|focalLength", 1), ("o|orthographic", 1), ("ow|orthographicWidth", 1)],
+        "imagePlane" => &[("c|camera", 1), ("fn|fileName", 1), ("w|width", 1), ("h|height", 1), ("mr|maintainRatio", 1), ("n|name", 1)],
+        "about" => &[("v|version", 0)],
+        "createDisplayLayer" => &[("e|empty", 0), ("n|name", 1)],
         "curve" => &[("d|degree", 1), ("p|point", 3), ("ep|editPoint", 3), ("per|periodic", 1), ("k|knot", 1), ("n|name", 1), ("bez|bezier", 0), ("arc", 0)],
         "polyCreateFacet" => &[("p|point", 3), ("n|name", 1), ("ch", 1)],
         "circle" => &[("r|radius", 1), ("s|sections", 1), ("nr|normal", 3), ("c|center", 3), ("n|name", 1), ("ch|constructionHistory", 1), ("d|degree", 1)],
