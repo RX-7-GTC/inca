@@ -59,8 +59,14 @@ pub fn mel_args(cmd: &str, pos: &[Arg], kw: &[(String, Arg)]) -> Vec<Val> {
         a.flat(&mut out);
     }
     // query mode: a flag set to True asks for that value, so it takes none (Maya's rule)
-    let query = kw.iter().any(|(k, v)| (k == "q" || k == "query") && v.truthy());
-    for (k, v) in kw {
+    let is_query = |k: &str| k == "q" || k == "query";
+    let query = kw.iter().any(|(k, v)| is_query(k) && v.truthy());
+    if query {
+        // before the other flags, wherever the call has it: MEL's parser only knows it is a
+        // query once it has read -q, and until then `-t` would take the flags after it as values
+        out.push(Val::Str("-q".into()));
+    }
+    for (k, v) in kw.iter().filter(|(k, _)| !query || !is_query(k)) {
         let flag = || Val::Str(format!("-{k}"));
         let arity = flag_arity(cmd, k);
         match v {
@@ -171,6 +177,10 @@ mod tests {
         run("move", &[Arg::Int(1), Arg::Int(2), Arg::Int(3), s("box")], &[kw("r", Arg::Bool(true))], &mut sc, &mut i).unwrap();
         let t = run("xform", &[s("box")], &[kw("q", Arg::Bool(true)), kw("t", Arg::Bool(true)), kw("ws", Arg::Bool(true))], &mut sc, &mut i).unwrap();
         assert_eq!(t.list().iter().map(|v| v.num()).collect::<Vec<_>>(), vec![1.0, 2.0, 3.0]);
+        // q=True works wherever it is written, and the query leaves the box where it is
+        let t = run("xform", &[s("box")], &[kw("ws", Arg::Bool(true)), kw("t", Arg::Bool(true)), kw("q", Arg::Bool(true))], &mut sc, &mut i).unwrap();
+        assert_eq!(t.list().iter().map(|v| v.num()).collect::<Vec<_>>(), vec![1.0, 2.0, 3.0]);
+        assert_eq!(i.run(&mut sc, &mut NoHost, "getAttr box.ty").unwrap().num(), 2.0);
         // a presence-only flag set to False is off: the layer gets the selected box
         run("select", &[s("box")], &[], &mut sc, &mut i).unwrap();
         run("createDisplayLayer", &[], &[kw("n", s("full")), kw("empty", Arg::Bool(false))], &mut sc, &mut i).unwrap();
