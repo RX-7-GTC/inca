@@ -1098,6 +1098,13 @@ impl Interp {
         Ok(last)
     }
 
+    /// Call a command or proc with already evaluated arguments, as MEL's command syntax would:
+    /// procs, built-ins, the host's commands and core commands, in that order. Scripting
+    /// bridges (Python's `maya.cmds`) use it so no MEL source has to be built and quoted.
+    pub fn call_cmd(&mut self, s: &mut Scene, h: &mut dyn Host, name: &str, args: Vec<Val>) -> Result<Val, String> {
+        self.call(s, h, name, args, true)
+    }
+
     fn call(&mut self, s: &mut Scene, h: &mut dyn Host, name: &str, args: Vec<Val>, cmd_syntax: bool) -> Result<Val, String> {
         if let Some((params, body)) = self.procs.get(name).cloned() {
             if self.depth > 200 {
@@ -1147,6 +1154,12 @@ impl Interp {
                 return Ok(Val::Int((self.procs.contains_key(&n) || commands::exists(&n)) as i64));
             }
             "source" => return Ok(Val::None),
+            "python" => {
+                let src: String = args.iter().map(|a| a.str()).collect::<Vec<_>>().join(" ");
+                if let Some(r) = h.python(self, s, &src) {
+                    return r;
+                }
+            }
             _ => {}
         }
         let _ = cmd_syntax;
@@ -1411,5 +1424,65 @@ mod tests {
         assert_eq!(r.unwrap().num(), 4.0);
         let id = s.find("pSphere1").unwrap();
         assert!((s.world_bbox(&id).size().x - 4.0).abs() < 1e-6);
+    }
+
+    /// Query flags take no value when the next word is another flag (`xform -q -t -ws`).
+    #[test]
+    fn query_flags_take_no_value() {
+        let (_, _, r) = run("polyCube -n box; move 1 2 3 box; xform -q -t -ws box;");
+        assert_eq!(r.unwrap().list().iter().map(|v| v.num()).collect::<Vec<_>>(), vec![1.0, 2.0, 3.0]);
+        // values still follow a flag outside query mode and before a non-flag word
+        let a = crate::commands::Args::parse(&[Val::Str("-t".into()), Val::Int(1), Val::Int(2), Val::Int(3), Val::Str("-ws".into())], crate::commands::flag_table("xform"));
+        assert_eq!(a.get(&["t"]).map(|v| v.len()), Some(3));
+        let a = crate::commands::Args::parse(&[Val::Str("-q".into()), Val::Str("-t".into()), Val::Str("-ws".into())], crate::commands::flag_table("xform"));
+        assert_eq!(a.get(&["t"]).map(|v| v.len()), Some(0));
+        assert!(a.has(&["ws"]));
+    }
+
+    /// A host that "runs Python" by running its source as MEL on the interpreter it is given.
+    struct EchoPython(Vec<String>);
+    impl Host for EchoPython {
+        fn python(&mut self, i: &mut Interp, s: &mut Scene, src: &str) -> Option<Result<Val, String>> {
+            self.0.push(src.to_string());
+            Some(i.run(s, self, src))
+        }
+    }
+
+    /// MEL's `python` goes to the host with the running interpreter, so the code it runs sees
+    /// the same globals and procs; without such a host it is an error.
+    #[test]
+    fn python_command_reaches_the_host() {
+        let mut s = Scene::new();
+        let mut i = Interp::new();
+        let mut h = EchoPython(vec![]);
+        let r = i.run(&mut s, &mut h, "global int $g = 4; proc int twice(int $x) { return $x * 2; } python(\"twice($g) + 1\");");
+        assert_eq!(r.unwrap(), Val::Int(9));
+        assert_eq!(h.0, vec!["twice($g) + 1"]);
+        let r = i.run(&mut s, &mut NoHost, "python \"1\";");
+        assert!(r.unwrap_err().contains("not available"));
+        // call_cmd runs procs and commands with evaluated arguments
+        assert_eq!(i.call_cmd(&mut s, &mut NoHost, "twice", vec![Val::Int(5)]).unwrap(), Val::Int(10));
+        let r = i.call_cmd(&mut s, &mut NoHost, "polyCube", vec![Val::Str("-width".into()), Val::Int(3), Val::Str("-n".into()), Val::Str("b".into())]).unwrap();
+        assert_eq!(r.list()[0].str(), "b");
+        assert_eq!(i.run(&mut s, &mut NoHost, "getAttr polyCube1.width;").unwrap().num(), 3.0);
+    }
+
+    #[test]
+    fn flag_arity_covers_table_and_primitives() {
+        use crate::commands::flag_arity;
+        assert_eq!(flag_arity("xform", "translation"), Some(3));
+        assert_eq!(flag_arity("xform", "t"), Some(3));
+        assert_eq!(flag_arity("ls", "sl"), Some(0));
+        assert_eq!(flag_arity("polyCube", "width"), Some(1));
+        assert_eq!(flag_arity("polyCube", "sx"), Some(1));
+        assert_eq!(flag_arity("polyCube", "ch"), Some(1));
+        assert_eq!(flag_arity("polyCube", "bogus"), None);
+        assert_eq!(flag_arity("polyType", "text"), Some(1));
+        assert_eq!(flag_arity("imagePlane", "fileName"), Some(1));
+        // flags the commands only test for presence take no value
+        assert_eq!(flag_arity("about", "version"), Some(0));
+        assert_eq!(flag_arity("createDisplayLayer", "empty"), Some(0));
+        // maya.cmds is built from this list, so it has to name every command that runs
+        assert!(crate::commands::exists("imagePlane") && crate::commands::exists("polyBevel3"));
     }
 }

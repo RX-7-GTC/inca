@@ -16,6 +16,11 @@ pub trait Host {
     fn ui(&mut self, _s: &mut Scene, _cmd: &str, _args: &[Val]) -> Option<Result<Val, String>> {
         None
     }
+    /// Run Python source for MEL's `python` command, on this interpreter and scene, so the
+    /// Python can call back into the same MEL. Hosts without Python return None.
+    fn python(&mut self, _i: &mut crate::mel::Interp, _s: &mut Scene, _src: &str) -> Option<Result<Val, String>> {
+        None
+    }
 }
 pub struct NoHost;
 impl Host for NoHost {}
@@ -28,18 +33,25 @@ pub struct Args {
 
 impl Args {
     pub fn parse(raw: &[Val], arity: &[(&str, usize)]) -> Args {
+        let is_flag = |v: &Val| matches!(v, Val::Str(s) if s.len() > 1 && s.starts_with('-') && s[1..].starts_with(|c: char| c.is_ascii_alphabetic()));
         let mut pos = vec![];
-        let mut flags = vec![];
+        let mut flags: Vec<(String, Vec<Val>)> = vec![];
         let mut i = 0;
         while i < raw.len() {
-            let is_flag = matches!(&raw[i], Val::Str(s) if s.len() > 1 && s.starts_with('-') && s[1..].starts_with(|c: char| c.is_ascii_alphabetic()));
-            if is_flag {
+            if is_flag(&raw[i]) {
                 let f = raw[i].str()[1..].to_string();
                 let n = arity.iter().find(|(k, _)| k.split('|').any(|x| x == f)).map(|x| x.1);
+                // In query mode a flag names the value to return and takes none, as in Maya:
+                // `xform -q -t -ws` must not read `-ws` as the first value of `-t`.
+                let query = flags.iter().any(|(k, _)| k == "q" || k == "query");
+                let n = match n {
+                    Some(_) if query && raw.get(i + 1).is_none_or(is_flag) => Some(0),
+                    n => n,
+                };
                 let n = n.unwrap_or_else(|| {
                     // unknown flag: take one value unless the next item is another flag
                     match raw.get(i + 1) {
-                        Some(Val::Str(s)) if s.starts_with('-') && s.len() > 1 && s[1..].starts_with(|c: char| c.is_ascii_alphabetic()) => 0,
+                        Some(v) if is_flag(v) => 0,
                         None => 0,
                         _ => 1,
                     }
@@ -100,14 +112,14 @@ fn strs(v: Vec<String>) -> Val {
 }
 
 pub const CORE_COMMANDS: &[&str] = &[
-    "sphere", "cylinder", "cone", "torus", "circle", "nurbsSquare", "curve", "spaceLocator", "group", "camera", "ambientLight", "directionalLight", "pointLight", "spotLight",
+    "sphere", "cylinder", "cone", "torus", "circle", "nurbsSquare", "curve", "spaceLocator", "group", "camera", "imagePlane", "ambientLight", "directionalLight", "pointLight", "spotLight",
     "areaLight", "skyDomeLight", "shadingNode", "createNode", "container", "move", "rotate", "scale", "xform", "makeIdentity", "CenterPivot", "centerPivot", "setAttr", "getAttr", "select", "ls",
     "objExists", "nodeType", "listRelatives", "listHistory", "rename", "parent", "delete", "duplicate", "hide", "showHidden", "currentTime", "playbackOptions", "setKeyframe",
     "cutKey", "keyframe", "hyperShade", "sets", "polyEvaluate", "polyExtrudeFacet", "polyExtrudeFace", "polyExtrudeEdge", "polySmooth", "polySubdivideFacet", "polyTriangulate",
     "polyQuad", "polyNormal", "polyPoke", "polyCloseBorder", "polyMirrorFace", "polyMergeVertex", "polyDelFacet", "polyDelEdge", "polyDelVertex", "polyUnite", "polySeparate",
     "polyCBoolOp", "polyBoolOp", "polyBridgeEdge", "polySoftEdge", "polyProjection", "polySplitRing", "polyChipOff", "polyDuplicateAndConnect", "revolve", "loft", "extrude", "planarSrf",
     "rebuildCurve", "reverseCurve", "file", "undo", "redo", "connectAttr", "disconnectAttr", "listConnections", "isConnected", "warning", "error", "about", "selectMode", "selectType",
-    "polyCreateFacet", "polyBevel", "nonLinear", "emitter", "fireEffect", "smokeEffect", "gravity", "drag", "turbulence", "radial", "vortex", "air", "rigidBody", "joint", "skinCluster", "parentConstraint", "pointConstraint", "orientConstraint", "scaleConstraint", "aimConstraint", "assignMaterial", "nurbsToPoly", "displaySmoothness", "toggle", "layerEditor", "createDisplayLayer", "editDisplayLayerMembers", "help", "whatIs",
+    "polyCreateFacet", "polyBevel", "polyBevel3", "nonLinear", "emitter", "fireEffect", "smokeEffect", "gravity", "drag", "turbulence", "radial", "vortex", "air", "rigidBody", "joint", "skinCluster", "parentConstraint", "pointConstraint", "orientConstraint", "scaleConstraint", "aimConstraint", "assignMaterial", "nurbsToPoly", "displaySmoothness", "toggle", "layerEditor", "createDisplayLayer", "editDisplayLayerMembers", "help", "whatIs",
     "matchTransform", "addAttr", "deleteAttr", "polyChamferVtx", "polyConnectComponents", "polyCollapseEdge", "polyCollapseFacet", "polyToCurve", "polyCleanup", "closeCurve", "openCurve",
     "distanceDimension", "instance", "connectionInfo", "python", "echo", "particle", "connectDynamic", "deleteRigidBody", "ikHandle", "insertJoint", "mirrorJoint", "cluster", "softMod", "lattice", "blendShape", "poleVectorConstraint", "setDrivenKeyframe", "pathAnimation", "removeConstraints", "deleteDeformers",
     "hikCreateSkeleton", "hikCreateCharacter", "hikCreateControlRig", "hikDeleteControlRig", "hikDeleteCharacter", "hikSetSource", "hikSetSlot", "hikBake", "hikListCharacters",
@@ -560,12 +572,14 @@ fn transform_cmd(s: &mut Scene, name: &str, a: &Args) -> Result<Val, String> {
     Ok(Val::None)
 }
 
-/// Run a core command (after giving the host a chance to claim it).
-pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<Val, String> {
-    if let Some(r) = h.ui(s, name, raw) {
-        return r;
-    }
-    let arity: &[(&str, usize)] = match name {
+/// The flag table of a command: `"short|long|alias"` names and how many values each flag takes.
+///
+/// MEL's argument parser and Python's `maya.cmds` both read it, so `-w 2`, `-width 2` and
+/// `cmds.polyCube(width=2)` agree. Flags missing from a command's table take one value unless
+/// the next word is another flag. Primitive creators (`polyCube`, `nurbsSphere`, ...) list their
+/// flags in [`primitives::GenInfo`]; see [`flag_arity`].
+pub fn flag_table(name: &str) -> &'static [(&'static str, usize)] {
+    match name {
         "move" | "rotate" | "scale" => &[("r|relative|by", 0), ("a|absolute", 0), ("ws|worldSpace", 0), ("os|objectSpace", 0), ("ls|localSpace", 0), ("x", 0), ("y", 0), ("z", 0), ("p|pivot", 3), ("cs", 0)],
         "xform" => &[("q|query", 0), ("ws|worldSpace", 0), ("os|objectSpace", 0), ("r|relative", 0), ("a|absolute", 0), ("t|translation", 3), ("ro|rotation", 3), ("s|scale", 3), ("piv|pivots", 3), ("rp|rotatePivot", 3), ("sp|scalePivot", 3), ("cp|centerPivots", 0), ("bb|boundingBox", 0), ("m|matrix", 16)],
         "select" => &[("r|replace", 0), ("add", 0), ("af|addFirst", 0), ("tgl|toggle", 0), ("d|deselect", 0), ("cl|clear", 0), ("all", 0), ("hi|hierarchy", 0), ("ne|noExpand", 0)],
@@ -603,6 +617,9 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
         "listConnections" => &[("s|source", 1), ("d|destination", 1), ("p|plugs", 1), ("c|connections", 1)],
         "spaceLocator" => &[("p|position", 3), ("n|name", 1), ("a|absolute", 0)],
         "camera" => &[("n|name", 1), ("fl|focalLength", 1), ("o|orthographic", 1), ("ow|orthographicWidth", 1)],
+        "imagePlane" => &[("c|camera", 1), ("fn|fileName", 1), ("w|width", 1), ("h|height", 1), ("mr|maintainRatio", 1), ("n|name", 1)],
+        "about" => &[("v|version", 0)],
+        "createDisplayLayer" => &[("e|empty", 0), ("n|name", 1)],
         "curve" => &[("d|degree", 1), ("p|point", 3), ("ep|editPoint", 3), ("per|periodic", 1), ("k|knot", 1), ("n|name", 1), ("bez|bezier", 0), ("arc", 0)],
         "polyCreateFacet" => &[("p|point", 3), ("n|name", 1), ("ch", 1)],
         "circle" => &[("r|radius", 1), ("s|sections", 1), ("nr|normal", 3), ("c|center", 3), ("n|name", 1), ("ch|constructionHistory", 1), ("d|degree", 1)],
@@ -636,8 +653,26 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
         "skinCluster" => &[("tsb|toSelectedBones", 0), ("mi|maximumInfluences", 1), ("dr|dropoffRate", 1), ("e|edit", 0), ("ub|unbind", 0), ("bm|bindMethod", 1), ("sm|skinMethod", 1), ("nw|normalizeWeights", 1), ("wd|weightDistribution", 1)],
         "nurbsToPoly" => &[("f|format", 1), ("pt|polygonType", 1), ("ch", 1)],
         _ => &[("ch|constructionHistory", 1), ("n|name", 1)],
-    };
-    let a = Args::parse(raw, arity);
+    }
+}
+
+/// How many values `flag` (short or long name, without the dash) takes for `cmd`, or None when
+/// the command's flag table does not list it.
+pub fn flag_arity(cmd: &str, flag: &str) -> Option<usize> {
+    if let Some(n) = flag_table(cmd).iter().find(|(k, _)| k.split('|').any(|x| x == flag)).map(|x| x.1) {
+        return Some(n);
+    }
+    let g = primitives::gen_info(cmd)?;
+    let known = g.short.iter().any(|(k, l)| *k == flag || *l == flag) || g.params.iter().any(|(k, _)| *k == flag) || (cmd == "polyType" && matches!(flag, "t" | "text"));
+    known.then_some(1)
+}
+
+/// Run a core command (after giving the host a chance to claim it).
+pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<Val, String> {
+    if let Some(r) = h.ui(s, name, raw) {
+        return r;
+    }
+    let a = Args::parse(raw, flag_table(name));
     if primitives::gen_info(name).is_some() {
         return Ok(create_primitive(s, name, &a));
     }
@@ -1921,7 +1956,8 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
             }
             Ok(Val::Str(String::new()))
         }
-        "python" => Err("Python is not available in Inca. Use the Rhai tab of the Script Editor for scripting beyond MEL.".into()),
+        // a host with Python claims `python` in Interp::call before it gets here
+        "python" => Err("Python is not available in this build of Inca. Use the Rhai tab of the Script Editor for scripting beyond MEL.".into()),
         "echo" => {
             let m: Vec<String> = a.pos.iter().map(|v| v.str()).collect();
             s.msg(MsgKind::Result, m.join(" "));

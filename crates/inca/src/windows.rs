@@ -1,6 +1,6 @@
 //! Floating editors: Script Editor, Hypershade, Graph Editor, Render View / Settings, dialogs.
 
-use crate::app::IncaApp;
+use crate::app::{IncaApp, ScriptLang};
 use crate::theme;
 use egui::{Color32, RichText};
 use inca_core::materials::{MAT_TYPES, TEX_TYPES};
@@ -804,11 +804,14 @@ fn floating(app: &mut IncaApp, ctx: &egui::Context) {
 
 fn script_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        if ui.selectable_label(!app.script_lang_rhai, "MEL").clicked() {
-            app.script_lang_rhai = false;
+        if ui.selectable_label(app.script_lang == ScriptLang::Mel, "MEL").clicked() {
+            app.script_lang = ScriptLang::Mel;
         }
-        if ui.selectable_label(app.script_lang_rhai, "Rhai").on_hover_text("Rhai scripting: mel(\"polyCube\"), cmd(\"move\", [1, 2, 3]), getAttr(\"pCube1.tx\"), ls()").clicked() {
-            app.script_lang_rhai = true;
+        if crate::python::AVAILABLE && ui.selectable_label(app.script_lang == ScriptLang::Python, "Python").on_hover_text("Python: import maya.cmds as cmds; cmds.polyCube(width=2). Runs through the MEL interpreter, one undo step per script.").clicked() {
+            app.script_lang = ScriptLang::Python;
+        }
+        if ui.selectable_label(app.script_lang == ScriptLang::Rhai, "Rhai").on_hover_text("Rhai scripting: mel(\"polyCube\"), cmd(\"move\", [1, 2, 3]), getAttr(\"pCube1.tx\"), ls()").clicked() {
+            app.script_lang = ScriptLang::Rhai;
         }
         ui.separator();
         if ui.button("▶ Execute").on_hover_text("Ctrl+Enter").clicked() {
@@ -817,15 +820,18 @@ fn script_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
         if ui.button("Clear History").clicked() {
             app.script_log.clear();
         }
-        if !app.script_lang_rhai && ui.button("Save to Shelf").on_hover_text("Add the script as a button on the Custom shelf").clicked() {
+        if app.script_lang != ScriptLang::Rhai && ui.button("Save to Shelf").on_hover_text("Add the script as a button on the Custom shelf").clicked() {
             let src = app.script_text.trim().to_string();
             if !src.is_empty() {
-                let l: String = src.lines().find(|l| !l.trim_start().starts_with("//")).unwrap_or("script").split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).unwrap_or("script").chars().take(8).collect();
+                let comment = if app.script_lang == ScriptLang::Python { "#" } else { "//" };
+                let l: String = src.lines().find(|l| !l.trim_start().starts_with(comment)).unwrap_or("script").split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty()).unwrap_or("script").chars().take(8).collect();
                 if app.shelves.is_empty() {
                     app.shelves = crate::toolbar::default_shelves(&[]);
                 }
                 let i = app.shelves.iter().position(|s| s.name == "Custom").unwrap_or(app.shelves.len() - 1);
-                app.shelves[i].items.push(crate::toolbar::ShelfEntry { mel: Some(src), label: Some(l), ..Default::default() });
+                // shelf buttons run MEL: a Python script is stored as MEL's `python "..."`
+                let mel = if app.script_lang == ScriptLang::Python { python_as_mel(&src) } else { src };
+                app.shelves[i].items.push(crate::toolbar::ShelfEntry { mel: Some(mel), label: Some(l), ..Default::default() });
             }
         }
         if ui.button("Load...").clicked() {
@@ -833,12 +839,16 @@ fn script_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
                 title: "Open Script",
                 confirm: "Open",
                 mode: crate::file_dialog::FileMode::Open,
-                filters: vec![crate::file_dialog::FileFilter { label: "Scripts", exts: &["mel", "rhai", "txt"] }],
+                filters: vec![crate::file_dialog::FileFilter { label: "Scripts", exts: &["mel", "py", "rhai", "txt"] }],
                 start_dir: crate::project::default_dir(app, ""),
                 file_name: String::new(),
                 on_pick: Box::new(|app, p| {
                     if let Ok(t) = std::fs::read_to_string(&p) {
-                        app.script_lang_rhai = p.extension().is_some_and(|e| e == "rhai");
+                        app.script_lang = match p.extension().and_then(|e| e.to_str()) {
+                            Some("rhai") => ScriptLang::Rhai,
+                            Some("py") if crate::python::AVAILABLE => ScriptLang::Python,
+                            _ => ScriptLang::Mel,
+                        };
                         app.script_text = t;
                     }
                 }),
@@ -846,7 +856,11 @@ fn script_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
         }
         if ui.button("Save...").clicked() {
             let text = app.script_text.clone();
-            let (name, exts) = if app.script_lang_rhai { ("script.rhai", &["rhai"][..]) } else { ("script.mel", &["mel"][..]) };
+            let (name, exts) = match app.script_lang {
+                ScriptLang::Rhai => ("script.rhai", &["rhai"][..]),
+                ScriptLang::Python => ("script.py", &["py"][..]),
+                ScriptLang::Mel => ("script.mel", &["mel"][..]),
+            };
             app.windows_state.file_dialog.request(crate::file_dialog::FileSpec {
                 title: "Save Script",
                 confirm: "Save",
@@ -885,9 +899,29 @@ fn script_editor(app: &mut IncaApp, ui: &mut egui::Ui) {
     }
 }
 
+/// MEL that runs a Python script: `python "..."` with the script escaped.
+pub(crate) fn python_as_mel(src: &str) -> String {
+    let mut q = String::with_capacity(src.len() + 10);
+    for c in src.chars() {
+        match c {
+            '\\' => q.push_str("\\\\"),
+            '"' => q.push_str("\\\""),
+            '\n' => q.push_str("\\n"),
+            '\t' => q.push_str("\\t"),
+            '\r' => {}
+            c => q.push(c),
+        }
+    }
+    format!("python \"{q}\";")
+}
+
 fn run_script(app: &mut IncaApp) {
     let src = app.script_text.clone();
-    if app.script_lang_rhai {
+    if app.script_lang == ScriptLang::Python {
+        let _ = app.run_script("python script", &src, ScriptLang::Python);
+        return;
+    }
+    if app.script_lang == ScriptLang::Rhai {
         app.s.checkpoint("rhai script");
         match crate::scripting::run_rhai(app, &src) {
             Ok(r) => {
