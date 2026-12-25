@@ -120,10 +120,36 @@ pub fn apply_backend_env() {
     if std::env::var_os("WGPU_BACKEND").is_some() {
         return;
     }
-    let b = read_backend();
-    if b != "auto" {
+    if let Some(b) = backend_env(&read_backend(), cfg!(windows), has_gpu_without_gl) {
         std::env::set_var("WGPU_BACKEND", b);
     }
+}
+
+/// The `WGPU_BACKEND` value for a saved preference; None leaves wgpu's defaults.
+///
+/// wgpu's defaults include OpenGL, and wgpu creates a context for every requested backend before
+/// it picks an adapter. On Windows that loads the vendor's OpenGL driver even when DirectX 12 or
+/// Vulkan ends up drawing, and some AMD drivers crash there (atio6axx.dll, issues #85 and #86).
+/// So Automatic asks for OpenGL on Windows only when no GPU works without it.
+fn backend_env(pref: &str, windows: bool, has_gpu_without_gl: impl FnOnce() -> bool) -> Option<String> {
+    match pref {
+        "auto" if windows && has_gpu_without_gl() => Some("vulkan,dx12".into()),
+        "auto" => None,
+        b => Some(b.into()),
+    }
+}
+
+/// Is there a real GPU behind DirectX 12 or Vulkan? Windows always offers a software DirectX 12
+/// adapter (WARP), which must not hide a GPU that only has an OpenGL driver. Vulkan goes first
+/// because it usually answers faster.
+fn has_gpu_without_gl() -> bool {
+    use eframe::egui_wgpu::wgpu;
+    [wgpu::Backends::VULKAN, wgpu::Backends::DX12].into_iter().any(|backends| {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = backends;
+        let adapters = pollster::block_on(wgpu::Instance::new(desc).enumerate_adapters(backends));
+        adapters.iter().any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+    })
 }
 
 /// Apply the settings that act every frame (UI scale, tooltips, grid, list sizes, time).
@@ -453,4 +479,31 @@ fn category(app: &mut IncaApp, ui: &mut egui::Ui) {
 /// The menu set chosen as the default in Preferences.
 pub fn default_menu_set(p: &Prefs) -> MenuSet {
     MENU_SETS[p.menu_set.min(4)].1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backend_env;
+
+    #[test]
+    fn automatic_skips_opengl_on_windows_when_another_backend_has_a_gpu() {
+        assert_eq!(backend_env("auto", true, || true).as_deref(), Some("vulkan,dx12"));
+    }
+
+    #[test]
+    fn automatic_keeps_the_opengl_fallback_without_another_gpu() {
+        assert_eq!(backend_env("auto", true, || false), None);
+    }
+
+    #[test]
+    fn automatic_keeps_wgpu_defaults_off_windows_without_probing() {
+        assert_eq!(backend_env("auto", false, || panic!("probed")), None);
+    }
+
+    #[test]
+    fn an_explicit_backend_is_used_as_is_without_probing() {
+        for b in ["dx12", "vulkan", "metal", "gl"] {
+            assert_eq!(backend_env(b, true, || panic!("probed")).as_deref(), Some(b));
+        }
+    }
 }

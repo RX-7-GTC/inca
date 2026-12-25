@@ -1855,6 +1855,7 @@ dependencies = [
  "inca-core",
  "indexmap",
  "naga",
+ "pollster",
  "resvg",
  "rhai",
  "serde",
