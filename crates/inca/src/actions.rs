@@ -530,7 +530,17 @@ pub fn mel_for(app: &IncaApp, id: &str) -> Option<String> {
                 Some(CompMode::Edge) => "polyExtrudeEdge -off 0.5;".into(),
                 _ => format!("polyExtrudeFacet -thickness {} -ltz 0 -off {} -d {} -kft {} -ch {ch};", f(opt("extrude", "thickness")), f(opt("extrude", "offset")), opt("extrude", "divisions").max(1.0) as i64, opt("extrude", "keepFacesTogether") as i64),
             },
-            "bridge" => format!("polyBridgeEdge -dv {};", opt("bridge", "divisions") as i64),
+            "bridge" => format!(
+                "polyBridgeEdge -dv {} -ctp {} -d {} -sd {} -td {} -twt {} -tp {} -sma {};",
+                opt("bridge", "divisions") as i64,
+                opt("bridge", "curveType") as i64,
+                opt("bridge", "direction") as i64,
+                opt("bridge", "sourceDirection") as i64,
+                opt("bridge", "targetDirection") as i64,
+                f(opt("bridge", "twist")),
+                f(opt("bridge", "taper")),
+                f(opt("bridge", "smoothingAngle")),
+            ),
             "bevel" => format!(
                 // Maya's Bevel tool settings don't expose these; the Marking Menu hardcodes them.
                 "polyBevel -offsetAsFraction 1 -forceParallel 0 -offset 0.2 -f {} -segments {} -depth {} -mitering {} -miterAlong {} -chamfer {} -angleTolerance 180 -subdivideNgons 1 -mergeVertices 1 -mergeVertexTolerance 0.0001 -smoothingAngle 30 -ch {ch};",
@@ -1740,7 +1750,10 @@ mod tests {
         let mut h = app();
         let app = h.state_mut();
         setup(app, Sc::Edge);
-        assert_eq!(mel_for(app, "bridge").as_deref(), Some("polyBridgeEdge -dv 1;"));
+        assert_eq!(
+            mel_for(app, "bridge").as_deref(),
+            Some("polyBridgeEdge -dv 0 -ctp 0 -d 0 -sd 0 -td 0 -twt 0 -tp 1 -sma 30;")
+        );
         assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("polyDelEdge -cv true;"));
         setup(app, Sc::Vertex);
         assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("polyDelVertex;"));
@@ -1748,5 +1761,20 @@ mod tests {
         assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("polyDelFacet;"));
         setup(app, Sc::Object);
         assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("delete;"));
+    }
+
+    #[test]
+    fn bridge_options_emit_all_maya_tool_flags() {
+        let mut h = app();
+        let app = h.state_mut();
+        setup(app, Sc::Edge);
+        let o = app.options.entry("bridge".into()).or_default();
+        for (k, v) in [("divisions", 2.0), ("curveType", 1.0), ("direction", 1.0), ("sourceDirection", 1.0), ("targetDirection", 1.0), ("twist", 45.0), ("taper", 0.5), ("smoothingAngle", 60.0)] {
+            o.insert(k.into(), v);
+        }
+        assert_eq!(
+            mel_for(app, "bridge").as_deref(),
+            Some("polyBridgeEdge -dv 2 -ctp 1 -d 1 -sd 1 -td 1 -twt 45 -tp 0.5 -sma 60;")
+        );
     }
 }

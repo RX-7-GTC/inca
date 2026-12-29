@@ -612,6 +612,7 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
         "rename" => &[("is|ignoreShape", 0)],
         "polyExtrudeFacet" | "polyExtrudeFace" => &[("ltz|localTranslateZ", 1), ("ltx", 1), ("lty", 1), ("t|translate", 3), ("tx", 1), ("ty", 1), ("tz", 1), ("off|offset", 1), ("kft|keepFacesTogether", 1), ("d|divisions", 1), ("ch|constructionHistory", 1), ("thk|thickness", 1)],
         "polyProjection" => &[("t|type", 1), ("md|mapDirection", 1), ("ch", 1)],
+        "polyBridgeEdge" => &[("dv|divisions", 1), ("bo|bridgeOffset", 1), ("sv1|startVert1", 1), ("sv2|startVert2", 1), ("sma|smoothingAngle", 1), ("twt|twist", 1), ("tp|taper", 1), ("ctp|curveType", 1), ("d|direction", 1), ("sd|sourceDirection", 1), ("td|targetDirection", 1), ("rev|reverse", 1), ("ws|worldSpace", 1), ("ch|constructionHistory", 1)],
         "emitter" | "fireEffect" | "smokeEffect" => &[("pos|position", 3), ("type", 1), ("r|rate", 1), ("spd|speed", 1), ("sp|spread", 1), ("lsp|lifespan", 1), ("dx", 1), ("dy", 1), ("dz", 1), ("n|name", 1)],
         "gravity" | "drag" | "turbulence" | "radial" | "vortex" | "air" => &[("pos|position", 3), ("m|magnitude", 1), ("dx", 1), ("dy", 1), ("dz", 1), ("mxd|maxDistance", 1), ("att|attenuation", 1), ("f|frequency", 1)],
         "distanceDimension" => &[("sp|startPoint", 3), ("ep|endPoint", 3)],
@@ -2064,7 +2065,20 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
                 } else {
                     p.insert("faces".into(), json!(faces));
                 }
-                p.insert("divisions".into(), json!(a.f(&["dv", "divisions"]).unwrap_or(1.0)));
+                p.insert("owner".into(), json!(id));
+                p.insert("divisions".into(), json!(a.f(&["dv", "divisions"]).unwrap_or(1.0).max(0.0).round() as i64));
+                p.insert("twist".into(), json!(a.f(&["twt", "twist"]).unwrap_or(0.0)));
+                p.insert("taper".into(), json!(a.f(&["tp", "taper"]).unwrap_or(1.0)));
+                p.insert("bridgeOffset".into(), json!(a.f(&["bo", "bridgeOffset"]).unwrap_or(0.0).round() as i64));
+                p.insert("curveType".into(), json!(a.f(&["ctp", "curveType"]).unwrap_or(0.0).round() as i64));
+                p.insert("direction".into(), json!(a.f(&["d", "direction"]).unwrap_or(0.0).round() as i64));
+                p.insert("sourceDirection".into(), json!(a.f(&["sd", "sourceDirection"]).unwrap_or(0.0).round() as i64));
+                p.insert("targetDirection".into(), json!(a.f(&["td", "targetDirection"]).unwrap_or(0.0).round() as i64));
+                p.insert("smoothingAngle".into(), json!(a.f(&["sma", "smoothingAngle"]).unwrap_or(30.0)));
+                p.insert("reverse".into(), json!(a.b(&["rev", "reverse"], false)));
+                p.insert("worldSpace".into(), json!(a.b(&["ws", "worldSpace"], false)));
+                p.insert("startVert1".into(), json!(a.f(&["sv1", "startVert1"]).unwrap_or(-1.0).round() as i64));
+                p.insert("startVert2".into(), json!(a.f(&["sv2", "startVert2"]).unwrap_or(-1.0).round() as i64));
                 let r = s.apply_op(&id, "polyBridgeEdge", p, history_on(&a));
                 apply_op_selection(s, &id, &r);
                 out.push(last_history_name(s, &id));
@@ -3659,6 +3673,65 @@ mod issue92_tests {
         .unwrap();
         let id = s.find("mesh").unwrap();
         assert_eq!(counts(&s, &id), (11, 16, 6), "two partial chains with default divisions=1 (matches Maya)");
+    }
+
+    #[test]
+    fn poly_bridge_edge_options_become_channels_and_world_space_changes_result() {
+        let mut s = Scene::new();
+        mel(
+            &mut s,
+            "polyCreateFacet -n a -p -2 -1 1 -p -2 -1 -1 -p -2 1 -1 -p -2 1 1; polyCreateFacet -n b -p 2 -1 1 -p 2 1 1 -p 2 1 -1 -p 2 -1 -1; polyUnite -n mesh a b; select -r mesh.e[*]; polyBridgeEdge -dv 1 -twt 90 -tp 0.5 -ctp 1 -bo 1 -sv1 0 -sv2 6 -sma 0 -d 1 -sd 1 -td 0 -rev true -ws false;",
+        )
+        .unwrap();
+        let id = s.find("mesh").unwrap();
+        assert_eq!(counts(&s, &id), (12, 20, 10));
+        let hs = s.history_metas(&id);
+        let idx = hs.iter().position(|h| h.ty == "polyBridgeEdge").expect("polyBridgeEdge history");
+        let hist = s.history_node(&id, idx).expect("history node");
+        let p = &hist.params;
+        let int = |k: &str| p.get(k).and_then(|v| v.as_i64());
+        let num = |k: &str| p.get(k).and_then(|v| v.as_f64());
+        assert_eq!(int("divisions"), Some(1));
+        assert_eq!(int("bridgeOffset"), Some(1));
+        assert_eq!(int("startVert1"), Some(0));
+        assert_eq!(int("startVert2"), Some(6));
+        assert_eq!(num("twist"), Some(90.0));
+        assert_eq!(num("taper"), Some(0.5));
+        assert_eq!(int("curveType"), Some(1));
+        assert_eq!(int("direction"), Some(1));
+        assert_eq!(int("sourceDirection"), Some(1));
+        assert_eq!(int("targetDirection"), Some(0));
+        assert_eq!(num("smoothingAngle"), Some(0.0));
+        assert_eq!(p.get("reverse").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(p.get("worldSpace").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(p.get("owner").and_then(|v| v.as_str()), Some(id.as_str()));
+
+        let before = s.node(&id).unwrap().mesh().unwrap().mesh.v[8..].to_vec();
+        s.set_history_param(&id, idx, "twist", json!(0.0));
+        let after_twist = s.node(&id).unwrap().mesh().unwrap().mesh.v[8..].to_vec();
+        assert!(before.iter().zip(&after_twist).any(|(a, b)| a.distance(*b) > 1e-3), "editing twist re-evaluates the bridge");
+        s.set_history_params(&id, idx, &[("curveType".into(), json!(1)), ("twist".into(), json!(90.0)), ("reverse".into(), json!(false))]);
+        let blend_a = s.node(&id).unwrap().mesh().unwrap().mesh.v[8..].to_vec();
+        s.set_history_param(&id, idx, "taper", json!(1.0));
+        let blend_b = s.node(&id).unwrap().mesh().unwrap().mesh.v[8..].to_vec();
+        assert!(blend_a.iter().zip(&blend_b).any(|(a, b)| a.distance(*b) > 1e-3), "editing taper re-evaluates a smooth bridge");
+        s.set_history_param(&id, idx, "curveType", json!(0));
+        assert_eq!(counts(&s, &id), (12, 20, 10));
+
+        let bridge_world = |ws: bool| -> Vec<glam::DVec3> {
+            let mut s = Scene::new();
+            let cmd = format!(
+                "polyCreateFacet -n a -p -2 -1 1 -p -2 -1 -1 -p -2 1 -1 -p -2 1 1; polyCreateFacet -n b -p 2 -1 1 -p 2 1 1 -p 2 1 -1 -p 2 -1 -1; polyUnite -n mesh a b; select -r mesh; scale 1 3 1; select -r mesh.e[*]; polyBridgeEdge -dv 1 -ctp 1 -twt 90 -ws {};",
+                ws
+            );
+            mel(&mut s, &cmd).unwrap();
+            let id = s.find("mesh").unwrap();
+            s.node(&id).unwrap().mesh().unwrap().mesh.v[8..].to_vec()
+        };
+        let local = bridge_world(false);
+        let world = bridge_world(true);
+        assert_eq!(local.len(), world.len());
+        assert!(local.iter().zip(&world).any(|(a, b)| a.distance(*b) > 1e-3), "worldSpace bridges in world coordinates on non-uniformly scaled objects");
     }
 
     #[test]

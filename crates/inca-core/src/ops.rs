@@ -126,7 +126,26 @@ pub static OPS: &[OpInfo] = &[
     OpInfo { ty: "polyPoke", base: "polyPoke", hidden: false, channels: &[] },
     OpInfo { ty: "polyCloseBorder", base: "polyCloseBorder", hidden: false, channels: &[] },
     OpInfo { ty: "polyMirror", base: "polyMirror", hidden: false, channels: &[ch("axis", ChanKind::Enum(AXES), None, None), ch("position", F, None, None), ch("merge", B, None, None), ch("threshold", F, Some(0.0), None)] },
-    OpInfo { ty: "polyBridgeEdge", base: "polyBridgeEdge", hidden: false, channels: &[ch("divisions", I, Some(0.0), Some(100.0))] },
+    OpInfo {
+        ty: "polyBridgeEdge",
+        base: "polyBridgeEdge",
+        hidden: false,
+        channels: &[
+            ch("divisions", I, Some(0.0), Some(100.0)),
+            ch("twist", F, None, None),
+            ch("taper", F, Some(0.0), None),
+            ch("bridgeOffset", I, Some(0.0), None),
+            Channel { key: "curveType", kind: ChanKind::Enum(&["Linear", "Blend", "Curve"]), min: Some(0.0), max: Some(2.0), label: Some("Bridge Type") },
+            Channel { key: "direction", kind: ChanKind::Enum(&["Auto", "Custom"]), min: Some(0.0), max: Some(1.0), label: Some("Bridge Direction") },
+            Channel { key: "sourceDirection", kind: ChanKind::Enum(&["+", "-"]), min: Some(0.0), max: Some(1.0), label: Some("Source Direction") },
+            Channel { key: "targetDirection", kind: ChanKind::Enum(&["+", "-"]), min: Some(0.0), max: Some(1.0), label: Some("Target Direction") },
+            ch("smoothingAngle", F, Some(0.0), Some(180.0)),
+            ch("reverse", B, None, None),
+            ch("worldSpace", B, None, None),
+            ch("startVert1", I, None, None),
+            ch("startVert2", I, None, None),
+        ],
+    },
     OpInfo { ty: "polySoftEdge", base: "polySoftEdge", hidden: false, channels: &[ch("angle", F, Some(0.0), Some(180.0))] },
     OpInfo { ty: "polyProj", base: "polyProj", hidden: false, channels: &[ch("mode", ChanKind::Enum(&["planar", "cylindrical", "spherical", "automatic"]), None, None), ch("axis", ChanKind::Enum(AXES), None, None)] },
     OpInfo { ty: "polyCBoolOp", base: "polyCBoolOp", hidden: false, channels: &[ch("operation", ChanKind::Enum(BOOL_OPS), None, None)] },
@@ -382,7 +401,29 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
         "polyPoke" => mesh::op_poke(pm, &faces().unwrap_or_else(|| (0..pm.f.len()).collect())),
         "polyCloseBorder" => mesh::op_fill_hole(pm, edges().as_deref()).into(),
         "polyMirror" => mesh::op_mirror(pm, num_or(p, "axis", 0.0) as usize, num_or(p, "position", 0.0), bool_or(p, "merge", true), num_or(p, "threshold", 0.001)).into(),
-        "polyBridgeEdge" => mesh::op_bridge(pm, faces().as_deref(), edges().as_deref(), num_or(p, "divisions", 1.0).max(0.0) as u32).into(),
+        "polyBridgeEdge" => {
+            let opts = mesh::BridgeOpts {
+                divisions: num_or(p, "divisions", 1.0).max(0.0).round() as u32,
+                bridge_offset: num_or(p, "bridgeOffset", 0.0).round() as i32,
+                start_vert1: num_or(p, "startVert1", -1.0).round() as i32,
+                start_vert2: num_or(p, "startVert2", -1.0).round() as i32,
+                smoothing_angle: num_or(p, "smoothingAngle", 30.0),
+                twist: num_or(p, "twist", 0.0),
+                taper: num_or(p, "taper", 1.0),
+                curve_type: num_or(p, "curveType", 0.0).round().clamp(0.0, 2.0) as u32,
+                direction: num_or(p, "direction", 0.0).round() as u32,
+                source_direction: num_or(p, "sourceDirection", 0.0).round() as u32,
+                target_direction: num_or(p, "targetDirection", 0.0).round() as u32,
+                reverse: bool_or(p, "reverse", false),
+            };
+            let wm = bool_or(p, "worldSpace", false).then(|| ctx.world_matrix(str_or(p, "owner", ""))).flatten();
+            let src = wm.map(|m| pm.transformed(&m)).unwrap_or_else(|| pm.clone());
+            let mut out = mesh::op_bridge_opts(&src, faces().as_deref(), edges().as_deref(), &opts);
+            if let Some(m) = wm {
+                out = out.transformed(&m.inverse());
+            }
+            out.into()
+        }
         "polySoftEdge" => mesh::op_soft_edge(pm, num_or(p, "angle", 180.0), edges().as_deref()).into(),
         "polyProj" => {
             let mode = match p.get("mode") {
