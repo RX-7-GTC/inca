@@ -2136,14 +2136,14 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
                     let guide = {
                         let mesh = s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()).ok_or("Select a polygon mesh.")?;
                         if e.is_empty() {
-                            crate::mesh::bridge_guide_points(&mesh, Some(&faces), None)
+                            crate::mesh::bridge_guide(&mesh, Some(&faces), None)
                         } else {
-                            crate::mesh::bridge_guide_points(&mesh, None, Some(&e))
+                            crate::mesh::bridge_guide(&mesh, None, Some(&e))
                         }
                     };
-                    if let Some((cs, ct)) = guide {
+                    if let Some(g) = guide {
                         let wm = s.world_matrix(&id);
-                        let mut curve = crate::mesh::bridge_implicit_curve(cs, ct);
+                        let mut curve = crate::mesh::bridge_implicit_curve(g.cs, g.ct, g.ns, g.nt);
                         for v in &mut curve.cvs {
                             *v = wm.transform_point3(*v);
                         }

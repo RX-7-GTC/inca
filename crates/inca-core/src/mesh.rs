@@ -5050,9 +5050,31 @@ pub fn validate_bridge_edges(pm: &PolyMesh, edges: &[(u32, u32)]) -> Result<(), 
     bridge_edge_plan(pm, edges).map(|_| ())
 }
 
-/// Source/target centers for the implicit Smooth + Curve guide curve.
-pub fn bridge_guide_points(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u32)]>) -> Option<(DVec3, DVec3)> {
-    if let Some(fs) = faces.filter(|f| f.len() == 2) {
+/// Source/target centers and forward normals for the implicit guide curve.
+pub struct BridgeGuide {
+    pub cs: DVec3,
+    pub ct: DVec3,
+    pub ns: DVec3,
+    pub nt: DVec3,
+}
+
+fn selected_center(m: &PolyMesh, loops: &[u32], pos: &[usize]) -> DVec3 {
+    let mut set = HashSet::new();
+    let n = loops.len();
+    for &p in pos {
+        set.insert(loops[p]);
+        set.insert(loops[(p + 1) % n]);
+    }
+    if set.is_empty() {
+        loop_centroid(m, loops)
+    } else {
+        set.iter().fold(DVec3::ZERO, |acc, &v| acc + m.v[v as usize]) / set.len() as f64
+    }
+}
+
+/// Centers and forward normals of the chosen source/target loops.
+pub fn bridge_guide(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u32)]>) -> Option<BridgeGuide> {
+    let (cs, ct, ns_raw, nt_raw) = if let Some(fs) = faces.filter(|f| f.len() == 2) {
         let center = |fi: usize| {
             let f = &pm.f[fi];
             if f.is_empty() {
@@ -5061,29 +5083,26 @@ pub fn bridge_guide_points(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option
                 f.iter().fold(DVec3::ZERO, |acc, &v| acc + pm.v[v as usize]) / f.len() as f64
             }
         };
-        return Some((center(fs[0]), center(fs[1])));
-    }
-    let plan = bridge_edge_plan(pm, edges?).ok()?;
-    let selected_center = |loops: &[u32], pos: &[usize]| {
-        let mut set = HashSet::new();
-        let n = loops.len();
-        for &p in pos {
-            set.insert(loops[p]);
-            set.insert(loops[(p + 1) % n]);
-        }
-        if set.is_empty() {
-            loop_centroid(pm, loops)
-        } else {
-            set.iter().fold(DVec3::ZERO, |acc, &v| acc + pm.v[v as usize]) / set.len() as f64
-        }
+        (center(fs[0]), center(fs[1]), pm.face_normal(fs[0]), pm.face_normal(fs[1]))
+    } else {
+        let plan = bridge_edge_plan(pm, edges?).ok()?;
+        let cs = selected_center(pm, &plan.a, &plan.a_pos);
+        let ct = selected_center(pm, &plan.b, &plan.b_pos);
+        let ns = loop_area_vec(pm, &plan.a, loop_centroid(pm, &plan.a));
+        let nt = loop_area_vec(pm, &plan.b, loop_centroid(pm, &plan.b));
+        (cs, ct, ns, nt)
     };
-    Some((selected_center(&plan.a, &plan.a_pos), selected_center(&plan.b, &plan.b_pos)))
+    let chord = ct - cs;
+    let ns = loop_normal_from_vec(ns_raw, chord, DVec3::X);
+    let nt = loop_normal_from_vec(nt_raw, chord, ns);
+    Some(BridgeGuide { cs, ct, ns, nt })
 }
 
-/// Maya's implicit degree-5 Bezier guide curve for Smooth + Curve bridges.
-pub fn bridge_implicit_curve(cs: DVec3, ct: DVec3) -> Curve {
-    let cvs = [0.0, 0.25, 0.5, 0.5, 0.75, 1.0].iter().map(|&f| cs.lerp(ct, f)).collect();
-    Curve::new(cvs, 5, "open", "cv")
+/// Maya's implicit degree-5 Bezier guide curve for Smooth (+ Curve) bridges.
+/// The control polygon leaves each loop along its forward normal at quarter-chord steps.
+pub fn bridge_implicit_curve(cs: DVec3, ct: DVec3, ns: DVec3, nt: DVec3) -> Curve {
+    let c = bridge_controls(cs, ct, ns, nt);
+    Curve::new(c.to_vec(), 5, "open", "cv")
 }
 
 /// Round twist steps to the nearest loop step, resolving exact halves to even like Maya.
@@ -5132,15 +5151,55 @@ fn rotate_about_axis(v: DVec3, axis: DVec3, angle: f64) -> DVec3 {
     v * cos + axis.cross(v) * sin + axis * axis.dot(v) * (1.0 - cos)
 }
 
-/// Maya's implicit Smooth path: degree-5 Bezier along the chord with CVs at 0, .25, .5, .5, .75, 1.
-fn bridge_blend_s(u: f64) -> f64 {
+fn loop_normal_from_vec(n: DVec3, chord: DVec3, fallback: DVec3) -> DVec3 {
+    let mut n = n.normalize_or_zero();
+    if n.length_squared() < 0.5 {
+        n = fallback.normalize_or_zero();
+    }
+    if n.length_squared() < 0.5 {
+        n = DVec3::X;
+    }
+    if chord.length_squared() > 1e-12 {
+        if n.dot(chord) < 0.0 {
+            n = -n;
+        }
+    } else if n.dot(fallback) < 0.0 {
+        n = -n;
+    }
+    n
+}
+
+/// Frame with local +Z on the loop normal.
+fn frame_for_normal(n: DVec3) -> DQuat {
+    let n = n.normalize_or(DVec3::X);
+    let reference = if n.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
+    let u = reference.cross(n).normalize_or(DVec3::X);
+    let v = n.cross(u);
+    DQuat::from_mat3(&DMat3::from_cols(u, v, n))
+}
+
+fn bezier5(controls: &[DVec3; 6], u: f64) -> DVec3 {
     let v = 1.0 - u;
-    let b1 = 5.0 * u * v.powi(4);
-    let b2 = 10.0 * u * u * v.powi(3);
-    let b3 = 10.0 * u.powi(3) * v * v;
-    let b4 = 5.0 * u.powi(4) * v;
-    let b5 = u.powi(5);
-    0.25 * b1 + 0.5 * b2 + 0.5 * b3 + 0.75 * b4 + b5
+    let b = [v.powi(5), 5.0 * u * v.powi(4), 10.0 * u * u * v.powi(3), 10.0 * u.powi(3) * v * v, 5.0 * u.powi(4) * v, u.powi(5)];
+    controls.iter().zip(b).fold(DVec3::ZERO, |acc, (p, w)| acc + *p * w)
+}
+
+fn bezier5_derivative(controls: &[DVec3; 6], u: f64) -> DVec3 {
+    let v = 1.0 - u;
+    let d = [
+        controls[1] - controls[0],
+        controls[2] - controls[1],
+        controls[3] - controls[2],
+        controls[4] - controls[3],
+        controls[5] - controls[4],
+    ];
+    let b = [v.powi(4), 4.0 * u * v.powi(3), 6.0 * u * u * v * v, 4.0 * u.powi(3) * v, u.powi(4)];
+    d.iter().zip(b).fold(DVec3::ZERO, |acc, (p, w)| acc + *p * w) * 5.0
+}
+
+fn bridge_controls(cs: DVec3, ct: DVec3, n_start: DVec3, n_end: DVec3) -> [DVec3; 6] {
+    let d = cs.distance(ct);
+    [cs, cs + n_start * (d * 0.25), cs + n_start * (d * 0.5), ct - n_end * (d * 0.5), ct - n_end * (d * 0.25), ct]
 }
 
 fn bridge_ramp_value(keys: &[(f64, f64, u32)], t: f64) -> f64 {
@@ -5181,6 +5240,8 @@ fn bridge_ramp_value(keys: &[(f64, f64, u32)], t: f64) -> f64 {
     ks[ks.len() - 1].1
 }
 
+const BRIDGE_FRAME_SAMPLES: usize = 64;
+
 /// Shared path/shape description for one bridge (linear or smooth).
 struct BridgeGeom {
     cs: DVec3,
@@ -5189,73 +5250,162 @@ struct BridgeGeom {
     dir_s: f64,
     dir_t: f64,
     curve: Option<Curve>,
+    controls: Option<[DVec3; 6]>,
+    frames: Vec<DQuat>,
+    tangents: Vec<DVec3>,
+    q0: DQuat,
+    q1: DQuat,
 }
 
 impl BridgeGeom {
-    fn from_loops(m: &PolyMesh, a: &[u32], b: &[u32], opts: &BridgeOpts) -> Self {
-        let cs = loop_centroid(m, a);
-        let ct = loop_centroid(m, b);
+    fn new(cs: DVec3, ct: DVec3, ns_raw: DVec3, nt_raw: DVec3, opts: &BridgeOpts) -> Self {
+        let chord = ct - cs;
+        let ns = loop_normal_from_vec(ns_raw, chord, DVec3::X);
+        let nt = loop_normal_from_vec(nt_raw, chord, ns);
+        let axis = if chord.length_squared() > 1e-12 { chord.normalize() } else { ns };
         let custom = opts.direction == 1;
-        BridgeGeom {
+        let curve = (opts.curve_type == 2).then(|| opts.input_curve.clone()).flatten();
+        let controls = if opts.curve_type != 0 && curve.is_none() {
+            Some(bridge_controls(cs, ct, ns, nt))
+        } else {
+            None
+        };
+        let mut g = BridgeGeom {
             cs,
             ct,
-            axis: bridge_axis(m, a, cs, ct),
+            axis,
             dir_s: if custom && opts.source_direction == 1 { -1.0 } else { 1.0 },
             dir_t: if custom && opts.target_direction == 1 { -1.0 } else { 1.0 },
-            curve: (opts.curve_type == 2).then(|| opts.input_curve.clone()).flatten(),
+            curve,
+            controls,
+            frames: Vec::with_capacity(BRIDGE_FRAME_SAMPLES + 1),
+            tangents: Vec::with_capacity(BRIDGE_FRAME_SAMPLES + 1),
+            q0: DQuat::IDENTITY,
+            q1: DQuat::IDENTITY,
+        };
+        if opts.curve_type != 0 {
+            let mut q = frame_for_normal(ns);
+            let (_, mut prev) = g.center_tangent(0.0);
+            g.frames.push(q);
+            g.tangents.push(prev);
+            for k in 1..=BRIDGE_FRAME_SAMPLES {
+                let u = k as f64 / BRIDGE_FRAME_SAMPLES as f64;
+                let mut t = g.center_tangent(u).1;
+                if t.dot(prev) < -0.999999 {
+                    t = prev;
+                }
+                if prev.dot(t) < 1.0 - 1e-12 && prev.dot(t) > -0.999999 {
+                    q = DQuat::from_rotation_arc(prev, t) * q;
+                }
+                prev = t;
+                g.frames.push(q);
+                g.tangents.push(t);
+            }
+            if g.curve.is_some() {
+                let ft = frame_for_normal(nt);
+                let corr = ft * g.frames[BRIDGE_FRAME_SAMPLES].inverse();
+                for k in 0..=BRIDGE_FRAME_SAMPLES {
+                    let s = k as f64 / BRIDGE_FRAME_SAMPLES as f64;
+                    g.frames[k] = DQuat::IDENTITY.slerp(corr, s) * g.frames[k];
+                }
+            }
+            g.q0 = g.frames[0];
+            g.q1 = *g.frames.last().unwrap();
+        }
+        g
+    }
+
+    fn center_tangent(&self, u: f64) -> (DVec3, DVec3) {
+        let fallback = if self.axis.length_squared() > 0.5 { self.axis } else { DVec3::X };
+        if let Some(c) = &self.curve {
+            let (p, t) = c.point_tangent(u);
+            let t = if t.length_squared() > 0.5 { t.normalize() } else { fallback };
+            (p, t)
+        } else if let Some(c) = &self.controls {
+            let p = bezier5(c, u);
+            let d = bezier5_derivative(c, u);
+            let t = if d.length_squared() > 1e-18 { d.normalize() } else { fallback };
+            (p, t)
+        } else {
+            (self.cs.lerp(self.ct, u), fallback)
         }
     }
 
-    fn implicit_center(&self, u: f64, opts: &BridgeOpts) -> DVec3 {
-        let bent = opts.direction == 1 && (self.dir_s < 0.0 || self.dir_t < 0.0);
-        let s = if bent {
-            let u2 = u * u;
-            let h01 = 3.0 * u2 - 2.0 * u2 * u;
-            h01 + 1.4 * u * (1.0 - u) * ((1.0 - u) * self.dir_s - u * self.dir_t)
-        } else {
-            bridge_blend_s(u)
-        };
-        self.cs.lerp(self.ct, s)
+    fn frame_at(&self, u: f64) -> DQuat {
+        if self.frames.is_empty() {
+            return DQuat::IDENTITY;
+        }
+        if u <= 0.0 {
+            return self.q0;
+        }
+        if u >= 1.0 {
+            return self.q1;
+        }
+        let f = u * BRIDGE_FRAME_SAMPLES as f64;
+        let i = (f.round() as usize).min(BRIDGE_FRAME_SAMPLES);
+        let ui = i as f64 / BRIDGE_FRAME_SAMPLES as f64;
+        let q = self.frames[i];
+        if (u - ui).abs() < 1e-12 {
+            return q;
+        }
+        let ti = self.tangents[i];
+        let tu = self.center_tangent(u).1;
+        if ti.dot(tu) < -0.999999 {
+            return q;
+        }
+        DQuat::from_rotation_arc(ti, tu) * q
     }
 
     fn point(&self, s: DVec3, t: DVec3, u: f64, opts: &BridgeOpts) -> DVec3 {
         if opts.curve_type == 0 {
             return s.lerp(t, u);
         }
-        let u2 = u * u;
-        let h01 = 3.0 * u2 - 2.0 * u2 * u;
-        let half = opts.twist.to_radians() * 0.5;
-        let rs = rotate_about_axis(s - self.cs, self.axis, half);
-        let rt = rotate_about_axis(t - self.ct, self.axis, -half);
+        let bent = opts.direction == 1 && (self.dir_s < 0.0 || self.dir_t < 0.0);
         let scale = opts.taper.max(0.0) * bridge_ramp_value(&opts.taper_curve, u);
-        let offset = (rs * (1.0 - h01) + rt * h01) * scale;
-        if let Some(curve) = &self.curve {
-            let (center, tangent) = curve.point_tangent(u);
-            let off = if self.axis.length_squared() > 0.5 && tangent.length_squared() > 0.5 {
-                DQuat::from_rotation_arc(self.axis, tangent) * offset
-            } else {
-                offset
-            };
-            center + off
-        } else {
-            self.implicit_center(u, opts) + offset
+        let half = opts.twist.to_radians() * 0.5;
+        if bent {
+            let u2 = u * u;
+            let h01 = 3.0 * u2 - 2.0 * u2 * u;
+            let prof = h01 + 1.4 * u * (1.0 - u) * ((1.0 - u) * self.dir_s - u * self.dir_t);
+            let center = self.cs.lerp(self.ct, prof);
+            let rs = rotate_about_axis(s - self.cs, self.axis, half);
+            let rt = rotate_about_axis(t - self.ct, self.axis, -half);
+            return center + (rs * (1.0 - h01) + rt * h01) * scale;
         }
+        let (center, _) = self.center_tangent(u);
+        let q = self.frame_at(u);
+        let s_l = self.q0.inverse() * (s - self.cs);
+        let t_l = self.q1.inverse() * (t - self.ct);
+        let rot = |v: DVec3, a: f64| {
+            let (sa, ca) = a.sin_cos();
+            DVec3::new(v.x * ca - v.y * sa, v.x * sa + v.y * ca, v.z)
+        };
+        let local = rot(s_l, half).lerp(rot(t_l, -half), u) * scale;
+        center + q * local
     }
 }
 
-/// Reverse the target loop and pick the closest rotation, then apply startVert/twist/offset pairing.
+/// Pick the closest cyclic alignment of the two loops (either winding), then apply startVert/twist/offset.
 fn bridge_pair_loop(m: &PolyMesh, la: &[u32], lb: &[u32], opts: &BridgeOpts) -> (Vec<u32>, Vec<u32>) {
     let n = la.len();
-    let lb_rev: Vec<u32> = lb.iter().rev().copied().collect();
-    let mut best = (f64::INFINITY, 0usize);
-    for s in 0..n {
-        let d: f64 = (0..n).map(|i| m.v[la[i] as usize].distance(m.v[lb_rev[(i + s) % n] as usize])).sum();
-        if d < best.0 {
-            best = (d, s);
+    if n == 0 {
+        return (la.to_vec(), lb.to_vec());
+    }
+    let mut best = (f64::INFINITY, 0usize, false);
+    for rev in [false, true] {
+        let base: Vec<u32> = if rev { lb.iter().rev().copied().collect() } else { lb.to_vec() };
+        for s in 0..n {
+            let d: f64 = (0..n)
+                .map(|i| m.v[la[i] as usize].distance(m.v[base[(i + s) % n] as usize]))
+                .sum();
+            if d < best.0 {
+                best = (d, s, rev);
+            }
         }
     }
+    let base: Vec<u32> = if best.2 { lb.iter().rev().copied().collect() } else { lb.to_vec() };
     let mut a = la.to_vec();
-    let mut b: Vec<u32> = (0..n).map(|i| lb_rev[(i + best.1) % n]).collect();
+    let mut b: Vec<u32> = (0..n).map(|i| base[(i + best.1) % n]).collect();
     if opts.start_vert1 >= 0 && opts.start_vert2 >= 0 {
         let ia = a.iter().position(|&v| v as i32 == opts.start_vert1);
         let ib = b.iter().position(|&v| v as i32 == opts.start_vert2);
@@ -5292,7 +5442,11 @@ fn bridge_new_edges(m: &PolyMesh, old_edges: &HashSet<u64>) -> Vec<(u32, u32)> {
 fn bridge_loop_faces(m: &mut PolyMesh, a: &[u32], b: &[u32], opts: &BridgeOpts) {
     let n = a.len();
     let steps = opts.divisions as usize + 1;
-    let geom = BridgeGeom::from_loops(m, a, b, opts);
+    let cs = loop_centroid(m, a);
+    let ct = loop_centroid(m, b);
+    let ns = loop_area_vec(m, a, cs);
+    let nt = loop_area_vec(m, b, ct);
+    let geom = BridgeGeom::new(cs, ct, ns, nt, opts);
     let mut rows: Vec<Vec<u32>> = vec![a.to_vec()];
     for d in 1..steps {
         let u = d as f64 / steps as f64;
@@ -5358,6 +5512,10 @@ fn bridge_partial(m: &mut PolyMesh, plan: &BridgeEdgePlan, opts: &BridgeOpts) {
         return;
     }
     let old_edges: HashSet<u64> = m.topo().edges.iter().map(|&(x, y)| ekey(x, y)).collect();
+    let cs = selected_center(m, &plan.a, &plan.a_pos);
+    let ct = selected_center(m, &plan.b, &plan.b_pos);
+    let ns = loop_area_vec(m, &plan.a, loop_centroid(m, &plan.a));
+    let nt = loop_area_vec(m, &plan.b, loop_centroid(m, &plan.b));
     let mut b_pos = plan.b_pos.clone();
     let mlen = b_pos.len();
     if mlen > 1 {
@@ -5374,7 +5532,7 @@ fn bridge_partial(m: &mut PolyMesh, plan: &BridgeEdgePlan, opts: &BridgeOpts) {
             }
         }
     }
-    let geom = BridgeGeom::from_loops(m, &plan.a, &plan.b, opts);
+    let geom = BridgeGeom::new(cs, ct, ns, nt, opts);
     let steps = opts.divisions as usize + 1;
     let mut cache: HashMap<(u32, u32, usize), u32> = HashMap::new();
     for t in 0..plan.a_pos.len() {
