@@ -250,7 +250,7 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
             if let Some(f) = faces() {
                 mesh::op_delete_faces(pm, &f).into()
             } else if let Some(e) = edges() {
-                mesh::op_delete_edges(pm, &e).into()
+                mesh::op_delete_edges(pm, &e, bool_or(p, "cleanVertices", false)).into()
             } else {
                 mesh::op_delete_vertices(pm, &verts().unwrap_or_default()).into()
             }
@@ -382,7 +382,7 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
         "polyPoke" => mesh::op_poke(pm, &faces().unwrap_or_else(|| (0..pm.f.len()).collect())),
         "polyCloseBorder" => mesh::op_fill_hole(pm, edges().as_deref()).into(),
         "polyMirror" => mesh::op_mirror(pm, num_or(p, "axis", 0.0) as usize, num_or(p, "position", 0.0), bool_or(p, "merge", true), num_or(p, "threshold", 0.001)).into(),
-        "polyBridgeEdge" => mesh::op_bridge(pm, faces().as_deref(), edges().as_deref(), num_or(p, "divisions", 0.0) as u32).into(),
+        "polyBridgeEdge" => mesh::op_bridge(pm, faces().as_deref(), edges().as_deref(), num_or(p, "divisions", 1.0).max(0.0) as u32).into(),
         "polySoftEdge" => mesh::op_soft_edge(pm, num_or(p, "angle", 180.0), edges().as_deref()).into(),
         "polyProj" => {
             let mode = match p.get("mode") {

@@ -583,6 +583,7 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
         "hide" | "showHidden" => &[("all", 0), ("a|above", 0), ("b|below", 0)],
         "matchTransform" => &[("pos|position", 0), ("rot|rotation", 0), ("scl|scale", 0)],
         "polyChamferVtx" => &[("w|width", 1), ("ch|constructionHistory", 1)],
+        "polyDelEdge" => &[("cv|cleanVertices", 1), ("ch|constructionHistory", 1), ("n|name", 1)],
         "polyConnectComponents" | "polyCollapseEdge" | "polyCollapseFacet" | "polyCleanup" => &[("ch|constructionHistory", 1)],
         "polyToCurve" => &[("form", 1), ("degree", 1), ("n|name", 1)],
         "closeCurve" | "openCurve" => &[("ps|preserveShape", 1), ("ch|constructionHistory", 1), ("rpo|replaceOriginal", 1)],
@@ -1373,8 +1374,17 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
             }
             Ok(strs(out))
         }
-        "polyDelFacet" | "polyDelEdge" | "polyDelVertex" => {
-            delete_components(s, &a);
+        "polyDelFacet" => {
+            delete_components_for(s, &a, Some(CompMode::Face), false);
+            Ok(Val::None)
+        }
+        "polyDelEdge" => {
+            let clean = a.b(&["cv", "cleanVertices"], false);
+            delete_components_for(s, &a, Some(CompMode::Edge), clean);
+            Ok(Val::None)
+        }
+        "polyDelVertex" => {
+            delete_components_for(s, &a, Some(CompMode::Vertex), false);
             Ok(Val::None)
         }
         "polyUnite" => {
@@ -2034,9 +2044,36 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
             s.select(std::slice::from_ref(&h), SelMode::Replace);
             Ok(strs(vec![hist, s.name_of(&h)]))
         }
-        "polyBridgeEdge" => simple_edge_op(s, &a, "polyBridgeEdge", |a, p| {
-            p.insert("divisions".into(), json!(a.f(&["dv", "divisions"]).unwrap_or(0.0)));
-        }),
+        "polyBridgeEdge" => {
+            let targets = mesh_targets(s, &a);
+            if targets.len() > 1 {
+                return Err("Doesn't work with multiple objects selected.".into());
+            }
+            let mut out = vec![];
+            for id in targets {
+                let e = op_edges(s, &a, &id);
+                let faces = op_faces(s, &a, &id, false);
+                if e.is_empty() && faces.len() != 2 {
+                    continue;
+                }
+                let mut p = Params::new();
+                if !e.is_empty() {
+                    let mesh = s.node(&id).and_then(|n| n.mesh()).ok_or("Select a polygon mesh.")?;
+                    crate::mesh::validate_bridge_edges(&mesh.mesh, &e)?;
+                    p.insert("edges".into(), crate::params::edges_value(&e));
+                } else {
+                    p.insert("faces".into(), json!(faces));
+                }
+                p.insert("divisions".into(), json!(a.f(&["dv", "divisions"]).unwrap_or(1.0)));
+                let r = s.apply_op(&id, "polyBridgeEdge", p, history_on(&a));
+                apply_op_selection(s, &id, &r);
+                out.push(last_history_name(s, &id));
+            }
+            if out.is_empty() {
+                return Err("Select edges.".into());
+            }
+            Ok(strs(out))
+        }
         "polySoftEdge" => {
             let mut out = vec![];
             for id in mesh_targets(s, &a) {
@@ -2635,15 +2672,24 @@ fn simple_edge_op(s: &mut Scene, a: &Args, ty: &str, f: impl Fn(&Args, &mut Para
 }
 
 fn delete_components(s: &mut Scene, a: &Args) {
+    delete_components_for(s, a, None, false);
+}
+
+/// Delete polygon components. `only` restricts the component kind for `polyDel*` commands;
+/// `clean_edges` enables `polyDelEdge -cv` winged-vertex cleanup.
+fn delete_components_for(s: &mut Scene, a: &Args, only: Option<CompMode>, clean_edges: bool) {
     for id in mesh_targets(s, a) {
-        let f = op_faces(s, a, &id, false);
-        let e = op_edges(s, a, &id);
-        let v = if f.is_empty() && e.is_empty() { s.comp_sel(&id).v.iter().copied().collect::<Vec<_>>() } else { vec![] };
+        let f = if only.is_none() || only == Some(CompMode::Face) { op_faces(s, a, &id, false) } else { vec![] };
+        let e = if only.is_none() || only == Some(CompMode::Edge) { op_edges(s, a, &id) } else { vec![] };
+        let v = if only == Some(CompMode::Vertex) || (only.is_none() && f.is_empty() && e.is_empty()) { op_verts(s, a, &id) } else { vec![] };
         let mut p = Params::new();
         if !f.is_empty() {
             p.insert("faces".into(), json!(f));
         } else if !e.is_empty() {
             p.insert("edges".into(), crate::params::edges_value(&e));
+            if clean_edges {
+                p.insert("cleanVertices".into(), json!(true));
+            }
         } else if !v.is_empty() {
             p.insert("verts".into(), json!(v));
         } else {
@@ -3560,5 +3606,89 @@ mod b20_tests {
         assert_eq!(mel(&mut s, "connectionInfo -sfd b.ty;").unwrap().str(), "a.translateX");
         assert_eq!(mel(&mut s, "connectionInfo -is a.tx;").unwrap().str(), "1");
         assert!(mel(&mut s, "python \"print 1\";").is_err());
+    }
+}
+
+#[cfg(test)]
+mod issue92_tests {
+    use super::*;
+    use crate::mel::Interp;
+
+    fn mel(s: &mut Scene, src: &str) -> Result<Val, String> {
+        Interp::new().run(s, &mut NoHost, src)
+    }
+
+    fn counts(s: &Scene, id: &str) -> (usize, usize, usize) {
+        let m = &s.node(id).unwrap().mesh().unwrap().mesh;
+        (m.v.len(), m.topo().edges.len(), m.f.len())
+    }
+
+    #[test]
+    fn poly_bridge_edge_bridges_border_loops_and_validates_interior_edges() {
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube -n c; select -r c.e[0] c.e[1];").unwrap();
+        let err = mel(&mut s, "polyBridgeEdge;").unwrap_err();
+        assert!(err.contains("requires equal number of border edges"), "{err}");
+        let id = s.find("c").unwrap();
+        assert!(
+            s.history_metas(&id).iter().all(|h| h.ty != "polyBridgeEdge"),
+            "a rejected bridge must not leave a history node"
+        );
+        assert_eq!(counts(&s, &id), (8, 12, 6));
+
+        let mut s = Scene::new();
+        mel(
+            &mut s,
+            "polyPlane -n a -sx 1 -sy 1 -w 2 -h 2; polyPlane -n b -sx 1 -sy 1 -w 2 -h 2; move -r 4 0 0 b; polyUnite -n mesh a b; select -r mesh.e[*]; polyBridgeEdge -dv 0;",
+        )
+        .unwrap();
+        let id = s.find("mesh").unwrap();
+        assert_eq!(counts(&s, &id), (8, 12, 6), "two full loops bridge with four quads");
+        let h = s.history_metas(&id).into_iter().find(|h| h.ty == "polyBridgeEdge").expect("polyBridgeEdge history");
+        assert_eq!(h.name, "polyBridgeEdge1");
+        let idx = s.history_metas(&id).iter().position(|m| m.id == h.id).unwrap();
+        s.set_history_param(&id, idx, "divisions", json!(1));
+        assert_eq!(counts(&s, &id), (12, 20, 10), "divisions=1 inserts one intermediate ring");
+
+        // two partial chains: 2 edges from each loop, bridged with 2 quads sharing a connector
+        let mut s = Scene::new();
+        mel(
+            &mut s,
+            "polyPlane -n a -sx 1 -sy 1 -w 2 -h 2; polyPlane -n b -sx 1 -sy 1 -w 2 -h 2; move -r 4 0 0 b; polyUnite -n mesh a b; select -r mesh.e[0:1] mesh.e[4:5]; polyBridgeEdge;",
+        )
+        .unwrap();
+        let id = s.find("mesh").unwrap();
+        assert_eq!(counts(&s, &id), (11, 16, 6), "two partial chains with default divisions=1 (matches Maya)");
+    }
+
+    #[test]
+    fn delete_edge_vertex_and_vertex_match_maya() {
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube -n c; select -r c.e[0]; polyDelEdge;").unwrap();
+        let id = s.find("c").unwrap();
+        assert_eq!(counts(&s, &id), (8, 11, 5));
+        mel(&mut s, "select -r c.e[1]; polyDelEdge -cv true;").unwrap();
+        // deleting another edge and cleaning winged vertices removes the edge endpoints
+        assert!(counts(&s, &id).0 < 8, "cleanVertices removes winged vertices: {:?}", counts(&s, &id));
+
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube -n c; select -r c.e[0]; polyDelEdge -cv true;").unwrap();
+        let id = s.find("c").unwrap();
+        assert_eq!(counts(&s, &id), (6, 9, 5));
+
+        let mut s = Scene::new();
+        mel(&mut s, "polyPlane -n p -sx 1 -sy 1; select -r p.vtx[0]; polyDelVertex;").unwrap();
+        let id = s.find("p").unwrap();
+        assert_eq!(counts(&s, &id), (3, 3, 1), "winged plane corner becomes a triangle");
+
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube -n c; select -r c.vtx[0]; polyDelVertex;").unwrap();
+        let id = s.find("c").unwrap();
+        assert_eq!(counts(&s, &id), (8, 12, 6), "non-winged cube corner is left alone");
+
+        let mut s = Scene::new();
+        mel(&mut s, "polyPlane -n p -sx 2 -sy 2; select -r p.vtx[4]; polyDelVertex;").unwrap();
+        let id = s.find("p").unwrap();
+        assert_eq!(counts(&s, &id), (9, 12, 4), "interior vertex is not winged");
     }
 }

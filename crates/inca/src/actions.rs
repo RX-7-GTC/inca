@@ -601,7 +601,12 @@ pub fn mel_for(app: &IncaApp, id: &str) -> Option<String> {
             "softHardAngle" => "polySoftEdge -a 30;".into(),
             "merge" => format!("polyMergeVertex -d {};", f(opt("merge", "threshold"))),
             "poke" => "polyPoke;".into(),
-            "deleteEdgeVertex" => "delete;".into(),
+            "deleteEdgeVertex" => match app.s.comp_mode {
+                Some(inca_core::scene::CompMode::Vertex) => "polyDelVertex;".into(),
+                Some(inca_core::scene::CompMode::Face) => "polyDelFacet;".into(),
+                Some(inca_core::scene::CompMode::Edge) => "polyDelEdge -cv true;".into(),
+                None => "delete;".into(),
+            },
             "extract" => "polyChipOff -dup 0;".into(),
             "duplicateFaces" => "polyChipOff -dup 1;".into(),
             "reverseNormals" => "polyNormal;".into(),
@@ -1728,5 +1733,20 @@ mod tests {
             assert_eq!(app.s.scene_hash(), hashes[i + 1], "after redoing `{op}`");
         }
         assert_eq!(app.s.redo_stack.len(), 0);
+    }
+
+    #[test]
+    fn issue92_bridge_and_delete_edge_vertex_commands() {
+        let mut h = app();
+        let app = h.state_mut();
+        setup(app, Sc::Edge);
+        assert_eq!(mel_for(app, "bridge").as_deref(), Some("polyBridgeEdge -dv 1;"));
+        assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("polyDelEdge -cv true;"));
+        setup(app, Sc::Vertex);
+        assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("polyDelVertex;"));
+        setup(app, Sc::Face);
+        assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("polyDelFacet;"));
+        setup(app, Sc::Object);
+        assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("delete;"));
     }
 }

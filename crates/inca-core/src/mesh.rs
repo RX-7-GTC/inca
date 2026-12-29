@@ -4527,15 +4527,58 @@ pub fn op_delete_faces(pm: &PolyMesh, faces: &[usize]) -> PolyMesh {
     m
 }
 
-pub fn op_delete_vertices(pm: &PolyMesh, verts: &[u32]) -> PolyMesh {
-    let del: HashSet<u32> = verts.iter().copied().collect();
-    let faces: Vec<usize> = (0..pm.f.len()).filter(|&i| pm.f[i].iter().any(|v| del.contains(v))).collect();
-    op_delete_faces(pm, &faces)
+/// Drop vertices from every face, keeping each face's per-corner UVs in step.
+fn drop_face_verts(m: &mut PolyMesh, drop: &HashSet<u32>) {
+    for fi in 0..m.f.len() {
+        if !m.f[fi].iter().any(|v| drop.contains(v)) {
+            continue;
+        }
+        let old_f = std::mem::take(&mut m.f[fi]);
+        let old_uv = m.uv.as_mut().and_then(|u| u[fi].take());
+        let mut nf = Vec::with_capacity(old_f.len());
+        let mut nuv = old_uv.as_ref().map(|_| Vec::with_capacity(old_f.len()));
+        for (k, &v) in old_f.iter().enumerate() {
+            if drop.contains(&v) {
+                continue;
+            }
+            nf.push(v);
+            if let (Some(uv), Some(nuv)) = (old_uv.as_ref(), nuv.as_mut()) {
+                if let Some(p) = uv.get(k) {
+                    nuv.push(*p);
+                }
+            }
+        }
+        m.f[fi] = nf;
+        if let (Some(u), Some(nuv)) = (m.uv.as_mut(), nuv) {
+            u[fi] = Some(nuv);
+        }
+    }
 }
 
-/// Delete edges by merging the faces on either side.
-pub fn op_delete_edges(pm: &PolyMesh, edges: &[(u32, u32)]) -> PolyMesh {
+/// Maya `polyDelVertex`: delete winged vertices (connected to exactly two edges), joining the
+/// two edges; other vertices are left alone.
+pub fn op_delete_vertices(pm: &PolyMesh, verts: &[u32]) -> PolyMesh {
     let mut m = pm.clone();
+    let topo = m.topo();
+    let winged: HashSet<u32> = verts
+        .iter()
+        .copied()
+        .filter(|&v| topo.vert_edges.get(v as usize).is_some_and(|e| e.len() == 2))
+        .collect();
+    if winged.is_empty() {
+        return m;
+    }
+    drop_face_verts(&mut m, &winged);
+    m.clean_faces();
+    m.compact();
+    m
+}
+
+/// Delete edges by merging the faces on either side. `clean_vertices` removes the winged
+/// vertices left behind (`polyDelEdge -cv true`).
+pub fn op_delete_edges(pm: &PolyMesh, edges: &[(u32, u32)], clean_vertices: bool) -> PolyMesh {
+    let mut m = pm.clone();
+    let mut touched: HashSet<u32> = HashSet::new();
     for &(a, b) in edges {
         let topo = m.topo();
         let Some(e) = topo.edge(a, b) else { continue };
@@ -4571,9 +4614,21 @@ pub fn op_delete_edges(pm: &PolyMesh, edges: &[(u32, u32)]) -> PolyMesh {
         }
         let keep: Vec<bool> = (0..m.f.len()).map(|i| i != f2).collect();
         m.retain_faces(&keep);
+        touched.insert(a);
+        touched.insert(b);
     }
     m.clean_faces();
-    // remove 2-valent verts left on straight lines
+    if clean_vertices && !touched.is_empty() {
+        let topo = m.topo();
+        let winged: HashSet<u32> = touched
+            .into_iter()
+            .filter(|&v| topo.vert_edges.get(v as usize).is_some_and(|e| e.len() == 2))
+            .collect();
+        if !winged.is_empty() {
+            drop_face_verts(&mut m, &winged);
+            m.clean_faces();
+        }
+    }
     m.compact();
     m
 }
@@ -4885,33 +4940,117 @@ pub fn op_mirror(pm: &PolyMesh, axis: usize, position: f64, merge: bool, thresho
     m
 }
 
-/// Bridge two border edge loops (or two faces) with quads.
-pub fn op_bridge(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u32)]>, divisions: u32) -> PolyMesh {
-    let mut m = pm.clone();
-    let (la, lb): (Vec<u32>, Vec<u32>) = if let Some(fs) = faces.filter(|f| f.len() == 2) {
-        let a = pm.f[fs[0]].clone();
-        let b = pm.f[fs[1]].clone();
-        m = op_delete_faces_keep_verts(&m, fs);
-        (a, b)
-    } else if let Some(es) = edges {
-        let set: HashSet<(u32, u32)> = es.iter().map(|&(a, b)| epair(a, b)).collect();
-        let loops: Vec<Vec<u32>> = pm
-            .boundary_loops()
-            .into_iter()
-            .filter(|l| {
-                let n = l.len();
-                (0..n).any(|i| set.contains(&epair(l[i], l[(i + 1) % n])))
-            })
-            .collect();
-        if loops.len() != 2 {
-            return m;
+const BRIDGE_EDGE_ERR: &str = "Invalid selection : polyBridgeEdge requires equal number of border edges to be selected for source and target selection.";
+
+struct BridgeEdgePlan {
+    a: Vec<u32>,
+    a_pos: Vec<usize>,
+    b: Vec<u32>,
+    b_pos: Vec<usize>,
+}
+
+/// Start a partial selected chain at the gap so cyclic loop indices follow the chain order.
+fn order_loop_positions(loop_len: usize, mut pos: Vec<usize>) -> Vec<usize> {
+    pos.sort_unstable();
+    pos.dedup();
+    let k = pos.len();
+    if k == 0 || k == loop_len {
+        return pos;
+    }
+    let (mut best_gap, mut start) = (0, 0);
+    for i in 0..k {
+        let cur = pos[i];
+        let next = pos[(i + 1) % k];
+        let gap = if next > cur { next - cur } else { loop_len - cur + next };
+        if gap > best_gap {
+            best_gap = gap;
+            start = (i + 1) % k;
         }
-        (loops[0].clone(), loops[1].clone())
-    } else {
-        return m;
-    };
+    }
+    (0..k).map(|j| pos[(start + j) % k]).collect()
+}
+
+fn bridge_edge_plan(pm: &PolyMesh, edges: &[(u32, u32)]) -> Result<BridgeEdgePlan, String> {
+    if edges.is_empty() {
+        return Err(BRIDGE_EDGE_ERR.into());
+    }
+    let topo = pm.topo();
+    let sel: HashSet<(u32, u32)> = edges.iter().map(|&(a, b)| epair(a, b)).collect();
+    for &(a, b) in &sel {
+        let Some(e) = topo.edge(a, b) else { return Err(BRIDGE_EDGE_ERR.into()) };
+        if topo.edge_faces[e].len() != 1 {
+            return Err(BRIDGE_EDGE_ERR.into());
+        }
+    }
+    let loops = pm.boundary_loops();
+    let mut hits: Vec<(&Vec<u32>, Vec<usize>)> = loops
+        .iter()
+        .filter_map(|l| {
+            let n = l.len();
+            let p: Vec<usize> = (0..n).filter(|&i| sel.contains(&epair(l[i], l[(i + 1) % n]))).collect();
+            (!p.is_empty()).then_some((l, p))
+        })
+        .collect();
+    if hits.len() != 2 || hits[0].1.len() != hits[1].1.len() {
+        return Err(BRIDGE_EDGE_ERR.into());
+    }
+    let (a, a_raw) = hits.remove(0);
+    let (b, b_raw) = hits.remove(0);
+    let a_pos = order_loop_positions(a.len(), a_raw);
+    let mut b_pos = order_loop_positions(b.len(), b_raw);
+    // Pair the target loop in reverse order so adjacent bridges share their connector edges.
+    b_pos.reverse();
+    Ok(BridgeEdgePlan { a: a.clone(), a_pos, b: b.clone(), b_pos })
+}
+
+/// Check a `polyBridgeEdge` edge selection without changing the mesh.
+pub fn validate_bridge_edges(pm: &PolyMesh, edges: &[(u32, u32)]) -> Result<(), String> {
+    bridge_edge_plan(pm, edges).map(|_| ())
+}
+
+fn bridge_layer_vert(m: &mut PolyMesh, cache: &mut HashMap<(u32, u32, usize), u32>, a: u32, b: u32, layer: usize, steps: usize) -> u32 {
+    if layer == 0 {
+        return a;
+    }
+    if layer == steps {
+        return b;
+    }
+    if let Some(&v) = cache.get(&(a, b, layer)) {
+        return v;
+    }
+    let p = m.v[a as usize].lerp(m.v[b as usize], layer as f64 / steps as f64);
+    m.v.push(p);
+    let v = (m.v.len() - 1) as u32;
+    cache.insert((a, b, layer), v);
+    v
+}
+
+/// Bridge two partial chains of selected border edges with quads.
+fn bridge_partial(m: &mut PolyMesh, plan: &BridgeEdgePlan, divisions: u32) {
+    let (na, nb) = (plan.a.len(), plan.b.len());
+    if na == 0 || nb == 0 || plan.a_pos.len() != plan.b_pos.len() {
+        return;
+    }
+    let steps = divisions as usize + 1;
+    let mut cache: HashMap<(u32, u32, usize), u32> = HashMap::new();
+    for t in 0..plan.a_pos.len() {
+        let pa = plan.a_pos[t];
+        let pb = plan.b_pos[t];
+        let (a0, a1) = (plan.a[pa], plan.a[(pa + 1) % na]);
+        let (b0, b1) = (plan.b[(pb + 1) % nb], plan.b[pb]);
+        for l in 0..steps {
+            let v0l = bridge_layer_vert(m, &mut cache, a0, b0, l, steps);
+            let v1l = bridge_layer_vert(m, &mut cache, a1, b1, l, steps);
+            let v0n = bridge_layer_vert(m, &mut cache, a0, b0, l + 1, steps);
+            let v1n = bridge_layer_vert(m, &mut cache, a1, b1, l + 1, steps);
+            m.add_face(vec![v1l, v0l, v0n, v1n], None, None);
+        }
+    }
+}
+
+fn bridge_loops(m: &mut PolyMesh, la: &[u32], lb: &[u32], divisions: u32) {
     if la.len() != lb.len() || la.is_empty() {
-        return m;
+        return;
     }
     let n = la.len();
     // align: the loops face each other, so walk b reversed; pick the rotation with the shortest total distance
@@ -4925,7 +5064,7 @@ pub fn op_bridge(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u
     }
     let lb2: Vec<u32> = (0..n).map(|i| lb_rev[(i + best.1) % n]).collect();
     let steps = divisions + 1;
-    let mut rows: Vec<Vec<u32>> = vec![la.clone()];
+    let mut rows: Vec<Vec<u32>> = vec![la.to_vec()];
     for d in 1..steps {
         let t = d as f64 / steps as f64;
         let row: Vec<u32> = (0..n)
@@ -4943,6 +5082,25 @@ pub fn op_bridge(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u
             // la is in face winding of the removed/boundary side: side faces go b->a
             m.add_face(vec![rows[r][j], rows[r][i], rows[r + 1][i], rows[r + 1][j]], None, None);
         }
+    }
+}
+
+/// Bridge two border edge chains (or two faces) with quads.
+pub fn op_bridge(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u32)]>, divisions: u32) -> PolyMesh {
+    let mut m = pm.clone();
+    if let Some(fs) = faces.filter(|f| f.len() == 2) {
+        let a = pm.f[fs[0]].clone();
+        let b = pm.f[fs[1]].clone();
+        m = op_delete_faces_keep_verts(&m, fs);
+        bridge_loops(&mut m, &a, &b, divisions);
+        return m;
+    }
+    let Some(es) = edges else { return m };
+    let Ok(plan) = bridge_edge_plan(pm, es) else { return m };
+    if plan.a_pos.len() == plan.a.len() && plan.b_pos.len() == plan.b.len() {
+        bridge_loops(&mut m, &plan.a, &plan.b, divisions);
+    } else {
+        bridge_partial(&mut m, &plan, divisions);
     }
     m
 }
@@ -5895,8 +6053,92 @@ mod tests {
         assert_eq!(p.f.len(), 2);
         let topo = p.topo();
         let inner = topo.edges.iter().enumerate().find(|(e, _)| topo.edge_faces[*e].len() == 2).unwrap().1;
-        let r = op_delete_edges(&p, &[*inner]);
+        let r = op_delete_edges(&p, &[*inner], false);
         assert_eq!(r.f.len(), 1);
+    }
+
+    fn two_quads() -> PolyMesh {
+        let mut p = primitives::generate("polyPlane", &serde_json::from_str::<serde_json::Map<_, _>>(r#"{"subdivisionsWidth":1,"subdivisionsHeight":1}"#).unwrap()).unwrap();
+        let mut q = primitives::generate("polyPlane", &serde_json::from_str::<serde_json::Map<_, _>>(r#"{"subdivisionsWidth":1,"subdivisionsHeight":1}"#).unwrap()).unwrap();
+        let base = p.v.len() as u32;
+        for v in q.v.drain(..) {
+            p.v.push(DVec3::new(v.x + 4.0, v.y, v.z));
+        }
+        for f in q.f.drain(..) {
+            p.f.push(f.into_iter().map(|i| i + base).collect());
+        }
+        p
+    }
+
+    #[test]
+    fn bridge_edges_all_and_partial_chains() {
+        let p = two_quads();
+        let topo = p.topo();
+        let border: Vec<(u32, u32)> = topo.edges.iter().enumerate().filter(|(e, _)| topo.edge_faces[*e].len() == 1).map(|(_, &e)| e).collect();
+        assert_eq!(border.len(), 8);
+        // all border edges: two full loops, 4 bridge quads
+        let r = op_bridge(&p, None, Some(&border), 0);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (8, 12, 6));
+        // two chains of contiguous edges on opposite loops: 2 quads sharing a connector
+        let left_loop = p.boundary_loops().into_iter().find(|l| l.iter().all(|&v| p.v[v as usize].x < 2.0)).unwrap();
+        let right_loop = p.boundary_loops().into_iter().find(|l| l.iter().all(|&v| p.v[v as usize].x > 2.0)).unwrap();
+        let chain = |l: &[u32]| -> Vec<(u32, u32)> { (0..2).map(|i| (l[i], l[(i + 1) % l.len()])).collect() };
+        let mut sel = chain(&left_loop);
+        sel.extend(chain(&right_loop));
+        let r = op_bridge(&p, None, Some(&sel), 0);
+        assert_eq!(r.f.len(), 4, "two partial chains bridge with two quads");
+        assert_eq!(r.v.len(), 8);
+        assert_eq!(r.topo().edges.len(), 11, "adjacent bridge quads share the connector edge");
+        // one edge from each loop: one quad using the existing four vertices
+        let pair = [(left_loop[0], left_loop[1]), (right_loop[3], right_loop[0])];
+        let r = op_bridge(&p, None, Some(&pair), 0);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (8, 10, 3));
+        // one intermediate row, like Maya's default polyBridgeEdge
+        let r = op_bridge(&p, None, Some(&pair), 1);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (10, 13, 4));
+        // invalid selections: interior edges, one loop only, unequal counts
+        let cube = primitives::cube(1.0, 1.0, 1.0, 1, 1, 1);
+        let ct = cube.topo();
+        assert!(validate_bridge_edges(&cube, &[ct.edges[0]]).is_err());
+        assert!(validate_bridge_edges(&p, &chain(&left_loop)).is_err());
+        assert!(validate_bridge_edges(&p, &[(left_loop[0], left_loop[1])]).is_err());
+    }
+
+    #[test]
+    fn delete_edge_cleans_winged_vertices_only_when_requested() {
+        let cube = primitives::cube(1.0, 1.0, 1.0, 1, 1, 1);
+        let topo = cube.topo();
+        let e = topo.edges[0];
+        let r = op_delete_edges(&cube, &[e], false);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (8, 11, 5));
+        let r = op_delete_edges(&cube, &[e], true);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (6, 9, 5));
+        // border edges are never deleted by polyDelEdge
+        let plane = primitives::plane(1.0, 1.0, 1, 1);
+        let topo = plane.topo();
+        let border = topo.edges[0];
+        let r = op_delete_edges(&plane, &[border], true);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (4, 4, 1));
+    }
+
+    #[test]
+    fn delete_vertex_only_removes_winged_vertices() {
+        // quad corner is winged: the quad becomes a triangle
+        let quad = primitives::plane(1.0, 1.0, 1, 1);
+        let r = op_delete_vertices(&quad, &[0]);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (3, 3, 1));
+        // cube corners have three edges: polyDelVertex leaves them alone
+        let cube = primitives::cube(1.0, 1.0, 1.0, 1, 1, 1);
+        let r = op_delete_vertices(&cube, &[0]);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (8, 12, 6));
+        // interior grid vertex has four edges: unchanged; corner is winged
+        let grid = primitives::plane(1.0, 1.0, 2, 2);
+        let center = (0..grid.v.len()).find(|&i| grid.v[i].length() < 1e-9).unwrap() as u32;
+        let r = op_delete_vertices(&grid, &[center]);
+        assert_eq!(r.v.len(), 9);
+        let corner = (0..grid.v.len()).find(|&i| grid.v[i].x < -0.49 && grid.v[i].z < -0.49).unwrap() as u32;
+        let r = op_delete_vertices(&grid, &[corner]);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (8, 11, 4));
     }
 }
 
