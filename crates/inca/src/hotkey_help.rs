@@ -117,7 +117,7 @@ pub fn describe(id: &str) -> Option<&'static str> {
         "addDivisions" => "Splits selected faces into more faces.",
         "extrude" => "Pushes selected faces, edges, or vertices out to create geometry.",
         "bevel" => "Chamfers or rounds selected edges or faces.",
-        "bridge" => "Connects two selected borders or faces with a bridge.",
+        "bridge" => "Connects two selected borders or faces with a bridge, or fills a single selected border loop.",
         "insertEdgeLoop" => "Inserts an edge loop on the selected edge ring.",
         "cleanup" => "Removes tiny faces, holes, and other mesh problems.",
         "collapse" => "Collapses selected edges or vertices to a single point.",

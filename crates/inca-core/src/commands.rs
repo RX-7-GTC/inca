@@ -1353,7 +1353,23 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
         }),
         "polyNormal" => simple_face_op(s, &a, "polyNormal", true),
         "polyPoke" => simple_face_op(s, &a, "polyPoke", true),
-        "polyCloseBorder" => simple_obj_op(s, &a, "polyCloseBorder", |_, _| {}),
+        "polyCloseBorder" => {
+            let mut out = vec![];
+            for id in mesh_targets(s, &a) {
+                let mut p = Params::new();
+                let e = op_edges(s, &a, &id);
+                if !e.is_empty() {
+                    p.insert("edges".into(), crate::params::edges_value(&e));
+                }
+                s.apply_op(&id, "polyCloseBorder", p, history_on(&a));
+                s.comp.remove(&id);
+                out.push(last_history_name(s, &id));
+            }
+            if out.is_empty() {
+                return Err("Select a polygon object.".into());
+            }
+            Ok(strs(out))
+        }
         "polyMirrorFace" => simple_obj_op(s, &a, "polyMirror", |a, p| {
             p.insert("axis".into(), json!(a.f(&["ma", "mirrorAxis", "axis"]).unwrap_or(0.0)));
             p.insert("position".into(), json!(a.f(&["p", "pivot"]).unwrap_or(0.0)));
@@ -3732,6 +3748,33 @@ mod issue92_tests {
         let world = bridge_world(true);
         assert_eq!(local.len(), world.len());
         assert!(local.iter().zip(&world).any(|(a, b)| a.distance(*b) > 1e-3), "worldSpace bridges in world coordinates on non-uniformly scaled objects");
+    }
+
+    #[test]
+    fn poly_close_border_fills_only_the_selected_hole_loop() {
+        let mut s = Scene::new();
+        mel(
+            &mut s,
+            "polyPlane -n a -sx 1 -sy 1 -w 2 -h 2; polyPlane -n b -sx 1 -sy 1 -w 2 -h 2; move -r 4 0 0 b; polyUnite -n mesh a b;",
+        )
+        .unwrap();
+        let id = s.find("mesh").unwrap();
+        let mesh = s.node(&id).unwrap().mesh().unwrap().mesh.clone();
+        let loops = mesh.boundary_loops();
+        assert_eq!(loops.len(), 2);
+        let n = loops[0].len();
+        let edges: Vec<(u32, u32)> = (0..n).map(|i| crate::mesh::epair(loops[0][i], loops[0][(i + 1) % n])).collect();
+        s.set_comp_mode(Some(CompMode::Edge));
+        s.comp.entry(id.clone()).or_default().e = edges.into_iter().collect();
+        s.select(std::slice::from_ref(&id), SelMode::Replace);
+        s.set_hilite(std::slice::from_ref(&id));
+        mel(&mut s, "polyCloseBorder;").unwrap();
+        let out = &s.node(&id).unwrap().mesh().unwrap().mesh;
+        assert_eq!(out.f.len(), 3, "only the loop touched by the selected edges is filled");
+        assert_eq!(out.boundary_loops().len(), 1, "the other hole stays open");
+        assert!(s.history_metas(&id).iter().any(|h| h.ty == "polyCloseBorder"));
+        let idx = s.history_metas(&id).len() - 1;
+        assert!(s.history_node(&id, idx).unwrap().params.get("edges").is_some());
     }
 
     #[test]
