@@ -7,6 +7,7 @@
 use crate::math::{Aabb, DMat3, DMat4, DQuat, DVec2, DVec3, Ray};
 use serde::{Deserialize, Serialize};
 use crate::bevel_uv_template::{BOUNDARY, CHART, PATCH, STRIP, TEMPLATE};
+use crate::curves::Curve;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Numeric edge key as used by the JS app (a * 2^21 + b with a < b).
@@ -4957,6 +4958,9 @@ pub struct BridgeOpts {
     pub source_direction: u32,
     pub target_direction: u32,
     pub reverse: bool,
+    pub input_curve: Option<Curve>,
+    /// Taper ramp keys `(position 0..1, scale, interp)`; empty means constant 1.
+    pub taper_curve: Vec<(f64, f64, u32)>,
 }
 
 impl Default for BridgeOpts {
@@ -4974,6 +4978,8 @@ impl Default for BridgeOpts {
             source_direction: 0,
             target_direction: 0,
             reverse: false,
+            input_curve: None,
+            taper_curve: vec![],
         }
     }
 }
@@ -5044,6 +5050,42 @@ pub fn validate_bridge_edges(pm: &PolyMesh, edges: &[(u32, u32)]) -> Result<(), 
     bridge_edge_plan(pm, edges).map(|_| ())
 }
 
+/// Source/target centers for the implicit Smooth + Curve guide curve.
+pub fn bridge_guide_points(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u32)]>) -> Option<(DVec3, DVec3)> {
+    if let Some(fs) = faces.filter(|f| f.len() == 2) {
+        let center = |fi: usize| {
+            let f = &pm.f[fi];
+            if f.is_empty() {
+                DVec3::ZERO
+            } else {
+                f.iter().fold(DVec3::ZERO, |acc, &v| acc + pm.v[v as usize]) / f.len() as f64
+            }
+        };
+        return Some((center(fs[0]), center(fs[1])));
+    }
+    let plan = bridge_edge_plan(pm, edges?).ok()?;
+    let selected_center = |loops: &[u32], pos: &[usize]| {
+        let mut set = HashSet::new();
+        let n = loops.len();
+        for &p in pos {
+            set.insert(loops[p]);
+            set.insert(loops[(p + 1) % n]);
+        }
+        if set.is_empty() {
+            loop_centroid(pm, loops)
+        } else {
+            set.iter().fold(DVec3::ZERO, |acc, &v| acc + pm.v[v as usize]) / set.len() as f64
+        }
+    };
+    Some((selected_center(&plan.a, &plan.a_pos), selected_center(&plan.b, &plan.b_pos)))
+}
+
+/// Maya's implicit degree-5 Bezier guide curve for Smooth + Curve bridges.
+pub fn bridge_implicit_curve(cs: DVec3, ct: DVec3) -> Curve {
+    let cvs = [0.0, 0.25, 0.5, 0.5, 0.75, 1.0].iter().map(|&f| cs.lerp(ct, f)).collect();
+    Curve::new(cvs, 5, "open", "cv")
+}
+
 /// Round twist steps to the nearest loop step, resolving exact halves to even like Maya.
 fn bridge_round_steps(x: f64) -> i32 {
     let r = x.round();
@@ -5090,6 +5132,55 @@ fn rotate_about_axis(v: DVec3, axis: DVec3, angle: f64) -> DVec3 {
     v * cos + axis.cross(v) * sin + axis * axis.dot(v) * (1.0 - cos)
 }
 
+/// Maya's implicit Smooth path: degree-5 Bezier along the chord with CVs at 0, .25, .5, .5, .75, 1.
+fn bridge_blend_s(u: f64) -> f64 {
+    let v = 1.0 - u;
+    let b1 = 5.0 * u * v.powi(4);
+    let b2 = 10.0 * u * u * v.powi(3);
+    let b3 = 10.0 * u.powi(3) * v * v;
+    let b4 = 5.0 * u.powi(4) * v;
+    let b5 = u.powi(5);
+    0.25 * b1 + 0.5 * b2 + 0.5 * b3 + 0.75 * b4 + b5
+}
+
+fn bridge_ramp_value(keys: &[(f64, f64, u32)], t: f64) -> f64 {
+    let mut ks: Vec<(f64, f64, u32)> = keys.iter().copied().filter(|k| k.0.is_finite() && k.1.is_finite()).collect();
+    if ks.is_empty() {
+        return 1.0;
+    }
+    ks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if ks.len() == 1 || t <= ks[0].0 {
+        return ks[0].1;
+    }
+    if t >= ks[ks.len() - 1].0 {
+        return ks[ks.len() - 1].1;
+    }
+    for i in 0..ks.len() - 1 {
+        let (p0, v0, interp) = ks[i];
+        let (p1, v1, _) = ks[i + 1];
+        if t >= p0 && t <= p1 {
+            let f = ((t - p0) / (p1 - p0).max(1e-12)).clamp(0.0, 1.0);
+            return match interp {
+                0 => v0,
+                2 => {
+                    let s = f * f * (3.0 - 2.0 * f);
+                    v0 + (v1 - v0) * s
+                }
+                3 => {
+                    let prev = if i > 0 { ks[i - 1].1 } else { v0 };
+                    let next = if i + 2 < ks.len() { ks[i + 2].1 } else { v1 };
+                    let (m0, m1) = (0.5 * (v1 - prev), 0.5 * (next - v0));
+                    let f2 = f * f;
+                    let f3 = f2 * f;
+                    (2.0 * f3 - 3.0 * f2 + 1.0) * v0 + (f3 - 2.0 * f2 + f) * m0 + (-2.0 * f3 + 3.0 * f2) * v1 + (f3 - f2) * m1
+                }
+                _ => v0 + (v1 - v0) * f,
+            };
+        }
+    }
+    ks[ks.len() - 1].1
+}
+
 /// Shared path/shape description for one bridge (linear or smooth).
 struct BridgeGeom {
     cs: DVec3,
@@ -5097,6 +5188,7 @@ struct BridgeGeom {
     axis: DVec3,
     dir_s: f64,
     dir_t: f64,
+    curve: Option<Curve>,
 }
 
 impl BridgeGeom {
@@ -5110,24 +5202,44 @@ impl BridgeGeom {
             axis: bridge_axis(m, a, cs, ct),
             dir_s: if custom && opts.source_direction == 1 { -1.0 } else { 1.0 },
             dir_t: if custom && opts.target_direction == 1 { -1.0 } else { 1.0 },
+            curve: (opts.curve_type == 2).then(|| opts.input_curve.clone()).flatten(),
         }
+    }
+
+    fn implicit_center(&self, u: f64, opts: &BridgeOpts) -> DVec3 {
+        let bent = opts.direction == 1 && (self.dir_s < 0.0 || self.dir_t < 0.0);
+        let s = if bent {
+            let u2 = u * u;
+            let h01 = 3.0 * u2 - 2.0 * u2 * u;
+            h01 + 1.4 * u * (1.0 - u) * ((1.0 - u) * self.dir_s - u * self.dir_t)
+        } else {
+            bridge_blend_s(u)
+        };
+        self.cs.lerp(self.ct, s)
     }
 
     fn point(&self, s: DVec3, t: DVec3, u: f64, opts: &BridgeOpts) -> DVec3 {
         if opts.curve_type == 0 {
             return s.lerp(t, u);
         }
-        // shortcut: Curve falls back to Blend until inputCurve is supported.
         let u2 = u * u;
         let h01 = 3.0 * u2 - 2.0 * u2 * u;
-        // Auto/Smooth path: slightly overshooting Hermite tangents matching Maya's smooth bridge arc.
-        let hpath = h01 + 1.4 * u * (1.0 - u) * ((1.0 - u) * self.dir_s - u * self.dir_t);
-        let center = self.cs.lerp(self.ct, hpath);
         let half = opts.twist.to_radians() * 0.5;
         let rs = rotate_about_axis(s - self.cs, self.axis, half);
         let rt = rotate_about_axis(t - self.ct, self.axis, -half);
-        // shortcut: taper scales every intermediate ring uniformly (midpoint dish approximates Maya per-row taper).
-        center + (rs * (1.0 - h01) + rt * h01) * opts.taper.max(0.0)
+        let scale = opts.taper.max(0.0) * bridge_ramp_value(&opts.taper_curve, u);
+        let offset = (rs * (1.0 - h01) + rt * h01) * scale;
+        if let Some(curve) = &self.curve {
+            let (center, tangent) = curve.point_tangent(u);
+            let off = if self.axis.length_squared() > 0.5 && tangent.length_squared() > 0.5 {
+                DQuat::from_rotation_arc(self.axis, tangent) * offset
+            } else {
+                offset
+            };
+            center + off
+        } else {
+            self.implicit_center(u, opts) + offset
+        }
     }
 }
 
@@ -6355,6 +6467,49 @@ mod tests {
             point_set(&r, 8),
             vec![(0, -2121, 0), (0, 0, -2121), (0, 0, 2121), (0, 2121, 0)],
         );
+    }
+
+    #[test]
+    fn bridge_curve_mode_follows_curve_and_taper_ramp() {
+        let p = facing_rings(1.0, 1.0);
+        let es = border_edges(&p);
+        let curve = Curve::new(vec![DVec3::new(-2.0, 0.0, 0.0), DVec3::new(0.0, 0.0, 3.0), DVec3::new(2.0, 0.0, 0.0)], 2, "open", "cv");
+        let r = op_bridge_opts(&p, None, Some(&es), &BridgeOpts { divisions: 2, curve_type: 2, input_curve: Some(curve.clone()), ..Default::default() });
+        assert_eq!(r.v.len(), 16);
+        for (row, t) in [(0usize, 1.0 / 3.0), (1, 2.0 / 3.0)] {
+            let pts = &r.v[8 + row * 4..8 + (row + 1) * 4];
+            let c = pts.iter().copied().sum::<DVec3>() / 4.0;
+            let (want, _) = curve.point_tangent(t);
+            assert!((c - want).length() < 1e-4, "curve row {row} center {c:?} should lie on the input curve {want:?}");
+            for q in pts {
+                assert!((( *q - c).length() - 2.0_f64.sqrt()).abs() < 1e-4, "curve cross-section stays rigid");
+            }
+        }
+        let ramp = op_bridge_opts(
+            &p,
+            None,
+            Some(&es),
+            &BridgeOpts { divisions: 3, curve_type: 1, taper: 1.0, taper_curve: vec![(0.0, 0.5, 1), (1.0, 2.0, 1)], ..Default::default() },
+        );
+        for (row, factor) in [0.875, 1.25, 1.625].iter().enumerate() {
+            let pts = &ramp.v[8 + row * 4..8 + (row + 1) * 4];
+            let c = pts.iter().copied().sum::<DVec3>() / 4.0;
+            for q in pts {
+                let got = (*q - c).length();
+                assert!((got - 2.0_f64.sqrt() * factor).abs() < 1e-4, "taper ramp row {row}: got radius {got}, want {}", 2.0_f64.sqrt() * factor);
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_blend_uses_maya_degree5_profile() {
+        // Maya 2020 Smooth path reference: dv=2 rows sit at x = -0.5432 / +0.5432 on a 4-unit chord.
+        let p = facing_rings(1.0, 1.0);
+        let es = border_edges(&p);
+        let r = op_bridge_opts(&p, None, Some(&es), &BridgeOpts { divisions: 2, curve_type: 1, ..Default::default() });
+        let row_x = |row: usize| r.v[8 + row * 4].x;
+        assert!((row_x(0) + 0.5432).abs() < 1e-3, "row 1 x = {}", row_x(0));
+        assert!((row_x(1) - 0.5432).abs() < 1e-3, "row 2 x = {}", row_x(1));
     }
 
     #[test]

@@ -612,7 +612,7 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
         "rename" => &[("is|ignoreShape", 0)],
         "polyExtrudeFacet" | "polyExtrudeFace" => &[("ltz|localTranslateZ", 1), ("ltx", 1), ("lty", 1), ("t|translate", 3), ("tx", 1), ("ty", 1), ("tz", 1), ("off|offset", 1), ("kft|keepFacesTogether", 1), ("d|divisions", 1), ("ch|constructionHistory", 1), ("thk|thickness", 1)],
         "polyProjection" => &[("t|type", 1), ("md|mapDirection", 1), ("ch", 1)],
-        "polyBridgeEdge" => &[("dv|divisions", 1), ("bo|bridgeOffset", 1), ("sv1|startVert1", 1), ("sv2|startVert2", 1), ("sma|smoothingAngle", 1), ("twt|twist", 1), ("tp|taper", 1), ("ctp|curveType", 1), ("d|direction", 1), ("sd|sourceDirection", 1), ("td|targetDirection", 1), ("rev|reverse", 1), ("ws|worldSpace", 1), ("ch|constructionHistory", 1)],
+        "polyBridgeEdge" => &[("dv|divisions", 1), ("bo|bridgeOffset", 1), ("sv1|startVert1", 1), ("sv2|startVert2", 1), ("sma|smoothingAngle", 1), ("twt|twist", 1), ("tp|taper", 1), ("ctp|curveType", 1), ("inc|inputCurve", 1), ("cp|taperCurve_Position", 1), ("cfv|taperCurve_FloatValue", 1), ("ci|taperCurve_Interp", 1), ("d|direction", 1), ("sd|sourceDirection", 1), ("td|targetDirection", 1), ("rev|reverse", 1), ("ws|worldSpace", 1), ("ch|constructionHistory", 1)],
         "emitter" | "fireEffect" | "smokeEffect" => &[("pos|position", 3), ("type", 1), ("r|rate", 1), ("spd|speed", 1), ("sp|spread", 1), ("lsp|lifespan", 1), ("dx", 1), ("dy", 1), ("dz", 1), ("n|name", 1)],
         "gravity" | "drag" | "turbulence" | "radial" | "vortex" | "air" => &[("pos|position", 3), ("m|magnitude", 1), ("dx", 1), ("dy", 1), ("dz", 1), ("mxd|maxDistance", 1), ("att|attenuation", 1), ("f|frequency", 1)],
         "distanceDimension" => &[("sp|startPoint", 3), ("ep|endPoint", 3)],
@@ -2066,6 +2066,39 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
             if targets.len() > 1 {
                 return Err("Doesn't work with multiple objects selected.".into());
             }
+            let input_curve = match a.s(&["inc", "inputCurve"]) {
+                Some(name) => {
+                    let cid = s.find(&name).ok_or_else(|| format!("No object matches name: {name}"))?;
+                    if !matches!(s.node(&cid).map(|n| &n.shape), Some(Shape::Curve(_))) {
+                        return Err(format!("polyBridgeEdge: {name} is not a curve"));
+                    }
+                    Some(cid)
+                }
+                None => None,
+            };
+            let ramp_keys = {
+                let collect = |names: &[&str]| -> Vec<f64> {
+                    a.flags.iter().filter(|(f, _)| names.contains(&f.as_str())).filter_map(|(_, v)| v.first().map(|x| x.num())).collect()
+                };
+                let cps = collect(&["cp", "taperCurve_Position"]);
+                let cfvs = collect(&["cfv", "taperCurve_FloatValue"]);
+                let cis = collect(&["ci", "taperCurve_Interp"]);
+                let n = cps.len().max(cfvs.len()).max(cis.len());
+                if n == 0 {
+                    json!([[0.0, 1.0, 1]])
+                } else {
+                    let keys: Vec<serde_json::Value> = (0..n)
+                        .map(|i| {
+                            json!([
+                                cps.get(i).copied().unwrap_or(0.0),
+                                cfvs.get(i).copied().unwrap_or(1.0),
+                                cis.get(i).copied().unwrap_or(1.0).round() as i64
+                            ])
+                        })
+                        .collect();
+                    json!(keys)
+                }
+            };
             let mut out = vec![];
             for id in targets {
                 let e = op_edges(s, &a, &id);
@@ -2082,11 +2115,13 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
                     p.insert("faces".into(), json!(faces));
                 }
                 p.insert("owner".into(), json!(id));
+                let ctp = a.f(&["ctp", "curveType"]).unwrap_or(0.0).round() as i64;
                 p.insert("divisions".into(), json!(a.f(&["dv", "divisions"]).unwrap_or(1.0).max(0.0).round() as i64));
                 p.insert("twist".into(), json!(a.f(&["twt", "twist"]).unwrap_or(0.0)));
                 p.insert("taper".into(), json!(a.f(&["tp", "taper"]).unwrap_or(1.0)));
+                p.insert("taperCurve".into(), ramp_keys.clone());
                 p.insert("bridgeOffset".into(), json!(a.f(&["bo", "bridgeOffset"]).unwrap_or(0.0).round() as i64));
-                p.insert("curveType".into(), json!(a.f(&["ctp", "curveType"]).unwrap_or(0.0).round() as i64));
+                p.insert("curveType".into(), json!(ctp));
                 p.insert("direction".into(), json!(a.f(&["d", "direction"]).unwrap_or(0.0).round() as i64));
                 p.insert("sourceDirection".into(), json!(a.f(&["sd", "sourceDirection"]).unwrap_or(0.0).round() as i64));
                 p.insert("targetDirection".into(), json!(a.f(&["td", "targetDirection"]).unwrap_or(0.0).round() as i64));
@@ -2095,6 +2130,28 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
                 p.insert("worldSpace".into(), json!(a.b(&["ws", "worldSpace"], false)));
                 p.insert("startVert1".into(), json!(a.f(&["sv1", "startVert1"]).unwrap_or(-1.0).round() as i64));
                 p.insert("startVert2".into(), json!(a.f(&["sv2", "startVert2"]).unwrap_or(-1.0).round() as i64));
+                if let Some(cid) = &input_curve {
+                    p.insert("inputCurve".into(), json!(cid));
+                } else if ctp == 2 {
+                    let guide = {
+                        let mesh = s.node(&id).and_then(|n| n.mesh()).map(|m| m.mesh.clone()).ok_or("Select a polygon mesh.")?;
+                        if e.is_empty() {
+                            crate::mesh::bridge_guide_points(&mesh, Some(&faces), None)
+                        } else {
+                            crate::mesh::bridge_guide_points(&mesh, None, Some(&e))
+                        }
+                    };
+                    if let Some((cs, ct)) = guide {
+                        let wm = s.world_matrix(&id);
+                        let mut curve = crate::mesh::bridge_implicit_curve(cs, ct);
+                        for v in &mut curve.cvs {
+                            *v = wm.transform_point3(*v);
+                        }
+                        let cid = s.create_curve(curve, "curve1");
+                        s.reparent(&cid, Some(&id), None);
+                        p.insert("inputCurve".into(), json!(cid));
+                    }
+                }
                 let r = s.apply_op(&id, "polyBridgeEdge", p, history_on(&a));
                 apply_op_selection(s, &id, &r);
                 out.push(last_history_name(s, &id));
@@ -3775,6 +3832,77 @@ mod issue92_tests {
         assert!(s.history_metas(&id).iter().any(|h| h.ty == "polyCloseBorder"));
         let idx = s.history_metas(&id).len() - 1;
         assert!(s.history_node(&id, idx).unwrap().params.get("edges").is_some());
+    }
+
+    const FACING_RINGS: &str = "polyCreateFacet -n a -p -2 -1 1 -p -2 -1 -1 -p -2 1 -1 -p -2 1 1; polyCreateFacet -n b -p 2 -1 1 -p 2 1 1 -p 2 1 -1 -p 2 -1 -1; polyUnite -n mesh a b; select -r mesh.e[*];";
+
+    #[test]
+    fn poly_bridge_edge_curve_mode_links_an_editable_curve_and_taper_ramp() {
+        let mut s = Scene::new();
+        mel(&mut s, &format!("{FACING_RINGS} polyBridgeEdge -dv 2 -ctp 2;")).unwrap();
+        let id = s.find("mesh").unwrap();
+        let cid = s.find("curve1").expect("Smooth + Curve creates the implicit guide curve");
+        assert!(matches!(&s.node(&cid).unwrap().shape, Shape::Curve(c) if c.degree == 5 && c.cvs.len() == 6));
+        assert_eq!(s.node(&cid).unwrap().parent.as_deref(), Some(id.as_str()), "guide curve is parented to the mesh");
+        let idx = s.history_metas(&id).iter().position(|h| h.ty == "polyBridgeEdge").unwrap();
+        let hist = s.history_node(&id, idx).unwrap();
+        assert_eq!(hist.params.get("inputCurve").and_then(|v| v.as_str()), Some(cid.as_str()));
+        let before = s.node(&id).unwrap().mesh().unwrap().mesh.v[8..].to_vec();
+        // Editing a guide CV updates the bridge through the history dependency.
+        mel(&mut s, "select -r curve1.cv[2]; move -r 0 0 1;").unwrap();
+        let after = s.node(&id).unwrap().mesh().unwrap().mesh.v[8..].to_vec();
+        assert_eq!(before.len(), after.len());
+        assert!(before.iter().zip(&after).any(|(a, b)| a.distance(*b) > 1e-3), "moving the guide curve bends the bridge");
+
+        // An explicit -inc curve is used as-is and no implicit curve is created.
+        let mut s = Scene::new();
+        mel(&mut s, "curve -n path -d 1 -p -2 0 0 -p 0 0 2 -p 2 0 0;").unwrap();
+        mel(&mut s, &format!("{FACING_RINGS} polyBridgeEdge -dv 2 -ctp 2 -inc path;")).unwrap();
+        let id = s.find("mesh").unwrap();
+        let path = s.find("path").unwrap();
+        assert!(s.find("curve1").is_none(), "explicit curve must not create a second guide curve");
+        let idx = s.history_metas(&id).iter().position(|h| h.ty == "polyBridgeEdge").unwrap();
+        assert_eq!(s.history_node(&id, idx).unwrap().params.get("inputCurve").and_then(|v| v.as_str()), Some(path.as_str()));
+
+        // Taper ramp flags are stored on the history node and drive the geometry.
+        let mut s = Scene::new();
+        mel(&mut s, &format!("{FACING_RINGS} polyBridgeEdge -dv 2 -ctp 1 -cp 0 -cfv 0.5 -ci 1 -cp 1 -cfv 2.0 -ci 1;")).unwrap();
+        let id = s.find("mesh").unwrap();
+        let idx = s.history_metas(&id).iter().position(|h| h.ty == "polyBridgeEdge").unwrap();
+        let h = s.history_node(&id, idx).unwrap();
+        assert_eq!(h.params.get("taperCurve"), Some(&json!([[0.0, 0.5, 1], [1.0, 2.0, 1]])));
+        let pts = s.node(&id).unwrap().mesh().unwrap().mesh.v[8..].to_vec();
+        assert_eq!(pts.len(), 8);
+        s.set_history_param(&id, idx, "taperCurve", json!([[0.0, 1.5, 1]]));
+        let edited = s.node(&id).unwrap().mesh().unwrap().mesh.v[8..].to_vec();
+        assert!(pts.iter().zip(&edited).any(|(a, b)| a.distance(*b) > 1e-3), "editing the taper ramp re-evaluates the bridge");
+    }
+
+    #[test]
+    fn poly_bridge_edge_accepts_loop_edges_selected_as_multiple_ranges() {
+        let mut s = Scene::new();
+        mel(
+            &mut s,
+            "polyPlane -n a -sx 1 -sy 1 -w 2 -h 2; polyPlane -n b -sx 1 -sy 1 -w 2 -h 2; move -r 4 0 0 b; polyUnite -n mesh a b;",
+        )
+        .unwrap();
+        let id = s.find("mesh").unwrap();
+        let mesh = s.node(&id).unwrap().mesh().unwrap().mesh.clone();
+        let topo = mesh.topo();
+        let mut picks = vec![];
+        for l in mesh.boundary_loops() {
+            let n = l.len();
+            let edges: Vec<usize> = (0..n).filter_map(|i| topo.edge(l[i], l[(i + 1) % n])).collect();
+            // Alternate edges so each loop arrives as several disjoint component ranges.
+            for &e in edges.iter().step_by(2) {
+                picks.push(format!("mesh.e[{e}]"));
+            }
+            for &e in edges.iter().skip(1).step_by(2) {
+                picks.push(format!("mesh.e[{e}]"));
+            }
+        }
+        mel(&mut s, &format!("select -r {}; polyBridgeEdge -dv 0;", picks.join(" "))).unwrap();
+        assert_eq!(counts(&s, &id), (8, 12, 6), "two loops split into multiple range args bridge once");
     }
 
     #[test]

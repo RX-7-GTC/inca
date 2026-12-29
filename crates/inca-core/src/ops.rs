@@ -402,6 +402,30 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
         "polyCloseBorder" => mesh::op_fill_hole(pm, edges().as_deref()).into(),
         "polyMirror" => mesh::op_mirror(pm, num_or(p, "axis", 0.0) as usize, num_or(p, "position", 0.0), bool_or(p, "merge", true), num_or(p, "threshold", 0.001)).into(),
         "polyBridgeEdge" => {
+            let owner = str_or(p, "owner", "");
+            let owner_wm = ctx.world_matrix(owner);
+            let ws = bool_or(p, "worldSpace", false);
+            let curve_id = p.get("inputCurve").and_then(|v| v.as_str()).unwrap_or("");
+            let input_curve = ctx.world_curve(curve_id).map(|c| if ws {
+                c
+            } else if let Some(m) = owner_wm {
+                c.transformed(&m.inverse())
+            } else {
+                c
+            });
+            let taper_curve = p
+                .get("taperCurve")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|k| {
+                            let k = k.as_array()?;
+                            let interp = k.get(2).and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.max(0.0) as u64))).unwrap_or(1);
+                            Some((k.first()?.as_f64()?, k.get(1)?.as_f64()?, interp as u32))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| vec![(0.0, 1.0, 1)]);
             let opts = mesh::BridgeOpts {
                 divisions: num_or(p, "divisions", 1.0).max(0.0).round() as u32,
                 bridge_offset: num_or(p, "bridgeOffset", 0.0).round() as i32,
@@ -415,8 +439,10 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
                 source_direction: num_or(p, "sourceDirection", 0.0).round() as u32,
                 target_direction: num_or(p, "targetDirection", 0.0).round() as u32,
                 reverse: bool_or(p, "reverse", false),
+                input_curve,
+                taper_curve,
             };
-            let wm = bool_or(p, "worldSpace", false).then(|| ctx.world_matrix(str_or(p, "owner", ""))).flatten();
+            let wm = ws.then_some(owner_wm).flatten();
             let src = wm.map(|m| pm.transformed(&m)).unwrap_or_else(|| pm.clone());
             let mut out = mesh::op_bridge_opts(&src, faces().as_deref(), edges().as_deref(), &opts);
             if let Some(m) = wm {
