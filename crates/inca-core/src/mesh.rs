@@ -5058,9 +5058,27 @@ pub struct BridgeGuide {
     pub nt: DVec3,
 }
 
-/// Average of the selected edge midpoints (equals the loop centroid for a whole loop).
+/// Maya's whole-loop centre: per axis, the mean of the two smallest and two largest coordinates.
+fn maya_loop_center(m: &PolyMesh, l: &[u32]) -> DVec3 {
+    if l.is_empty() {
+        return DVec3::ZERO;
+    }
+    let mut c = DVec3::ZERO;
+    for axis in 0..3 {
+        let mut v: Vec<f64> = l.iter().map(|&i| m.v[i as usize][axis]).collect();
+        v.sort_by(f64::total_cmp);
+        let n = v.len();
+        c[axis] = (v[0] + v[1] + v[n - 2] + v[n - 1]) * 0.25;
+    }
+    c
+}
+
+/// Selected edge-midpoint average for partial chains, Maya's loop centre for a whole loop.
 fn selected_center(m: &PolyMesh, loops: &[u32], pos: &[usize]) -> DVec3 {
     let n = loops.len();
+    if pos.len() == n {
+        return maya_loop_center(m, loops);
+    }
     if pos.is_empty() {
         return loop_centroid(m, loops);
     }
@@ -5230,32 +5248,10 @@ fn loop_normal_from_vec(n: DVec3, chord: DVec3, fallback: DVec3) -> DVec3 {
     n
 }
 
-/// Frame with local +Z on the loop normal.
-fn frame_for_normal(n: DVec3) -> DQuat {
-    let n = n.normalize_or(DVec3::X);
-    let reference = if n.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
-    let u = reference.cross(n).normalize_or(DVec3::X);
-    let v = n.cross(u);
-    DQuat::from_mat3(&DMat3::from_cols(u, v, n))
-}
-
 fn bezier5(controls: &[DVec3; 6], u: f64) -> DVec3 {
     let v = 1.0 - u;
     let b = [v.powi(5), 5.0 * u * v.powi(4), 10.0 * u * u * v.powi(3), 10.0 * u.powi(3) * v * v, 5.0 * u.powi(4) * v, u.powi(5)];
     controls.iter().zip(b).fold(DVec3::ZERO, |acc, (p, w)| acc + *p * w)
-}
-
-fn bezier5_derivative(controls: &[DVec3; 6], u: f64) -> DVec3 {
-    let v = 1.0 - u;
-    let d = [
-        controls[1] - controls[0],
-        controls[2] - controls[1],
-        controls[3] - controls[2],
-        controls[4] - controls[3],
-        controls[5] - controls[4],
-    ];
-    let b = [v.powi(4), 4.0 * u * v.powi(3), 6.0 * u * u * v * v, 4.0 * u.powi(3) * v, u.powi(4)];
-    d.iter().zip(b).fold(DVec3::ZERO, |acc, (p, w)| acc + *p * w) * 5.0
 }
 
 fn bridge_controls(cs: DVec3, ct: DVec3, n_start: DVec3, n_end: DVec3) -> [DVec3; 6] {
@@ -5301,17 +5297,6 @@ fn bridge_ramp_value(keys: &[(f64, f64, u32)], t: f64) -> f64 {
     ks[ks.len() - 1].1
 }
 
-const BRIDGE_FRAME_SAMPLES: usize = 64;
-
-/// The Smooth + Curve guide curve Maya generates is exactly the implicit Blend control polygon.
-fn bridge_curve_is_implicit(c: &Curve, controls: &[DVec3; 6]) -> bool {
-    if c.degree != 5 || c.form != "open" || c.kind != "cv" || c.cvs.len() != 6 {
-        return false;
-    }
-    let scale = controls.iter().map(|p| p.length()).fold(0.0_f64, f64::max).max(1.0);
-    c.cvs.iter().zip(controls).all(|(a, b)| a.distance(*b) <= 1e-6 * scale)
-}
-
 /// Maya 2020 taper scales the source and target copies separately: `(sa, sb)` for row `i` of `k = divisions + 1`.
 fn bridge_taper_sides(k: usize, i: usize, t: f64) -> (f64, f64) {
     let m = k / 2;
@@ -5329,7 +5314,7 @@ fn bridge_taper_sides(k: usize, i: usize, t: f64) -> (f64, f64) {
     if swap { (sb, sa) } else { (sa, sb) }
 }
 
-/// Shared path/shape description for one bridge (linear or smooth).
+/// Shared path and shape for one bridge (linear, Blend or explicit curve).
 struct BridgeGeom {
     cs: DVec3,
     ct: DVec3,
@@ -5338,10 +5323,6 @@ struct BridgeGeom {
     axis: DVec3,
     curve: Option<Curve>,
     controls: Option<[DVec3; 6]>,
-    frames: Vec<DQuat>,
-    tangents: Vec<DVec3>,
-    q0: DQuat,
-    q1: DQuat,
 }
 
 impl BridgeGeom {
@@ -5349,102 +5330,20 @@ impl BridgeGeom {
     fn new(cs: DVec3, ct: DVec3, ns: DVec3, nt: DVec3, opts: &BridgeOpts) -> Self {
         let chord = ct - cs;
         let axis = if chord.length_squared() > 1e-12 { chord.normalize() } else { ns };
-        let mut curve = (opts.curve_type == 2).then(|| opts.input_curve.clone()).flatten();
-        let mut controls = None;
-        if opts.curve_type != 0 {
-            let implicit = bridge_controls(cs, ct, ns, nt);
-            let is_implicit = match &curve {
-                Some(c) => bridge_curve_is_implicit(c, &implicit),
-                None => true,
-            };
-            if is_implicit {
-                controls = Some(implicit);
-                curve = None;
-            }
-        }
-        let explicit_curve = curve.is_some();
-        let mut g = BridgeGeom {
-            cs,
-            ct,
-            ns,
-            nt,
-            axis,
-            curve,
-            controls,
-            frames: Vec::with_capacity(BRIDGE_FRAME_SAMPLES + 1),
-            tangents: Vec::with_capacity(BRIDGE_FRAME_SAMPLES + 1),
-            q0: DQuat::IDENTITY,
-            q1: DQuat::IDENTITY,
-        };
-        if opts.curve_type != 0 && explicit_curve {
-            let mut q = frame_for_normal(ns);
-            let (_, mut prev) = g.center_tangent(0.0);
-            g.frames.push(q);
-            g.tangents.push(prev);
-            for k in 1..=BRIDGE_FRAME_SAMPLES {
-                let u = k as f64 / BRIDGE_FRAME_SAMPLES as f64;
-                let mut t = g.center_tangent(u).1;
-                if t.dot(prev) < -0.999999 {
-                    t = prev;
-                }
-                if prev.dot(t) < 1.0 - 1e-12 && prev.dot(t) > -0.999999 {
-                    q = DQuat::from_rotation_arc(prev, t) * q;
-                }
-                prev = t;
-                g.frames.push(q);
-                g.tangents.push(t);
-            }
-            let ft = frame_for_normal(nt);
-            let corr = ft * g.frames[BRIDGE_FRAME_SAMPLES].inverse();
-            for k in 0..=BRIDGE_FRAME_SAMPLES {
-                let s = k as f64 / BRIDGE_FRAME_SAMPLES as f64;
-                g.frames[k] = DQuat::IDENTITY.slerp(corr, s) * g.frames[k];
-            }
-            g.q0 = g.frames[0];
-            g.q1 = *g.frames.last().unwrap();
-        }
-        g
+        let curve = (opts.curve_type == 2).then(|| opts.input_curve.clone()).flatten();
+        let controls = if opts.curve_type != 0 && curve.is_none() { Some(bridge_controls(cs, ct, ns, nt)) } else { None };
+        BridgeGeom { cs, ct, ns, nt, axis, curve, controls }
     }
 
-    fn center_tangent(&self, u: f64) -> (DVec3, DVec3) {
-        let fallback = if self.axis.length_squared() > 0.5 { self.axis } else { DVec3::X };
+    /// Row centre at path parameter `u`: the implicit Blend Bezier or the input curve itself.
+    fn center_at(&self, u: f64) -> DVec3 {
         if let Some(c) = &self.curve {
-            let (p, t) = c.point_tangent(u);
-            let t = if t.length_squared() > 0.5 { t.normalize() } else { fallback };
-            (p, t)
+            c.point_tangent(u).0
         } else if let Some(c) = &self.controls {
-            let p = bezier5(c, u);
-            let d = bezier5_derivative(c, u);
-            let t = if d.length_squared() > 1e-18 { d.normalize() } else { fallback };
-            (p, t)
+            bezier5(c, u)
         } else {
-            (self.cs.lerp(self.ct, u), fallback)
+            self.cs.lerp(self.ct, u)
         }
-    }
-
-    fn frame_at(&self, u: f64) -> DQuat {
-        if self.frames.is_empty() {
-            return DQuat::IDENTITY;
-        }
-        if u <= 0.0 {
-            return self.q0;
-        }
-        if u >= 1.0 {
-            return self.q1;
-        }
-        let f = u * BRIDGE_FRAME_SAMPLES as f64;
-        let i = (f.round() as usize).min(BRIDGE_FRAME_SAMPLES);
-        let ui = i as f64 / BRIDGE_FRAME_SAMPLES as f64;
-        let q = self.frames[i];
-        if (u - ui).abs() < 1e-12 {
-            return q;
-        }
-        let ti = self.tangents[i];
-        let tu = self.center_tangent(u).1;
-        if ti.dot(tu) < -0.999999 {
-            return q;
-        }
-        DQuat::from_rotation_arc(ti, tu) * q
     }
 
     fn point(&self, s: DVec3, t: DVec3, i: usize, steps: usize, opts: &BridgeOpts) -> DVec3 {
@@ -5455,10 +5354,11 @@ impl BridgeGeom {
         let taper = opts.taper.max(0.0);
         let ramp = bridge_ramp_value(&opts.taper_curve, u);
         let bent = opts.direction == 1 && (opts.source_direction == 1 || opts.target_direction == 1);
-        let half = opts.twist.to_radians() * 0.5;
+        let spin = if opts.reverse { -1.0 } else { 1.0 };
         if bent {
             let dir_s = if opts.source_direction == 1 { -1.0 } else { 1.0 };
             let dir_t = if opts.target_direction == 1 { -1.0 } else { 1.0 };
+            let half = spin * opts.twist.to_radians() * 0.5;
             let u2 = u * u;
             let h01 = 3.0 * u2 - 2.0 * u2 * u;
             let prof = h01 + 1.4 * u * (1.0 - u) * ((1.0 - u) * dir_s - u * dir_t);
@@ -5467,35 +5367,24 @@ impl BridgeGeom {
             let rt = rotate_about_axis(t - self.ct, self.axis, -half);
             return center + (rs * (1.0 - h01) + rt * h01) * (taper * ramp);
         }
-        if let Some(c) = &self.controls {
-            // Maya Blend: rotate the source and target copies onto the neighbouring row tangents,
-            // twist each about its tangent, then blend; taper scales the two copies separately.
-            let step = 1.0 / steps as f64;
-            let center = bezier5(c, u);
-            let prev = bezier5(c, (u - step).max(0.0));
-            let next = bezier5(c, (u + step).min(1.0));
-            let fallback = if self.axis.length_squared() > 0.5 { self.axis } else { self.ns };
-            let inc = (center - prev).normalize_or(fallback);
-            let out = (next - center).normalize_or(fallback);
-            let ra = DQuat::from_rotation_arc(self.ns, inc);
-            let rb = DQuat::from_rotation_arc(self.nt, out);
-            let twist = opts.twist.to_radians();
-            let a = rotate_about_axis(ra * (s - self.cs), inc, twist * u);
-            let b = rotate_about_axis(rb * (t - self.ct), out, -twist * (1.0 - u));
-            let (sa, sb) = bridge_taper_sides(steps, i, taper);
-            return center + (a * ((1.0 - u) * sa) + b * (u * sb)) * ramp;
-        }
-        // Edited input curve: parallel-transported frame, cross-section stays rigid.
-        let (center, _) = self.center_tangent(u);
-        let q = self.frame_at(u);
-        let s_l = self.q0.inverse() * (s - self.cs);
-        let t_l = self.q1.inverse() * (t - self.ct);
-        let rot = |v: DVec3, a: f64| {
-            let (sa, ca) = a.sin_cos();
-            DVec3::new(v.x * ca - v.y * sa, v.x * sa + v.y * ca, v.z)
-        };
-        let local = rot(s_l, half).lerp(rot(t_l, -half), u) * (taper * ramp);
-        center + q * local
+        // Maya Blend / Curve path: rotate the source and target copies onto the neighbouring row tangents,
+        // twist each about its tangent, then blend; taper scales the two copies separately.
+        let step = 1.0 / steps as f64;
+        let center = self.center_at(u);
+        let prev = self.center_at((u - step).max(0.0));
+        let next = self.center_at((u + step).min(1.0));
+        let fallback = if self.axis.length_squared() > 0.5 { self.axis } else { self.ns };
+        let inc = (center - prev).normalize_or(fallback);
+        let out = (next - center).normalize_or(fallback);
+        let ra = DQuat::from_rotation_arc(self.ns, inc);
+        let rb = DQuat::from_rotation_arc(self.nt, out);
+        let twist = spin * opts.twist.to_radians();
+        let c0 = self.center_at(0.0);
+        let c1 = self.center_at(1.0);
+        let a = rotate_about_axis(ra * (s - c0), inc, twist * u);
+        let b = rotate_about_axis(rb * (t - c1), out, -twist * (1.0 - u));
+        let (sa, sb) = bridge_taper_sides(steps, i, taper);
+        center + (a * ((1.0 - u) * sa) + b * (u * sb)) * ramp
     }
 }
 
@@ -5530,7 +5419,7 @@ fn bridge_pair_loop(m: &PolyMesh, la: &[u32], lb: &[u32], opts: &BridgeOpts) -> 
     }
     if n > 1 {
         let twist_steps = bridge_round_steps(opts.twist * n as f64 * opts.divisions as f64 / 360.0);
-        let mut signed_ccw = twist_steps - opts.bridge_offset;
+        let mut signed_ccw = twist_steps + opts.bridge_offset;
         if opts.reverse {
             signed_ccw = -signed_ccw;
         }
@@ -5556,8 +5445,8 @@ fn bridge_new_edges(m: &PolyMesh, old_edges: &HashSet<u64>) -> Vec<(u32, u32)> {
 fn bridge_loop_faces(m: &mut PolyMesh, a: &[u32], b: &[u32], opts: &BridgeOpts) {
     let n = a.len();
     let steps = opts.divisions as usize + 1;
-    let cs = loop_centroid(m, a);
-    let ct = loop_centroid(m, b);
+    let cs = maya_loop_center(m, a);
+    let ct = maya_loop_center(m, b);
     let chord = ct - cs;
     let ns = loop_normal_from_vec(loop_area_vec(m, a, cs), chord, DVec3::X);
     let nt = loop_normal_from_vec(loop_area_vec(m, b, ct), chord, ns);
@@ -5631,7 +5520,7 @@ fn bridge_partial(m: &mut PolyMesh, plan: &BridgeEdgePlan, opts: &BridgeOpts) {
     let mlen = b_pos.len();
     if mlen > 1 {
         let twist_steps = bridge_round_steps(opts.twist * mlen as f64 * opts.divisions as f64 / 360.0);
-        let mut shift = twist_steps - opts.bridge_offset;
+        let mut shift = twist_steps + opts.bridge_offset;
         if opts.reverse {
             shift = -shift;
         }
@@ -6742,7 +6631,7 @@ mod tests {
     fn bridge_curve_mode_follows_curve_and_taper_ramp() {
         let p = facing_rings(1.0, 1.0);
         let es = border_edges(&p);
-        let curve = Curve::new(vec![DVec3::new(-2.0, 0.0, 0.0), DVec3::new(0.0, 0.0, 3.0), DVec3::new(2.0, 0.0, 0.0)], 2, "open", "cv");
+        let curve = Curve::new(vec![DVec3::new(-2.0, 0.0, 0.0), DVec3::new(0.0, 0.0, 2.0), DVec3::new(2.0, 0.0, 0.0)], 2, "open", "cv");
         let r = op_bridge_opts(&p, None, Some(&es), &BridgeOpts { divisions: 2, curve_type: 2, input_curve: Some(curve.clone()), ..Default::default() });
         assert_eq!(r.v.len(), 16);
         for (row, t) in [(0usize, 1.0 / 3.0), (1, 2.0 / 3.0)] {
@@ -6750,22 +6639,36 @@ mod tests {
             let c = pts.iter().copied().sum::<DVec3>() / 4.0;
             let (want, _) = curve.point_tangent(t);
             assert!((c - want).length() < 1e-4, "curve row {row} center {c:?} should lie on the input curve {want:?}");
-            for q in pts {
-                assert!((( *q - c).length() - 2.0_f64.sqrt()).abs() < 1e-4, "curve cross-section stays rigid");
-            }
         }
+        // Maya 2020 curve mode rows for this arch (input curve connected to inputProfile): the section tilts with the tangent.
+        let maya: [(f64, f64, f64); 8] = [
+            (-0.2969, -1.0, 0.0009), (-1.0365, -1.0, 1.7769), (-1.0365, 1.0, 1.7769), (-0.2969, 1.0, 0.0009),
+            (0.2969, -1.0, 0.0009), (1.0365, -1.0, 1.7769), (1.0365, 1.0, 1.7769), (0.2969, 1.0, 0.0009),
+        ];
+        let got: Vec<(i64, i64, i64)> = {
+            let mut v: Vec<_> = r.v[8..].iter().map(|q| ((q.x * 1e2).round() as i64, (q.y * 1e2).round() as i64, (q.z * 1e2).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let want: Vec<(i64, i64, i64)> = {
+            let mut v: Vec<_> = maya.iter().map(|&(x, y, z)| ((x * 1e2).round() as i64, (y * 1e2).round() as i64, (z * 1e2).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(got, want, "curve-mode rows match Maya");
         let ramp = op_bridge_opts(
             &p,
             None,
             Some(&es),
             &BridgeOpts { divisions: 3, curve_type: 1, taper: 1.0, taper_curve: vec![(0.0, 0.5, 1), (1.0, 2.0, 1)], ..Default::default() },
         );
+        let base = op_bridge_opts(&p, None, Some(&es), &BridgeOpts { divisions: 3, curve_type: 1, taper: 1.0, ..Default::default() });
         for (row, factor) in [0.875, 1.25, 1.625].iter().enumerate() {
             let pts = &ramp.v[8 + row * 4..8 + (row + 1) * 4];
+            let base_pts = &base.v[8 + row * 4..8 + (row + 1) * 4];
             let c = pts.iter().copied().sum::<DVec3>() / 4.0;
-            for q in pts {
-                let got = (*q - c).length();
-                assert!((got - 2.0_f64.sqrt() * factor).abs() < 1e-4, "taper ramp row {row}: got radius {got}, want {}", 2.0_f64.sqrt() * factor);
+            for (q, b) in pts.iter().zip(base_pts) {
+                assert!((( *q - c) - (*b - c) * factor).length() < 1e-9, "taper ramp row {row} scales the Blend offsets by {factor}");
             }
         }
     }
@@ -6829,6 +6732,69 @@ mod tests {
             &[(0.54321, 0.366025, -1.366025), (0.54321, -1.366025, -0.366025), (0.54321, -0.366025, 1.366025), (0.54321, 1.366025, 0.366025)],
             &[(1.20216, 0.707107, -1.224745), (1.20216, -1.224745, -0.707107), (1.20216, -0.707107, 1.224745), (1.20216, 1.224745, 0.707107)],
         ]));
+    }
+
+    #[test]
+    fn bridge_reverse_offset_and_ngon_center_match_maya() {
+        // Maya 2020 probes: maya_bridge_rev_probe.py (facing rings) and maya_bridge_poly_probe2.py (pentagon loop).
+        let p = facing_rings(1.0, 1.0);
+        let es = border_edges(&p);
+        let rounded = |m: &PolyMesh, scale: f64| -> Vec<(i64, i64, i64)> {
+            let mut v: Vec<_> = m.v[8..].iter().map(|q| ((q.x * scale).round() as i64, (q.y * scale).round() as i64, (q.z * scale).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let want = |rows: &[&[(f64, f64, f64)]], scale: f64| -> Vec<(i64, i64, i64)> {
+            let mut v: Vec<_> = rows.iter().flat_map(|r| r.iter()).map(|&(x, y, z)| ((x * scale).round() as i64, (y * scale).round() as i64, (z * scale).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let run = |o: BridgeOpts| rounded(&op_bridge_opts(&p, None, Some(&es), &o), 1e3);
+
+        let bo_rev0 = run(BridgeOpts { divisions: 2, curve_type: 1, bridge_offset: 1, ..Default::default() });
+        assert_eq!(bo_rev0, want(&[
+            &[(-0.543, -0.333, -1.0), (-0.543, -1.0, 0.333), (-0.543, 0.333, 1.0), (-0.543, 1.0, -0.333)],
+            &[(0.543, 0.333, -1.0), (0.543, -1.0, -0.333), (0.543, -0.333, 1.0), (0.543, 1.0, 0.333)],
+        ], 1e3));
+        let bo_rev1 = run(BridgeOpts { divisions: 2, curve_type: 1, bridge_offset: 1, reverse: true, ..Default::default() });
+        assert_eq!(bo_rev1, want(&[
+            &[(-0.543, -1.0, -0.333), (-0.543, -0.333, 1.0), (-0.543, 1.0, 0.333), (-0.543, 0.333, -1.0)],
+            &[(0.543, -1.0, 0.333), (0.543, 0.333, 1.0), (0.543, 1.0, -0.333), (0.543, -0.333, -1.0)],
+        ], 1e3));
+        let tw_rev1 = run(BridgeOpts { divisions: 2, curve_type: 1, twist: 30.0, reverse: true, ..Default::default() });
+        assert_eq!(tw_rev1, want(&[
+            &[(-0.543, -1.2, -0.342), (-0.543, -0.342, 1.2), (-0.543, 1.2, 0.342), (-0.543, 0.342, -1.2)],
+            &[(0.543, -1.2, 0.342), (0.543, 0.342, 1.2), (0.543, 1.2, -0.342), (0.543, -0.342, -1.2)],
+        ], 1e3));
+        let tw_bo_rev1 = run(BridgeOpts { divisions: 2, curve_type: 1, twist: 30.0, bridge_offset: 1, reverse: true, ..Default::default() });
+        assert_eq!(tw_bo_rev1, want(&[
+            &[(-0.543, -0.573, -0.114), (-0.543, -0.114, 0.573), (-0.543, 0.573, 0.114), (-0.543, 0.114, -0.573)],
+            &[(0.543, 0.114, 0.573), (0.543, 0.573, -0.114), (0.543, -0.114, -0.573), (0.543, -0.573, 0.114)],
+        ], 1e3));
+
+        // Regular pentagon loops: Maya's loop centre is the per-axis mean of the two smallest + two largest coordinates.
+        let ring = |cx: f64| -> Vec<DVec3> {
+            (0..5).map(|i| {
+                let a = 0.3 + std::f64::consts::TAU * i as f64 / 5.0;
+                DVec3::new(cx, a.cos(), a.sin())
+            }).collect()
+        };
+        let mut verts = ring(-2.0);
+        let mut target = ring(2.0);
+        target.reverse();
+        verts.extend(target);
+        let pent = PolyMesh::new(verts, vec![vec![0, 1, 2, 3, 4], vec![5, 6, 7, 8, 9]]);
+        let pes = border_edges(&pent);
+        assert_eq!(pes.len(), 10);
+        let r = op_bridge_opts(&pent, None, Some(&pes), &BridgeOpts { divisions: 1, curve_type: 1, twist: 30.0, ..Default::default() });
+        let got: Vec<(i64, i64, i64)> = {
+            let mut v: Vec<_> = r.v[10..].iter().map(|q| ((q.x * 1e3).round() as i64, (q.y * 1e3).round() as i64, (q.z * 1e3).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(got, want(&[&[
+            (0.0, 0.01356, 0.96331), (0.0, 0.92266, 0.28293), (0.0, 0.55651, -0.79193), (0.0, -0.57888, -0.77585), (0.0, -0.91445, 0.30895),
+        ]], 1e3));
     }
 
     #[test]
