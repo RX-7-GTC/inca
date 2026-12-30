@@ -1584,6 +1584,21 @@ impl IncaApp {
                 self.manip_node = target;
                 self.extrude_forced = false;
             }
+            if id == "bridge" && ok {
+                // Maya's performPolyBridgeEdge selects the new node and switches to Show Manipulator.
+                let target = self.inview.clone().filter(|(m, i)| {
+                    self.s.history_meta(m, *i).is_some_and(|h| h.ty == "polyBridgeEdge")
+                });
+                if let Some((mesh, idx)) = target {
+                    self.set_tool(Tool::Select);
+                    self.show_manips_tool = true;
+                    self.inview = Some((mesh.clone(), idx));
+                    self.manip_node = Some((mesh, idx));
+                    self.extrude_manip = None;
+                    self.extrude_forced = false;
+                    self.polycut_manip = None;
+                }
+            }
             return;
         }
         crate::actions::builtin(self, id);

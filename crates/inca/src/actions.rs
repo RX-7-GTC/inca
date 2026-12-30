@@ -7,6 +7,7 @@ use egui::{Key, Modifiers};
 use inca_core::primitives::GEN_INFO;
 use inca_core::scene::{CompMode, SelMode, LIGHT_TYPES};
 use inca_core::selection;
+use std::collections::{HashMap, HashSet};
 
 /// (id, label, hotkey shown in menus)
 pub static ACTIONS: &[(&str, &str, &str)] = &[
@@ -470,6 +471,54 @@ fn hypershade_selection(app: &IncaApp) -> std::collections::HashSet<String> {
     ids
 }
 
+/// Maya's `performBridgeOrFill`: selected edges that form one border loop (or sit on one) fill the hole instead of bridging.
+fn bridge_fills_hole(app: &IncaApp) -> bool {
+    let s = &app.s;
+    if s.comp_mode != Some(CompMode::Edge) {
+        return false;
+    }
+    let mut chosen: Option<(String, Vec<(u32, u32)>)> = None;
+    for id in s.hilite() {
+        let edges: Vec<(u32, u32)> = s.comp_sel(&id).e.iter().copied().collect();
+        if edges.is_empty() {
+            continue;
+        }
+        if chosen.is_some() {
+            return false;
+        }
+        chosen = Some((id, edges));
+    }
+    let Some((id, edges)) = chosen else { return false };
+    let Some(mesh) = s.node(&id).and_then(|n| n.mesh()).map(|m| &m.mesh) else { return false };
+    let topo = mesh.topo();
+    for &(a, b) in &edges {
+        let Some(e) = topo.edge(a, b) else { return false };
+        if topo.edge_faces[e].len() != 1 {
+            return false;
+        }
+    }
+    if edges.len() == 1 {
+        return true;
+    }
+    let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(a, b) in &edges {
+        adj.entry(a).or_default().push(b);
+        adj.entry(b).or_default().push(a);
+    }
+    if adj.values().any(|n| n.len() != 2) {
+        return false;
+    }
+    let Some(&start) = adj.keys().next() else { return false };
+    let mut seen = HashSet::new();
+    let mut stack = vec![start];
+    while let Some(v) = stack.pop() {
+        if seen.insert(v) {
+            stack.extend(adj[&v].iter().copied());
+        }
+    }
+    seen.len() == adj.len()
+}
+
 pub fn mel_for(app: &IncaApp, id: &str) -> Option<String> {
     if GEN_INFO.iter().any(|g| g.ty == id) {
         return Some(primitive_mel(id, app.history_on));
@@ -530,10 +579,26 @@ pub fn mel_for(app: &IncaApp, id: &str) -> Option<String> {
                 Some(CompMode::Edge) => "polyExtrudeEdge -off 0.5;".into(),
                 _ => format!("polyExtrudeFacet -thickness {} -ltz 0 -off {} -d {} -kft {} -ch {ch};", f(opt("extrude", "thickness")), f(opt("extrude", "offset")), opt("extrude", "divisions").max(1.0) as i64, opt("extrude", "keepFacesTogether") as i64),
             },
-            "bridge" => format!("polyBridgeEdge -dv {};", opt("bridge", "divisions") as i64),
+            "bridge" => {
+                if bridge_fills_hole(app) {
+                    "polyCloseBorder;".into()
+                } else {
+                    format!(
+                        "polyBridgeEdge -dv {} -ctp {} -d {} -sd {} -td {} -twt {} -tp {} -sma {};",
+                        opt("bridge", "divisions") as i64,
+                        opt("bridge", "curveType") as i64,
+                        opt("bridge", "direction") as i64,
+                        opt("bridge", "sourceDirection") as i64,
+                        opt("bridge", "targetDirection") as i64,
+                        f(opt("bridge", "twist")),
+                        f(opt("bridge", "taper")),
+                        f(opt("bridge", "smoothingAngle")),
+                    )
+                }
+            }
             "bevel" => format!(
                 // Maya's Bevel tool settings don't expose these; the Marking Menu hardcodes them.
-                "polyBevel -offsetAsFraction 1 -forceParallel 0 -offset 0.2 -f {} -segments {} -depth {} -mitering {} -miterAlong {} -chamfer {} -angleTolerance 180 -subdivideNgons 1 -mergeVertices 1 -mergeVertexTolerance 0.0001 -smoothingAngle 30 -ch {ch};",
+                "polyBevel -offsetAsFraction 1 -forceParallel 0 -offset 0.2 -f {} -segments {} -depth {} -mitering {} -miterAlong {} -chamfer {} -angleTolerance 180 -subdivideNgons 1 -mergeVertices 1 -mergeVertexTolerance 0.0001 -smoothingAngle 30 -worldSpace 1 -ch {ch};",
                 f(opt("bevel", "fraction")),
                 opt("bevel", "segments") as i64,
                 f(opt("bevel", "depth")),
@@ -601,7 +666,12 @@ pub fn mel_for(app: &IncaApp, id: &str) -> Option<String> {
             "softHardAngle" => "polySoftEdge -a 30;".into(),
             "merge" => format!("polyMergeVertex -d {};", f(opt("merge", "threshold"))),
             "poke" => "polyPoke;".into(),
-            "deleteEdgeVertex" => "delete;".into(),
+            "deleteEdgeVertex" => match app.s.comp_mode {
+                Some(inca_core::scene::CompMode::Vertex) => "polyDelVertex;".into(),
+                Some(inca_core::scene::CompMode::Face) => "polyDelFacet;".into(),
+                Some(inca_core::scene::CompMode::Edge) => "polyDelEdge -cv true;".into(),
+                None => "delete;".into(),
+            },
             "extract" => "polyChipOff -dup 0;".into(),
             "duplicateFaces" => "polyChipOff -dup 1;".into(),
             "reverseNormals" => "polyNormal;".into(),
@@ -1728,5 +1798,214 @@ mod tests {
             assert_eq!(app.s.scene_hash(), hashes[i + 1], "after redoing `{op}`");
         }
         assert_eq!(app.s.redo_stack.len(), 0);
+    }
+
+    #[test]
+    fn issue92_bridge_and_delete_edge_vertex_commands() {
+        let mut h = app();
+        let app = h.state_mut();
+        setup(app, Sc::Edge);
+        assert_eq!(
+            mel_for(app, "bridge").as_deref(),
+            Some("polyBridgeEdge -dv 0 -ctp 0 -d 0 -sd 0 -td 0 -twt 0 -tp 1 -sma 30;")
+        );
+        assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("polyDelEdge -cv true;"));
+        setup(app, Sc::Vertex);
+        assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("polyDelVertex;"));
+        setup(app, Sc::Face);
+        assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("polyDelFacet;"));
+        setup(app, Sc::Object);
+        assert_eq!(mel_for(app, "deleteEdgeVertex").as_deref(), Some("delete;"));
+    }
+
+    #[test]
+    fn bridge_falls_back_to_fill_hole_only_for_one_border_loop() {
+        let mut h = app();
+        let app = h.state_mut();
+        app.s = Scene::new();
+        app.exec_mel("polyPlane -n p -sx 1 -sy 1 -w 2 -h 2;", false).unwrap();
+        let id = app.s.find("p").unwrap();
+        let mesh = app.s.node(&id).unwrap().mesh().unwrap().mesh.clone();
+        let loops = mesh.boundary_loops();
+        assert_eq!(loops.len(), 1);
+        let edges: Vec<(u32, u32)> = (0..loops[0].len()).map(|i| inca_core::mesh::epair(loops[0][i], loops[0][(i + 1) % loops[0].len()])).collect();
+        let select_edges = |app: &mut IncaApp, edges: &[(u32, u32)]| {
+            app.s.comp_mode = Some(CompMode::Edge);
+            app.s.comp.entry(id.clone()).or_default().e = edges.iter().map(|&(a, b)| inca_core::mesh::epair(a, b)).collect();
+            app.s.select(std::slice::from_ref(&id), SelMode::Replace);
+            app.s.set_hilite(std::slice::from_ref(&id));
+        };
+        select_edges(app, &edges);
+        assert_eq!(mel_for(app, "bridge").as_deref(), Some("polyCloseBorder;"));
+        select_edges(app, &edges[..1]);
+        assert_eq!(mel_for(app, "bridge").as_deref(), Some("polyCloseBorder;"), "one border edge selects its hole");
+        select_edges(app, &edges[..2]);
+        assert!(mel_for(app, "bridge").unwrap().starts_with("polyBridgeEdge "), "an open chain still bridges");
+        select_edges(app, &edges);
+        app.s.comp_mode = Some(CompMode::Face);
+        assert!(mel_for(app, "bridge").unwrap().starts_with("polyBridgeEdge "), "face mode never falls back to Fill Hole");
+        app.exec_mel("polyPlane -n grid -sx 2 -sy 1 -w 2 -h 2;", false).unwrap();
+        let gid = app.s.find("grid").unwrap();
+        let gmesh = app.s.node(&gid).unwrap().mesh().unwrap().mesh.clone();
+        let gtopo = gmesh.topo();
+        let inner = gtopo.edges.iter().enumerate().find(|(e, _)| gtopo.edge_faces[*e].len() == 2).unwrap().1;
+        app.s.comp_mode = Some(CompMode::Edge);
+        app.s.comp.entry(gid.clone()).or_default().e.insert(inca_core::mesh::epair(inner.0, inner.1));
+        app.s.select(std::slice::from_ref(&gid), SelMode::Replace);
+        app.s.set_hilite(std::slice::from_ref(&gid));
+        assert!(mel_for(app, "bridge").unwrap().starts_with("polyBridgeEdge "), "interior edges never trigger Fill Hole");
+    }
+
+    #[test]
+    fn bridge_action_fills_a_single_hole_loop() {
+        let mut h = app();
+        let app = h.state_mut();
+        app.s = Scene::new();
+        app.exec_mel("polyPlane -n p -sx 1 -sy 1 -w 2 -h 2; select -r p.e[*];", false).unwrap();
+        app.action("bridge");
+        let id = app.s.find("p").unwrap();
+        assert_eq!(app.s.node(&id).unwrap().mesh().unwrap().mesh.f.len(), 2, "the quad hole gets a face");
+        let hist = app.s.history_metas(&id);
+        assert!(hist.iter().any(|h| h.ty == "polyCloseBorder"));
+        assert!(hist.iter().all(|h| h.ty != "polyBridgeEdge"));
+        assert!(!app.show_manips_tool && app.inview.is_none(), "Fill Hole does not switch to Show Manipulator");
+    }
+
+    #[test]
+    fn bridge_action_switches_to_show_manipulator() {
+        let mut h = app();
+        let app = h.state_mut();
+        app.s = Scene::new();
+        app.exec_mel(
+            "polyPlane -n a -sx 1 -sy 1 -w 2 -h 2; polyPlane -n b -sx 1 -sy 1 -w 2 -h 2; move -r 4 0 0 b; polyUnite -n mesh a b; select -r mesh.e[*];",
+            false,
+        )
+        .unwrap();
+        assert!(mel_for(app, "bridge").unwrap().starts_with("polyBridgeEdge "));
+        app.action("bridge");
+        let id = app.s.find("mesh").unwrap();
+        let hist = app.s.history_metas(&id);
+        let idx = hist.iter().position(|h| h.ty == "polyBridgeEdge").expect("bridge history node");
+        assert_eq!(app.inview, Some((id.clone(), idx)));
+        assert_eq!(app.manip_node, Some((id.clone(), idx)));
+        assert!(app.show_manips_tool && app.tool == Tool::Select);
+        assert!(app.extrude_manip.is_none() && app.polycut_manip.is_none());
+        // T recalls the bridge node's Show Manipulator after another tool is chosen.
+        app.set_tool(Tool::Move);
+        assert!(app.inview.is_none());
+        assert_eq!(app.manip_node, Some((id.clone(), idx)));
+        app.show_manipulator();
+        assert_eq!(app.inview, Some((id.clone(), idx)));
+        assert!(app.show_manips_tool);
+    }
+
+    #[test]
+    fn bridge_options_emit_all_maya_tool_flags() {
+        let mut h = app();
+        let app = h.state_mut();
+        setup(app, Sc::Edge);
+        let o = app.options.entry("bridge".into()).or_default();
+        for (k, v) in [("divisions", 2.0), ("curveType", 1.0), ("direction", 1.0), ("sourceDirection", 1.0), ("targetDirection", 1.0), ("twist", 45.0), ("taper", 0.5), ("smoothingAngle", 60.0)] {
+            o.insert(k.into(), v);
+        }
+        assert_eq!(
+            mel_for(app, "bridge").as_deref(),
+            Some("polyBridgeEdge -dv 2 -ctp 1 -d 1 -sd 1 -td 1 -twt 45 -tp 0.5 -sma 60;")
+        );
+    }
+
+    /// Issue #92: Delete Edge/Vertex and Delete act on the selected components, never the mesh.
+    #[test]
+    fn issue92_delete_actions_remove_components_not_the_mesh() {
+        let mut h = app();
+        let app = h.state_mut();
+        let plane = |app: &mut IncaApp| {
+            app.s = Scene::new();
+            app.exec_mel("polyPlane -n p -sx 2 -sy 2 -w 4 -h 4;", false).unwrap();
+            let id = app.s.find("p").unwrap();
+            let mesh = app.s.node(&id).unwrap().mesh().unwrap().mesh.clone();
+            let topo = mesh.topo();
+            let picks: Vec<String> = topo
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(_, &(a, b))| {
+                    let (pa, pb) = (mesh.v[a as usize], mesh.v[b as usize]);
+                    pa.x.abs() < 1e-6 && pb.x.abs() < 1e-6 && pa.y.abs() < 1e-6 && pb.y.abs() < 1e-6 && !(pa.z.abs() > 1.9 && pb.z.abs() > 1.9)
+                })
+                .map(|(i, _)| format!("p.e[{i}]"))
+                .collect();
+            assert_eq!(picks.len(), 2, "two vertical inner edges");
+            (id, picks.join(" "))
+        };
+
+        // Ctrl+Delete (Delete Edge/Vertex) in edge mode dissolves the loop and its winged vertices
+        let (id, picks) = plane(app);
+        app.set_comp_mode(Some(CompMode::Edge));
+        app.exec_mel(&format!("select -r {picks};"), false).unwrap();
+        app.action("deleteEdgeVertex");
+        let m = &app.s.node(&id).unwrap().mesh().unwrap().mesh;
+        assert_eq!((m.v.len(), m.topo().edges.len(), m.f.len()), (6, 7, 2));
+
+        // plain Delete in edge mode keeps the winged vertices
+        let (id, picks) = plane(app);
+        app.set_comp_mode(Some(CompMode::Edge));
+        app.exec_mel(&format!("select -r {picks};"), false).unwrap();
+        app.action("deleteSel");
+        let m = &app.s.node(&id).unwrap().mesh().unwrap().mesh;
+        assert_eq!((m.v.len(), m.topo().edges.len(), m.f.len()), (9, 10, 2));
+
+        // Delete in vertex mode removes only winged vertices; the faces turn into triangles
+        let (id, _) = plane(app);
+        app.set_comp_mode(Some(CompMode::Vertex));
+        app.exec_mel("select -r p.vtx[*];", false).unwrap();
+        app.action("deleteSel");
+        let m = &app.s.node(&id).unwrap().mesh().unwrap().mesh;
+        assert_eq!((m.v.len(), m.topo().edges.len(), m.f.len()), (5, 8, 4));
+
+        // deleting a single plane corner turns its quad into a triangle instead of dropping it
+        let (id, _) = plane(app);
+        app.set_comp_mode(Some(CompMode::Vertex));
+        app.exec_mel("select -r p.vtx[0];", false).unwrap();
+        app.action("deleteEdgeVertex");
+        let m = &app.s.node(&id).unwrap().mesh().unwrap().mesh;
+        assert_eq!((m.v.len(), m.topo().edges.len(), m.f.len()), (8, 11, 4));
+    }
+
+    /// Issue #48: Maya's Bevel tool defaults to world-space offset, so scaling the object
+    /// beforehand doesn't stretch the bevel.
+    #[test]
+    fn bevel_action_ignores_object_scale_like_maya() {
+        let mut h = app();
+        let app = h.state_mut();
+        app.s = Scene::new();
+        app.exec_mel("polyCube -n c; scale 3 1 1 c; select -r c;", false).unwrap();
+        assert!(mel_for(app, "bevel").unwrap().contains("-worldSpace 1"));
+        app.action("bevel");
+        let id = app.s.find("c").unwrap();
+        let wm = app.s.world_matrix(&id);
+        let m = &app.s.node(&id).unwrap().mesh().unwrap().mesh;
+        let xs: Vec<f64> = {
+            let mut v: Vec<f64> = m.v.iter().map(|p| (wm.transform_point3(*p).x * 1000.0).round() / 1000.0).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            v.dedup();
+            v
+        };
+        let ys: Vec<f64> = {
+            let mut v: Vec<f64> = m.v.iter().map(|p| (wm.transform_point3(*p).y * 1000.0).round() / 1000.0).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            v.dedup();
+            v
+        };
+        assert_eq!(xs, vec![-1.5, -1.25, 1.25, 1.5]);
+        assert_eq!(ys, vec![-0.5, -0.25, 0.25, 0.5]);
+        // Maya's bevel leaves every edge of the scaled box hard, so the faces shade flat
+        let topo = m.topo();
+        assert!(m.hard_edges(&topo).iter().all(|&h| h), "scaled bevel must stay flat shaded");
+        let normals = m.corner_normals();
+        for (fi, f) in m.f.iter().enumerate() {
+            let n = m.face_normal(fi).normalize_or_zero();
+            assert!(f.iter().enumerate().all(|(ci, _)| normals[fi][ci].dot(n) > 0.9999), "face {fi} has smoothed corner normals");
+        }
     }
 }

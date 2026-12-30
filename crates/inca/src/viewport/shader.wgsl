@@ -164,23 +164,24 @@ struct MeshIn {
     /// bitmask of maps connected from outAlpha (color, rough, metal, emission, alpha, spec, bump)
     @location(14) alpha_src: f32,
 };
+// 14 user inter-stage variables plus front_facing fit the OpenGL limit of 15.
 struct MeshOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
-    @location(3) uv: vec2<f32>,
-    @location(4) tex: vec2<f32>,
-    @location(5) emission: vec3<f32>,
-    @location(6) aux: vec4<f32>,
-    @location(7) extra: vec4<f32>,
-    @location(8) uv_rough: vec2<f32>,
-    @location(9) uv_metal: vec2<f32>,
-    @location(10) uv_emit: vec2<f32>,
-    @location(11) uv_alpha: vec2<f32>,
-    @location(12) uv_spec: vec2<f32>,
-    @location(13) uv_bump: vec2<f32>,
-    @location(14) @interpolate(flat) alpha_src: u32,
+    /// xy = uv, zw = tex (x = texture layer, y = scalar tint)
+    @location(3) uv_tex: vec4<f32>,
+    @location(4) emission: vec3<f32>,
+    @location(5) aux: vec4<f32>,
+    @location(6) extra: vec4<f32>,
+    @location(7) uv_rough: vec2<f32>,
+    @location(8) uv_metal: vec2<f32>,
+    @location(9) uv_emit: vec2<f32>,
+    @location(10) uv_alpha: vec2<f32>,
+    @location(11) uv_spec: vec2<f32>,
+    @location(12) uv_bump: vec2<f32>,
+    @location(13) @interpolate(flat) alpha_src: u32,
 };
 
 @vertex
@@ -191,8 +192,7 @@ fn vs_mesh(v: MeshIn) -> MeshOut {
     o.clip = frame.view_proj * w;
     o.normal = (draw.normal * vec4(v.normal, 0.0)).xyz;
     o.color = v.color;
-    o.uv = v.uv;
-    o.tex = v.tex;
+    o.uv_tex = vec4<f32>(v.uv, v.tex);
     o.emission = v.emission;
     o.aux = v.aux;
     o.extra = v.extra;
@@ -653,15 +653,17 @@ fn fs_mesh(i: MeshOut, @builtin(front_facing) ff: bool) -> @location(0) vec4<f32
     // is uniform per draw, so implicit derivatives (mip selection, bump) are well defined.
     if (draw.params2.w > 0.5) {
         let flags = i.alpha_src;
-        let color_texel = textureSample(tex_array, tex_samp, i.uv, i32(max(i.tex.x, 0.0)));
+        let uv0 = i.uv_tex.xy;
+        let tex0 = i.uv_tex.zw;
+        let color_texel = textureSample(tex_array, tex_samp, uv0, i32(max(tex0.x, 0.0)));
         let rough_texel = textureSample(tex_array, tex_samp, i.uv_rough, i32(max(i.aux.x, 0.0)));
         let metal_texel = textureSample(tex_array, tex_samp, i.uv_metal, i32(max(i.aux.y, 0.0)));
         let emission_texel = textureSample(tex_array, tex_samp, i.uv_emit, i32(max(i.aux.z, 0.0)));
         let alpha_texel = textureSample(tex_array, tex_samp, i.uv_alpha, i32(max(i.aux.w, 0.0)));
         let spec_texel = textureSample(tex_array, tex_samp, i.uv_spec, i32(max(i.extra.x, 0.0)));
-        if (i.tex.x >= 0.0) {
+        if (tex0.x >= 0.0) {
             // `m.color = white * base/diffuse`, so the map is tinted by the material scalar
-            base = map_vec3(color_texel, (flags & 1u) != 0u) * i.tex.y;
+            base = map_vec3(color_texel, (flags & 1u) != 0u) * tex0.y;
         }
         if (i.aux.x >= 0.0) {
             // three.js roughnessMap reads G; outAlpha uses alpha instead

@@ -159,6 +159,63 @@ impl Curve {
         c
     }
 
+    fn eval_point(&self, t: f64) -> DVec3 {
+        let t = t.clamp(0.0, 1.0);
+        let c = &self.cvs;
+        if c.is_empty() {
+            return DVec3::ZERO;
+        }
+        if c.len() == 1 {
+            return c[0];
+        }
+        if self.kind == "arc" || self.kind == "ep" {
+            let pts = self.sample(16);
+            let f = t * (pts.len() - 1) as f64;
+            let i = (f.floor() as usize).min(pts.len().saturating_sub(2));
+            return pts[i].lerp(pts[i + 1], f - i as f64);
+        }
+        if self.degree <= 1 && !self.periodic() {
+            let f = t * (c.len() - 1) as f64;
+            let i = (f.floor() as usize).min(c.len() - 2);
+            return c[i].lerp(c[i + 1], f - i as f64);
+        }
+        let p = self.degree.min(c.len() - 1);
+        if self.periodic() {
+            let mut cvs = c.clone();
+            cvs.extend_from_slice(&c[..p]);
+            let n = cvs.len();
+            let kv: Vec<f64> = (0..n + p + 1).map(|i| i as f64).collect();
+            let u = (p as f64 + t * (n - p) as f64).min(n as f64 - 1e-9);
+            return de_boor(&cvs, p, &kv, u);
+        }
+        if t >= 1.0 - 1e-12 {
+            return c[c.len() - 1];
+        }
+        let n = c.len();
+        let kv = knots(n, p);
+        let umax = (n - p) as f64;
+        de_boor(c, p, &kv, (t * umax).min(umax - 1e-9))
+    }
+
+    /// Point and unit tangent at normalized parameter `t` (0..1), used by curve-driven tools.
+    pub fn point_tangent(&self, t: f64) -> (DVec3, DVec3) {
+        let t = t.clamp(0.0, 1.0);
+        let p = self.eval_point(t);
+        let h = 1e-4;
+        let a = self.eval_point((t - h).max(0.0));
+        let b = self.eval_point((t + h).min(1.0));
+        let mut tan = (b - a).normalize_or_zero();
+        if tan.length_squared() < 0.5 {
+            if let Some(next) = self.cvs.get(1) {
+                tan = (*next - self.cvs[0]).normalize_or_zero();
+            }
+            if tan.length_squared() < 0.5 {
+                tan = DVec3::X;
+            }
+        }
+        (p, tan)
+    }
+
     /// Resample to `spans` uniform spans (Rebuild Curve).
     pub fn rebuilt(&self, spans: usize, degree: usize) -> Curve {
         let pts = self.sample(16);

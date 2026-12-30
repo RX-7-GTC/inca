@@ -29,7 +29,16 @@ pub const SPECS: &[(&str, &[Opt])] = &[
     ("mirror", &[o("axis", "Mirror axis", Kind::Radio(XYZ), 0.0), o("merge", "Merge border vertices", Kind::Bool, 1.0), o("threshold", "Merge threshold", Kind::Float, 0.001)]),
     ("addDivisions", &[o("divisions", "Subdivision levels", Kind::Int, 1.0)]),
     ("extrude", &[o("thickness", "Thickness", Kind::Float, 0.0), o("offset", "Offset", Kind::Float, 0.0), o("divisions", "Divisions", Kind::Int, 1.0), o("keepFacesTogether", "Keep faces together", Kind::Bool, 1.0)]),
-    ("bridge", &[o("divisions", "Divisions", Kind::Int, 0.0)]),
+    ("bridge", &[
+        o("curveType", "Bridge type", Kind::Radio(&["Linear", "Smooth", "Smooth + Curve"]), 0.0),
+        o("direction", "Bridge direction", Kind::Radio(&["Automatic", "Custom"]), 0.0),
+        o("sourceDirection", "Source direction", Kind::Radio(&["+", "-"]), 0.0),
+        o("targetDirection", "Target direction", Kind::Radio(&["+", "-"]), 0.0),
+        o("twist", "Twist", Kind::Float, 0.0),
+        o("taper", "Taper", Kind::Float, 1.0),
+        o("divisions", "Divisions", Kind::Int, 0.0),
+        o("smoothingAngle", "Smoothing angle", Kind::Float, 30.0),
+    ]),
     ("bevel", &[
         o("fraction", "Fraction", Kind::Float, 0.5),
         o("segments", "Segments", Kind::Int, 1.0),
@@ -107,7 +116,9 @@ pub fn dialog(app: &mut IncaApp, ctx: &egui::Context) {
                 let v = vals.get_mut(o.key).unwrap();
                 match o.kind {
                     Kind::Float => {
-                        ui.add(egui::DragValue::new(v).speed(0.01).max_decimals(4));
+                        // twist is an angle in degrees: drag it coarser than the other float options
+                        let speed = if o.key == "twist" { 0.5 } else { 0.01 };
+                        ui.add(egui::DragValue::new(v).speed(speed).max_decimals(4));
                     }
                     Kind::Int => {
                         let mut i = *v as i64;

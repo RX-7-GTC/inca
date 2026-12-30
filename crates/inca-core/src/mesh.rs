@@ -7,6 +7,7 @@
 use crate::math::{Aabb, DMat3, DMat4, DQuat, DVec2, DVec3, Ray};
 use serde::{Deserialize, Serialize};
 use crate::bevel_uv_template::{BOUNDARY, CHART, PATCH, STRIP, TEMPLATE};
+use crate::curves::Curve;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Numeric edge key as used by the JS app (a * 2^21 + b with a < b).
@@ -962,11 +963,68 @@ pub fn op_bevel_params(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> 
     let mut clamped = *p;
     clamped.segments = clamped.segments.max(1);
     let p = &clamped;
-    if p.chamfer {
-        bevel_round(pm, edges, p)
+    let (mut out, inherit) = if p.chamfer {
+        (bevel_round(pm, edges, p), true)
+    } else if let Some(o) = bevel_sharp_all_edges(pm, edges, p) {
+        // The quad-grid path rebuilds every face, so no edge survives from the input.
+        (o, false)
     } else {
-        bevel_sharp(pm, edges, p)
+        (bevel_sharp(pm, edges, p), true)
+    };
+    finish_bevel_smoothing(pm, &mut out.mesh, p.smoothing_angle, inherit);
+    out
+}
+
+/// Assign explicit hard/soft flags to a bevel result like Maya's polyBevel3: edges that survive
+/// from the input (possibly trimmed to a shorter segment along an original edge) keep their
+/// input hardness; every new edge is hard when its faces meet at or beyond `smoothing_angle` in
+/// the space the bevel was built in. `out` is already compacted, so source vertices are matched
+/// by position (for world-space bevels both meshes are in world space here).
+fn finish_bevel_smoothing(src: &PolyMesh, out: &mut PolyMesh, smoothing_angle: f64, inherit: bool) {
+    let src_topo = src.topo();
+    let src_hard = src.hard_edges(&src_topo);
+    let mut src_at: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    for (i, p) in src.v.iter().enumerate() {
+        src_at.entry(point_key(*p)).or_insert(i as u32);
     }
+    let topo = out.topo();
+    let fnorm: Vec<DVec3> = (0..out.f.len()).map(|i| out.face_normal(i).normalize_or_zero()).collect();
+    let angle = smoothing_angle.clamp(0.0, 180.0);
+    let on_segment = |p: DVec3, p0: DVec3, p1: DVec3| -> bool {
+        let seg = p1 - p0;
+        let len2 = seg.length_squared();
+        if len2 < 1e-24 {
+            return false;
+        }
+        let t = (p - p0).dot(seg) / len2;
+        (-1e-6..=1.0 + 1e-6).contains(&t) && (p0 + seg * t).distance(p) <= 1e-6 * seg.length().max(1.0)
+    };
+    let mut map = BTreeMap::new();
+    for (ei, &(a, b)) in topo.edges.iter().enumerate() {
+        let mut inherited = None;
+        if inherit {
+            for (v, other) in [(a, b), (b, a)] {
+                let Some(&sk) = src_at.get(&point_key(out.v[v as usize])) else { continue };
+                for &se in &src_topo.vert_edges[sk as usize] {
+                    let (c, d) = src_topo.edges[se];
+                    let far = if c == sk { d } else { c };
+                    if on_segment(out.v[other as usize], src.v[sk as usize], src.v[far as usize]) {
+                        inherited = Some(src_hard[se]);
+                        break;
+                    }
+                }
+                if inherited.is_some() {
+                    break;
+                }
+            }
+        }
+        let is_hard = inherited.unwrap_or_else(|| match topo.edge_faces[ei].as_slice() {
+            [f, g] if f != g => fnorm[*f].dot(fnorm[*g]).clamp(-1.0, 1.0).acos().to_degrees() >= angle - 1e-9,
+            _ => true,
+        });
+        map.insert(ekey(a, b).to_string(), is_hard);
+    }
+    out.edge_hard = Some(map);
 }
 
 /// Rounded (Chamfer On) bevel: the original path with the arc/contour corner patch.
@@ -1122,9 +1180,6 @@ fn bevel_sharp_all_edges(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -
 }
 
 fn bevel_sharp(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> OpOut {
-    if let Some(out) = bevel_sharp_all_edges(pm, edges, p) {
-        return out;
-    }
     if let Some(mut out) = bevel_sharp_corner(pm, edges, p) {
         fill_bevel_uvs(pm, &mut out.mesh, &[], &[], &[], &[], true);
         out
@@ -4527,53 +4582,199 @@ pub fn op_delete_faces(pm: &PolyMesh, faces: &[usize]) -> PolyMesh {
     m
 }
 
-pub fn op_delete_vertices(pm: &PolyMesh, verts: &[u32]) -> PolyMesh {
-    let del: HashSet<u32> = verts.iter().copied().collect();
-    let faces: Vec<usize> = (0..pm.f.len()).filter(|&i| pm.f[i].iter().any(|v| del.contains(v))).collect();
-    op_delete_faces(pm, &faces)
+/// Drop vertices from every face, keeping each face's per-corner UVs in step.
+fn drop_face_verts(m: &mut PolyMesh, drop: &HashSet<u32>) {
+    for fi in 0..m.f.len() {
+        if !m.f[fi].iter().any(|v| drop.contains(v)) {
+            continue;
+        }
+        let old_f = std::mem::take(&mut m.f[fi]);
+        let old_uv = m.uv.as_mut().and_then(|u| u[fi].take());
+        let mut nf = Vec::with_capacity(old_f.len());
+        let mut nuv = old_uv.as_ref().map(|_| Vec::with_capacity(old_f.len()));
+        for (k, &v) in old_f.iter().enumerate() {
+            if drop.contains(&v) {
+                continue;
+            }
+            nf.push(v);
+            if let (Some(uv), Some(nuv)) = (old_uv.as_ref(), nuv.as_mut()) {
+                if let Some(p) = uv.get(k) {
+                    nuv.push(*p);
+                }
+            }
+        }
+        m.f[fi] = nf;
+        if let (Some(u), Some(nuv)) = (m.uv.as_mut(), nuv) {
+            u[fi] = Some(nuv);
+        }
+    }
 }
 
-/// Delete edges by merging the faces on either side.
-pub fn op_delete_edges(pm: &PolyMesh, edges: &[(u32, u32)]) -> PolyMesh {
+/// Maya `polyDelVertex`: delete selected winged vertices (connected to exactly two edges) in
+/// index order, skipping any whose removal would leave an adjacent face with fewer than three
+/// vertices. Other vertices are left alone.
+pub fn op_delete_vertices(pm: &PolyMesh, verts: &[u32]) -> PolyMesh {
     let mut m = pm.clone();
-    for &(a, b) in edges {
+    let mut sel: Vec<u32> = verts.to_vec();
+    sel.sort_unstable();
+    sel.dedup();
+    let mut dropped = false;
+    for v in sel {
         let topo = m.topo();
+        if topo.vert_edges.get(v as usize).map_or(true, |e| e.len() != 2) {
+            continue;
+        }
+        if topo.vert_faces[v as usize].iter().any(|&fi| m.f[fi].len() <= 3) {
+            continue;
+        }
+        let one: HashSet<u32> = std::iter::once(v).collect();
+        drop_face_verts(&mut m, &one);
+        dropped = true;
+    }
+    if dropped {
+        m.clean_faces();
+        m.compact();
+    }
+    m
+}
+
+/// Maya `polyDelEdge`: dissolve interior edges, merging the faces in each region connected through
+/// selected edges into one face bounded by its outline. Border edges are ignored. A region with no
+/// outline left (every edge of a closed shell selected) is removed. `clean_vertices` then removes
+/// winged vertices (two edges) that were endpoints of deleted edges.
+pub fn op_delete_edges(pm: &PolyMesh, edges: &[(u32, u32)], clean_vertices: bool) -> PolyMesh {
+    let mut m = pm.clone();
+    let topo = m.topo();
+    let nf = m.f.len();
+    let mut parent: Vec<usize> = (0..nf).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut touched: HashSet<u32> = HashSet::new();
+    for &(a, b) in edges {
         let Some(e) = topo.edge(a, b) else { continue };
         let ef = &topo.edge_faces[e];
         if ef.len() != 2 {
             continue;
         }
-        let (f1, f2) = (ef[0], ef[1]);
-        let fa = m.f[f1].clone();
-        let fb = m.f[f2].clone();
-        // fa has a->b or b->a; rotate so the shared edge is last
-        let rot = |f: &Vec<u32>, x: u32, y: u32| -> Option<Vec<u32>> {
-            let n = f.len();
-            let i = f.iter().position(|&v| v == x)?;
-            if f[(i + 1) % n] != y {
-                return None;
-            }
-            Some((0..n).map(|k| f[(i + 1 + k) % n]).collect())
-        };
-        let (ra, rb) = match (rot(&fa, a, b), rot(&fb, b, a)) {
-            (Some(ra), Some(rb)) => (ra, rb),
-            _ => match (rot(&fa, b, a), rot(&fb, a, b)) {
-                (Some(ra), Some(rb)) => (ra, rb),
-                _ => continue,
-            },
-        };
-        // ra = [y ... x], rb = [x ... y]
-        let mut merged = ra.clone();
-        merged.extend(rb[1..rb.len() - 1].iter().copied());
-        m.f[f1] = merged;
-        if let Some(uv) = &mut m.uv {
-            uv[f1] = None;
+        let (ra, rb) = (find(&mut parent, ef[0]), find(&mut parent, ef[1]));
+        if ra != rb {
+            parent[ra] = rb;
         }
-        let keep: Vec<bool> = (0..m.f.len()).map(|i| i != f2).collect();
-        m.retain_faces(&keep);
+        touched.insert(a);
+        touched.insert(b);
     }
+    if touched.is_empty() {
+        return m;
+    }
+    let mut regions: HashMap<usize, Vec<usize>> = HashMap::new();
+    for fi in 0..nf {
+        let r = find(&mut parent, fi);
+        regions.entry(r).or_default().push(fi);
+    }
+    let mut keep = vec![true; nf];
+    let mut merged: Vec<(usize, Vec<u32>)> = vec![];
+    for mut faces in regions.into_values() {
+        if faces.len() < 2 {
+            continue;
+        }
+        faces.sort_unstable();
+        // Region outline: directed face edges with opposite pairs inside the region cancelled.
+        let mut counts: BTreeMap<(u32, u32), (usize, usize)> = BTreeMap::new();
+        for &fi in &faces {
+            let f = &m.f[fi];
+            for i in 0..f.len() {
+                let (a, b) = epair(f[i], f[(i + 1) % f.len()]);
+                let c = counts.entry((a, b)).or_default();
+                if (f[i], f[(i + 1) % f.len()]) == (a, b) {
+                    c.0 += 1;
+                } else {
+                    c.1 += 1;
+                }
+            }
+        }
+        let mut next: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (&(lo, hi), &(fwd, rev)) in &counts {
+            let cancel = fwd.min(rev);
+            for _ in 0..(fwd - cancel) {
+                next.entry(lo).or_default().push(hi);
+            }
+            for _ in 0..(rev - cancel) {
+                next.entry(hi).or_default().push(lo);
+            }
+        }
+        let mut loops: Vec<Vec<u32>> = vec![];
+        let mut simple = true;
+        loop {
+            let Some(s) = next.iter().find(|(_, v)| !v.is_empty()).map(|(&k, _)| k) else { break };
+            let mut cyc = vec![s];
+            let mut cur = s;
+            loop {
+                let Some(vs) = next.get_mut(&cur) else { simple = false; break };
+                let Some(nx) = vs.pop() else { simple = false; break };
+                if nx == s {
+                    break;
+                }
+                if cyc.contains(&nx) {
+                    simple = false;
+                    break;
+                }
+                cyc.push(nx);
+                cur = nx;
+            }
+            if !simple || cyc.len() < 3 {
+                simple = false;
+                break;
+            }
+            loops.push(cyc);
+            if loops.len() > 1 {
+                simple = false;
+                break;
+            }
+        }
+        if !simple {
+            // shortcut: annular edge rings (two boundary loops) stay unmerged; Maya emits a
+            // pinched two-loop n-gon there, upgrade if such selections matter.
+            continue;
+        }
+        if loops.is_empty() {
+            for &fi in &faces {
+                keep[fi] = false;
+            }
+        } else {
+            let face = loops.pop().unwrap();
+            merged.push((faces[0], face));
+            for &fi in &faces[1..] {
+                keep[fi] = false;
+            }
+        }
+    }
+    if merged.is_empty() && keep.iter().all(|&k| k) {
+        return m;
+    }
+    for (fi, face) in merged {
+        m.f[fi] = face;
+        if let Some(uv) = &mut m.uv {
+            uv[fi] = None;
+        }
+    }
+    m.retain_faces(&keep);
     m.clean_faces();
-    // remove 2-valent verts left on straight lines
+    if clean_vertices && !touched.is_empty() {
+        let topo = m.topo();
+        let winged: HashSet<u32> = touched
+            .into_iter()
+            .filter(|&v| topo.vert_edges.get(v as usize).is_some_and(|e| e.len() == 2))
+            .collect();
+        if !winged.is_empty() {
+            drop_face_verts(&mut m, &winged);
+            m.clean_faces();
+        }
+    }
     m.compact();
     m
 }
@@ -4885,66 +5086,641 @@ pub fn op_mirror(pm: &PolyMesh, axis: usize, position: f64, merge: bool, thresho
     m
 }
 
-/// Bridge two border edge loops (or two faces) with quads.
-pub fn op_bridge(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u32)]>, divisions: u32) -> PolyMesh {
-    let mut m = pm.clone();
-    let (la, lb): (Vec<u32>, Vec<u32>) = if let Some(fs) = faces.filter(|f| f.len() == 2) {
-        let a = pm.f[fs[0]].clone();
-        let b = pm.f[fs[1]].clone();
-        m = op_delete_faces_keep_verts(&m, fs);
-        (a, b)
-    } else if let Some(es) = edges {
-        let set: HashSet<(u32, u32)> = es.iter().map(|&(a, b)| epair(a, b)).collect();
-        let loops: Vec<Vec<u32>> = pm
-            .boundary_loops()
-            .into_iter()
-            .filter(|l| {
-                let n = l.len();
-                (0..n).any(|i| set.contains(&epair(l[i], l[(i + 1) % n])))
-            })
-            .collect();
-        if loops.len() != 2 {
-            return m;
+const BRIDGE_EDGE_ERR: &str = "Invalid selection : polyBridgeEdge requires equal number of border edges to be selected for source and target selection.";
+
+/// Maya `polyBridgeEdge` options. Defaults match the command/node defaults.
+#[derive(Clone, Debug)]
+pub struct BridgeOpts {
+    pub divisions: u32,
+    pub bridge_offset: i32,
+    pub start_vert1: i32,
+    pub start_vert2: i32,
+    pub smoothing_angle: f64,
+    pub twist: f64,
+    pub taper: f64,
+    pub curve_type: u32,
+    pub direction: u32,
+    pub source_direction: u32,
+    pub target_direction: u32,
+    pub reverse: bool,
+    pub input_curve: Option<Curve>,
+    /// Taper ramp keys `(position 0..1, scale, interp)`; empty means constant 1.
+    pub taper_curve: Vec<(f64, f64, u32)>,
+}
+
+impl Default for BridgeOpts {
+    fn default() -> Self {
+        BridgeOpts {
+            divisions: 1,
+            bridge_offset: 0,
+            start_vert1: -1,
+            start_vert2: -1,
+            smoothing_angle: 30.0,
+            twist: 0.0,
+            taper: 1.0,
+            curve_type: 0,
+            direction: 0,
+            source_direction: 0,
+            target_direction: 0,
+            reverse: false,
+            input_curve: None,
+            taper_curve: vec![],
         }
-        (loops[0].clone(), loops[1].clone())
+    }
+}
+
+struct BridgeEdgePlan {
+    a: Vec<u32>,
+    a_pos: Vec<usize>,
+    b: Vec<u32>,
+    b_pos: Vec<usize>,
+}
+
+/// Start a partial selected chain at the gap so cyclic loop indices follow the chain order.
+fn order_loop_positions(loop_len: usize, mut pos: Vec<usize>) -> Vec<usize> {
+    pos.sort_unstable();
+    pos.dedup();
+    let k = pos.len();
+    if k == 0 || k == loop_len {
+        return pos;
+    }
+    let (mut best_gap, mut start) = (0, 0);
+    for i in 0..k {
+        let cur = pos[i];
+        let next = pos[(i + 1) % k];
+        let gap = if next > cur { next - cur } else { loop_len - cur + next };
+        if gap > best_gap {
+            best_gap = gap;
+            start = (i + 1) % k;
+        }
+    }
+    (0..k).map(|j| pos[(start + j) % k]).collect()
+}
+
+fn bridge_edge_plan(pm: &PolyMesh, edges: &[(u32, u32)]) -> Result<BridgeEdgePlan, String> {
+    if edges.is_empty() {
+        return Err(BRIDGE_EDGE_ERR.into());
+    }
+    let topo = pm.topo();
+    let sel: HashSet<(u32, u32)> = edges.iter().map(|&(a, b)| epair(a, b)).collect();
+    for &(a, b) in &sel {
+        let Some(e) = topo.edge(a, b) else { return Err(BRIDGE_EDGE_ERR.into()) };
+        if topo.edge_faces[e].len() != 1 {
+            return Err(BRIDGE_EDGE_ERR.into());
+        }
+    }
+    let loops = pm.boundary_loops();
+    let mut hits: Vec<(&Vec<u32>, Vec<usize>)> = loops
+        .iter()
+        .filter_map(|l| {
+            let n = l.len();
+            let p: Vec<usize> = (0..n).filter(|&i| sel.contains(&epair(l[i], l[(i + 1) % n]))).collect();
+            (!p.is_empty()).then_some((l, p))
+        })
+        .collect();
+    if hits.len() != 2 || hits[0].1.len() != hits[1].1.len() {
+        return Err(BRIDGE_EDGE_ERR.into());
+    }
+    let (a, a_raw) = hits.remove(0);
+    let (b, b_raw) = hits.remove(0);
+    let a_pos = order_loop_positions(a.len(), a_raw);
+    let mut b_pos = order_loop_positions(b.len(), b_raw);
+    // Pair the target loop in reverse order so adjacent bridges share their connector edges.
+    b_pos.reverse();
+    Ok(BridgeEdgePlan { a: a.clone(), a_pos, b: b.clone(), b_pos })
+}
+
+/// Check a `polyBridgeEdge` edge selection without changing the mesh.
+pub fn validate_bridge_edges(pm: &PolyMesh, edges: &[(u32, u32)]) -> Result<(), String> {
+    bridge_edge_plan(pm, edges).map(|_| ())
+}
+
+/// Source/target centers and forward normals for the implicit guide curve.
+pub struct BridgeGuide {
+    pub cs: DVec3,
+    pub ct: DVec3,
+    pub ns: DVec3,
+    pub nt: DVec3,
+}
+
+/// Maya's whole-loop centre: per axis, the mean of the two smallest and two largest coordinates.
+fn maya_loop_center(m: &PolyMesh, l: &[u32]) -> DVec3 {
+    if l.is_empty() {
+        return DVec3::ZERO;
+    }
+    let mut c = DVec3::ZERO;
+    for axis in 0..3 {
+        let mut v: Vec<f64> = l.iter().map(|&i| m.v[i as usize][axis]).collect();
+        v.sort_by(f64::total_cmp);
+        let n = v.len();
+        c[axis] = (v[0] + v[1] + v[n - 2] + v[n - 1]) * 0.25;
+    }
+    c
+}
+
+/// Selected edge-midpoint average for partial chains, Maya's loop centre for a whole loop.
+fn selected_center(m: &PolyMesh, loops: &[u32], pos: &[usize]) -> DVec3 {
+    let n = loops.len();
+    if pos.len() == n {
+        return maya_loop_center(m, loops);
+    }
+    if pos.is_empty() {
+        return loop_centroid(m, loops);
+    }
+    let mut acc = DVec3::ZERO;
+    for &p in pos {
+        acc += m.v[loops[p] as usize] + m.v[loops[(p + 1) % n] as usize];
+    }
+    acc / (2 * pos.len()) as f64
+}
+
+/// Average of each selected border edge's in-surface direction away from its adjacent face.
+/// Zero for a whole closed loop, where the caller falls back to the loop area normal.
+fn chain_outward_dir(m: &PolyMesh, loops: &[u32], pos: &[usize]) -> DVec3 {
+    let topo = m.topo();
+    let n = loops.len();
+    let mut acc = DVec3::ZERO;
+    for &p in pos {
+        let a = loops[p];
+        let b = loops[(p + 1) % n];
+        let Some(ei) = topo.edge(a, b) else { continue };
+        let Some(&fi) = topo.edge_faces[ei].first() else { continue };
+        let f = &m.f[fi];
+        if f.is_empty() {
+            continue;
+        }
+        let fc = f.iter().fold(DVec3::ZERO, |s, &v| s + m.v[v as usize]) / f.len() as f64;
+        let t = (m.v[b as usize] - m.v[a as usize]).normalize_or_zero();
+        let mut w = (m.v[a as usize] + m.v[b as usize]) * 0.5 - fc;
+        w -= t * w.dot(t);
+        acc += w.normalize_or_zero();
+    }
+    acc
+}
+
+/// Oriented control normal for one side of the implicit Blend path: whole loops use the loop area normal,
+/// partial chains leave the surface across their selected edges (Maya's implied-curve direction).
+fn bridge_side_normal(m: &PolyMesh, loops: &[u32], pos: &[usize], chord: DVec3, fallback: DVec3, target: bool) -> DVec3 {
+    let full = pos.len() == loops.len();
+    let d = if full { DVec3::ZERO } else { chain_outward_dir(m, loops, pos) };
+    let mut n = if d.length_squared() > 1e-18 { d } else { loop_area_vec(m, loops, loop_centroid(m, loops)) };
+    n = n.normalize_or_zero();
+    if n.length_squared() < 0.5 {
+        n = fallback.normalize_or_zero();
+    }
+    if n.length_squared() < 0.5 {
+        n = DVec3::X;
+    }
+    if !target || full {
+        if chord.length_squared() > 1e-12 {
+            if n.dot(chord) < 0.0 {
+                n = -n;
+            }
+        } else if n.dot(fallback) < 0.0 {
+            n = -n;
+        }
     } else {
-        return m;
-    };
-    if la.len() != lb.len() || la.is_empty() {
-        return m;
+        // Partial target: extend toward the source, keeping the outward direction on a tie.
+        let tol = 1e-9 * chord.length().max(1e-12);
+        if n.dot(-chord) < -tol {
+            n = -n;
+        }
+        n = -n;
     }
-    let n = la.len();
-    // align: the loops face each other, so walk b reversed; pick the rotation with the shortest total distance
-    let lb_rev: Vec<u32> = lb.iter().rev().copied().collect();
-    let mut best = (f64::INFINITY, 0);
-    for s in 0..n {
-        let d: f64 = (0..n).map(|i| m.v[la[i] as usize].distance(m.v[lb_rev[(i + s) % n] as usize])).sum();
-        if d < best.0 {
-            best = (d, s);
+    n
+}
+
+/// Centres and oriented control normals for edge-chained bridges (guide curve and partial bridges share this).
+fn bridge_edge_frames(m: &PolyMesh, a: &[u32], a_pos: &[usize], b: &[u32], b_pos: &[usize]) -> (DVec3, DVec3, DVec3, DVec3) {
+    let cs = selected_center(m, a, a_pos);
+    let ct = selected_center(m, b, b_pos);
+    let chord = ct - cs;
+    let ns = bridge_side_normal(m, a, a_pos, chord, DVec3::X, false);
+    let nt = bridge_side_normal(m, b, b_pos, chord, ns, true);
+    (cs, ct, ns, nt)
+}
+
+/// Centers and forward normals of the chosen source/target loops.
+pub fn bridge_guide(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u32)]>) -> Option<BridgeGuide> {
+    if let Some(fs) = faces.filter(|f| f.len() == 2) {
+        let center = |fi: usize| {
+            let f = &pm.f[fi];
+            if f.is_empty() {
+                DVec3::ZERO
+            } else {
+                f.iter().fold(DVec3::ZERO, |acc, &v| acc + pm.v[v as usize]) / f.len() as f64
+            }
+        };
+        let (cs, ct) = (center(fs[0]), center(fs[1]));
+        let chord = ct - cs;
+        let ns = loop_normal_from_vec(pm.face_normal(fs[0]), chord, DVec3::X);
+        let nt = loop_normal_from_vec(pm.face_normal(fs[1]), chord, ns);
+        return Some(BridgeGuide { cs, ct, ns, nt });
+    }
+    let plan = bridge_edge_plan(pm, edges?).ok()?;
+    let (cs, ct, ns, nt) = bridge_edge_frames(pm, &plan.a, &plan.a_pos, &plan.b, &plan.b_pos);
+    Some(BridgeGuide { cs, ct, ns, nt })
+}
+
+/// Maya's implicit degree-5 Bezier guide curve for Smooth (+ Curve) bridges.
+/// The control polygon leaves each loop along its forward normal at quarter-chord steps.
+pub fn bridge_implicit_curve(cs: DVec3, ct: DVec3, ns: DVec3, nt: DVec3) -> Curve {
+    let c = bridge_controls(cs, ct, ns, nt);
+    Curve::new(c.to_vec(), 5, "open", "cv")
+}
+
+/// Round twist steps to the nearest loop step, resolving exact halves to even like Maya.
+fn bridge_round_steps(x: f64) -> i32 {
+    let r = x.round();
+    if (x - r).abs() == 0.5 {
+        (2.0 * (x / 2.0).round()) as i32
+    } else {
+        r as i32
+    }
+}
+
+fn loop_centroid(m: &PolyMesh, l: &[u32]) -> DVec3 {
+    if l.is_empty() {
+        return DVec3::ZERO;
+    }
+    l.iter().fold(DVec3::ZERO, |acc, &v| acc + m.v[v as usize]) / l.len() as f64
+}
+
+fn loop_area_vec(m: &PolyMesh, l: &[u32], center: DVec3) -> DVec3 {
+    if l.is_empty() {
+        return DVec3::ZERO;
+    }
+    (0..l.len()).fold(DVec3::ZERO, |acc, i| {
+        let p0 = m.v[l[i] as usize] - center;
+        let p1 = m.v[l[(i + 1) % l.len()] as usize] - center;
+        acc + p0.cross(p1)
+    })
+}
+
+/// Axis for twist/offset: source-to-target centroid line, or loop normal when loops are concentric/coplanar.
+fn bridge_axis(m: &PolyMesh, a: &[u32], ca: DVec3, cb: DVec3) -> DVec3 {
+    let axis = (cb - ca).normalize_or_zero();
+    if axis.length_squared() > 0.5 {
+        axis
+    } else {
+        loop_area_vec(m, a, ca).normalize_or_zero()
+    }
+}
+
+fn rotate_about_axis(v: DVec3, axis: DVec3, angle: f64) -> DVec3 {
+    if axis.length_squared() < 1e-12 || angle == 0.0 {
+        return v;
+    }
+    let (sin, cos) = angle.sin_cos();
+    v * cos + axis.cross(v) * sin + axis * axis.dot(v) * (1.0 - cos)
+}
+
+fn loop_normal_from_vec(n: DVec3, chord: DVec3, fallback: DVec3) -> DVec3 {
+    let mut n = n.normalize_or_zero();
+    if n.length_squared() < 0.5 {
+        n = fallback.normalize_or_zero();
+    }
+    if n.length_squared() < 0.5 {
+        n = DVec3::X;
+    }
+    if chord.length_squared() > 1e-12 {
+        if n.dot(chord) < 0.0 {
+            n = -n;
+        }
+    } else if n.dot(fallback) < 0.0 {
+        n = -n;
+    }
+    n
+}
+
+fn bezier5(controls: &[DVec3; 6], u: f64) -> DVec3 {
+    let v = 1.0 - u;
+    let b = [v.powi(5), 5.0 * u * v.powi(4), 10.0 * u * u * v.powi(3), 10.0 * u.powi(3) * v * v, 5.0 * u.powi(4) * v, u.powi(5)];
+    controls.iter().zip(b).fold(DVec3::ZERO, |acc, (p, w)| acc + *p * w)
+}
+
+fn bridge_controls(cs: DVec3, ct: DVec3, n_start: DVec3, n_end: DVec3) -> [DVec3; 6] {
+    let d = cs.distance(ct);
+    [cs, cs + n_start * (d * 0.25), cs + n_start * (d * 0.5), ct - n_end * (d * 0.5), ct - n_end * (d * 0.25), ct]
+}
+
+fn bridge_ramp_value(keys: &[(f64, f64, u32)], t: f64) -> f64 {
+    let mut ks: Vec<(f64, f64, u32)> = keys.iter().copied().filter(|k| k.0.is_finite() && k.1.is_finite()).collect();
+    if ks.is_empty() {
+        return 1.0;
+    }
+    ks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if ks.len() == 1 || t <= ks[0].0 {
+        return ks[0].1;
+    }
+    if t >= ks[ks.len() - 1].0 {
+        return ks[ks.len() - 1].1;
+    }
+    for i in 0..ks.len() - 1 {
+        let (p0, v0, interp) = ks[i];
+        let (p1, v1, _) = ks[i + 1];
+        if t >= p0 && t <= p1 {
+            let f = ((t - p0) / (p1 - p0).max(1e-12)).clamp(0.0, 1.0);
+            return match interp {
+                0 => v0,
+                2 => {
+                    let s = f * f * (3.0 - 2.0 * f);
+                    v0 + (v1 - v0) * s
+                }
+                3 => {
+                    let prev = if i > 0 { ks[i - 1].1 } else { v0 };
+                    let next = if i + 2 < ks.len() { ks[i + 2].1 } else { v1 };
+                    let (m0, m1) = (0.5 * (v1 - prev), 0.5 * (next - v0));
+                    let f2 = f * f;
+                    let f3 = f2 * f;
+                    (2.0 * f3 - 3.0 * f2 + 1.0) * v0 + (f3 - 2.0 * f2 + f) * m0 + (-2.0 * f3 + 3.0 * f2) * v1 + (f3 - f2) * m1
+                }
+                _ => v0 + (v1 - v0) * f,
+            };
         }
     }
-    let lb2: Vec<u32> = (0..n).map(|i| lb_rev[(i + best.1) % n]).collect();
-    let steps = divisions + 1;
-    let mut rows: Vec<Vec<u32>> = vec![la.clone()];
+    ks[ks.len() - 1].1
+}
+
+/// Maya 2020 taper scales the source and target copies separately: `(sa, sb)` for row `i` of `k = divisions + 1`.
+fn bridge_taper_sides(k: usize, i: usize, t: f64) -> (f64, f64) {
+    let m = k / 2;
+    if m == 0 {
+        return (1.0, 1.0);
+    }
+    let (j, swap) = if i > m { (k - i, true) } else { (i, false) };
+    let sa = (m as f64 - j as f64 + j as f64 * t) / m as f64;
+    let den = (m - j + 1) as f64 + (j - 1) as f64 * t;
+    let sb = if k % 2 == 0 {
+        t * (1.0 + (m as f64 - 1.0) * t) / den
+    } else {
+        m as f64 * t * t / den
+    };
+    if swap { (sb, sa) } else { (sa, sb) }
+}
+
+/// Shared path and shape for one bridge (linear, Blend or explicit curve).
+struct BridgeGeom {
+    cs: DVec3,
+    ct: DVec3,
+    ns: DVec3,
+    nt: DVec3,
+    axis: DVec3,
+    curve: Option<Curve>,
+    controls: Option<[DVec3; 6]>,
+}
+
+impl BridgeGeom {
+    /// `ns` / `nt` are already oriented into the gap (see `bridge_edge_frames` / `loop_normal_from_vec`).
+    fn new(cs: DVec3, ct: DVec3, ns: DVec3, nt: DVec3, opts: &BridgeOpts) -> Self {
+        let chord = ct - cs;
+        let axis = if chord.length_squared() > 1e-12 { chord.normalize() } else { ns };
+        let curve = (opts.curve_type == 2).then(|| opts.input_curve.clone()).flatten();
+        let controls = if opts.curve_type != 0 && curve.is_none() { Some(bridge_controls(cs, ct, ns, nt)) } else { None };
+        BridgeGeom { cs, ct, ns, nt, axis, curve, controls }
+    }
+
+    /// Row centre at path parameter `u`: the implicit Blend Bezier or the input curve itself.
+    fn center_at(&self, u: f64) -> DVec3 {
+        if let Some(c) = &self.curve {
+            c.point_tangent(u).0
+        } else if let Some(c) = &self.controls {
+            bezier5(c, u)
+        } else {
+            self.cs.lerp(self.ct, u)
+        }
+    }
+
+    fn point(&self, s: DVec3, t: DVec3, i: usize, steps: usize, opts: &BridgeOpts) -> DVec3 {
+        let u = i as f64 / steps as f64;
+        if opts.curve_type == 0 {
+            return s.lerp(t, u);
+        }
+        let taper = opts.taper.max(0.0);
+        let ramp = bridge_ramp_value(&opts.taper_curve, u);
+        let bent = opts.direction == 1 && (opts.source_direction == 1 || opts.target_direction == 1);
+        let spin = if opts.reverse { -1.0 } else { 1.0 };
+        if bent {
+            let dir_s = if opts.source_direction == 1 { -1.0 } else { 1.0 };
+            let dir_t = if opts.target_direction == 1 { -1.0 } else { 1.0 };
+            let half = spin * opts.twist.to_radians() * 0.5;
+            let u2 = u * u;
+            let h01 = 3.0 * u2 - 2.0 * u2 * u;
+            let prof = h01 + 1.4 * u * (1.0 - u) * ((1.0 - u) * dir_s - u * dir_t);
+            let center = self.cs.lerp(self.ct, prof);
+            let rs = rotate_about_axis(s - self.cs, self.axis, half);
+            let rt = rotate_about_axis(t - self.ct, self.axis, -half);
+            return center + (rs * (1.0 - h01) + rt * h01) * (taper * ramp);
+        }
+        // Maya Blend / Curve path: rotate the source and target copies onto the neighbouring row tangents,
+        // twist each about its tangent, then blend; taper scales the two copies separately.
+        let step = 1.0 / steps as f64;
+        let center = self.center_at(u);
+        let prev = self.center_at((u - step).max(0.0));
+        let next = self.center_at((u + step).min(1.0));
+        let fallback = if self.axis.length_squared() > 0.5 { self.axis } else { self.ns };
+        let inc = (center - prev).normalize_or(fallback);
+        let out = (next - center).normalize_or(fallback);
+        let ra = DQuat::from_rotation_arc(self.ns, inc);
+        let rb = DQuat::from_rotation_arc(self.nt, out);
+        let twist = spin * opts.twist.to_radians();
+        let c0 = self.center_at(0.0);
+        let c1 = self.center_at(1.0);
+        let a = rotate_about_axis(ra * (s - c0), inc, twist * u);
+        let b = rotate_about_axis(rb * (t - c1), out, -twist * (1.0 - u));
+        let (sa, sb) = bridge_taper_sides(steps, i, taper);
+        center + (a * ((1.0 - u) * sa) + b * (u * sb)) * ramp
+    }
+}
+
+/// Pick the closest cyclic alignment of the two loops (either winding), then apply startVert/twist/offset.
+fn bridge_pair_loop(m: &PolyMesh, la: &[u32], lb: &[u32], opts: &BridgeOpts) -> (Vec<u32>, Vec<u32>) {
+    let n = la.len();
+    if n == 0 {
+        return (la.to_vec(), lb.to_vec());
+    }
+    let mut best = (f64::INFINITY, 0usize, false);
+    for rev in [false, true] {
+        let base: Vec<u32> = if rev { lb.iter().rev().copied().collect() } else { lb.to_vec() };
+        for s in 0..n {
+            let d: f64 = (0..n)
+                .map(|i| m.v[la[i] as usize].distance(m.v[base[(i + s) % n] as usize]))
+                .sum();
+            if d < best.0 {
+                best = (d, s, rev);
+            }
+        }
+    }
+    let base: Vec<u32> = if best.2 { lb.iter().rev().copied().collect() } else { lb.to_vec() };
+    let mut a = la.to_vec();
+    let mut b: Vec<u32> = (0..n).map(|i| base[(i + best.1) % n]).collect();
+    if opts.start_vert1 >= 0 && opts.start_vert2 >= 0 {
+        let ia = a.iter().position(|&v| v as i32 == opts.start_vert1);
+        let ib = b.iter().position(|&v| v as i32 == opts.start_vert2);
+        if let (Some(ia), Some(ib)) = (ia, ib) {
+            a.rotate_left(ia);
+            b.rotate_left(ib);
+        }
+    }
+    if n > 1 {
+        let twist_steps = bridge_round_steps(opts.twist * n as f64 * opts.divisions as f64 / 360.0);
+        let mut signed_ccw = twist_steps + opts.bridge_offset;
+        if opts.reverse {
+            signed_ccw = -signed_ccw;
+        }
+        if signed_ccw != 0 {
+            let ca = loop_centroid(m, &a);
+            let cb = loop_centroid(m, &b);
+            let axis = bridge_axis(m, &a, ca, cb);
+            if axis.length_squared() > 0.5 {
+                let area = loop_area_vec(m, &b, cb);
+                let delta = if area.dot(axis) >= 0.0 { signed_ccw } else { -signed_ccw };
+                let n_i32 = n as i32;
+                b = (0..n).map(|i| b[(i as i32 + delta).rem_euclid(n_i32) as usize]).collect();
+            }
+        }
+    }
+    (a, b)
+}
+
+fn bridge_new_edges(m: &PolyMesh, old_edges: &HashSet<u64>) -> Vec<(u32, u32)> {
+    m.topo().edges.into_iter().filter(|e| !old_edges.contains(&ekey(e.0, e.1))).collect()
+}
+
+fn bridge_loop_faces(m: &mut PolyMesh, a: &[u32], b: &[u32], opts: &BridgeOpts) {
+    let n = a.len();
+    let steps = opts.divisions as usize + 1;
+    let cs = maya_loop_center(m, a);
+    let ct = maya_loop_center(m, b);
+    let chord = ct - cs;
+    let ns = loop_normal_from_vec(loop_area_vec(m, a, cs), chord, DVec3::X);
+    let nt = loop_normal_from_vec(loop_area_vec(m, b, ct), chord, ns);
+    let geom = BridgeGeom::new(cs, ct, ns, nt, opts);
+    let mut rows: Vec<Vec<u32>> = vec![a.to_vec()];
     for d in 1..steps {
-        let t = d as f64 / steps as f64;
-        let row: Vec<u32> = (0..n)
-            .map(|i| {
-                m.v.push(m.v[la[i] as usize].lerp(m.v[lb2[i] as usize], t));
-                (m.v.len() - 1) as u32
-            })
-            .collect();
+        let mut row = Vec::with_capacity(n);
+        for i in 0..n {
+            let p = geom.point(m.v[a[i] as usize], m.v[b[i] as usize], d, steps, opts);
+            m.v.push(p);
+            row.push((m.v.len() - 1) as u32);
+        }
         rows.push(row);
     }
-    rows.push(lb2);
+    rows.push(b.to_vec());
     for r in 0..rows.len() - 1 {
         for i in 0..n {
             let j = (i + 1) % n;
-            // la is in face winding of the removed/boundary side: side faces go b->a
+            // a is in face winding of the removed/boundary side: side faces go b->a
             m.add_face(vec![rows[r][j], rows[r][i], rows[r + 1][i], rows[r + 1][j]], None, None);
         }
     }
+}
+
+fn bridge_full(m: &mut PolyMesh, la: &[u32], lb: &[u32], opts: &BridgeOpts) {
+    if la.len() != lb.len() || la.is_empty() {
+        return;
+    }
+    let old_edges: HashSet<u64> = m.topo().edges.iter().map(|&(x, y)| ekey(x, y)).collect();
+    let (a, b) = bridge_pair_loop(m, la, lb, opts);
+    bridge_loop_faces(m, &a, &b, opts);
+    let new_edges = bridge_new_edges(m, &old_edges);
+    apply_edge_smoothing(m, opts.smoothing_angle, &new_edges);
+}
+
+fn bridge_layer_vert(
+    m: &mut PolyMesh,
+    cache: &mut HashMap<(u32, u32, usize), u32>,
+    geom: &BridgeGeom,
+    a: u32,
+    b: u32,
+    layer: usize,
+    steps: usize,
+    opts: &BridgeOpts,
+) -> u32 {
+    if layer == 0 {
+        return a;
+    }
+    if layer == steps {
+        return b;
+    }
+    if let Some(&v) = cache.get(&(a, b, layer)) {
+        return v;
+    }
+    let p = geom.point(m.v[a as usize], m.v[b as usize], layer, steps, opts);
+    m.v.push(p);
+    let v = (m.v.len() - 1) as u32;
+    cache.insert((a, b, layer), v);
+    v
+}
+
+/// Bridge two partial chains of selected border edges with quads.
+fn bridge_partial(m: &mut PolyMesh, plan: &BridgeEdgePlan, opts: &BridgeOpts) {
+    let (na, nb) = (plan.a.len(), plan.b.len());
+    if na == 0 || nb == 0 || plan.a_pos.len() != plan.b_pos.len() {
+        return;
+    }
+    let old_edges: HashSet<u64> = m.topo().edges.iter().map(|&(x, y)| ekey(x, y)).collect();
+    let (cs, ct, ns, nt) = bridge_edge_frames(m, &plan.a, &plan.a_pos, &plan.b, &plan.b_pos);
+    let mut b_pos = plan.b_pos.clone();
+    let mlen = b_pos.len();
+    if mlen > 1 {
+        let twist_steps = bridge_round_steps(opts.twist * mlen as f64 * opts.divisions as f64 / 360.0);
+        let mut shift = twist_steps + opts.bridge_offset;
+        if opts.reverse {
+            shift = -shift;
+        }
+        if shift != 0 {
+            let old = b_pos.clone();
+            let d = shift.rem_euclid(mlen as i32) as usize;
+            for (i, slot) in b_pos.iter_mut().enumerate() {
+                *slot = old[(i + d) % mlen];
+            }
+        }
+    }
+    let geom = BridgeGeom::new(cs, ct, ns, nt, opts);
+    let steps = opts.divisions as usize + 1;
+    let mut cache: HashMap<(u32, u32, usize), u32> = HashMap::new();
+    for t in 0..plan.a_pos.len() {
+        let pa = plan.a_pos[t];
+        let pb = b_pos[t];
+        let (a0, a1) = (plan.a[pa], plan.a[(pa + 1) % na]);
+        let (b0, b1) = (plan.b[(pb + 1) % nb], plan.b[pb]);
+        for l in 0..steps {
+            let v0l = bridge_layer_vert(m, &mut cache, &geom, a0, b0, l, steps, opts);
+            let v1l = bridge_layer_vert(m, &mut cache, &geom, a1, b1, l, steps, opts);
+            let v0n = bridge_layer_vert(m, &mut cache, &geom, a0, b0, l + 1, steps, opts);
+            let v1n = bridge_layer_vert(m, &mut cache, &geom, a1, b1, l + 1, steps, opts);
+            m.add_face(vec![v1l, v0l, v0n, v1n], None, None);
+        }
+    }
+    let new_edges = bridge_new_edges(m, &old_edges);
+    apply_edge_smoothing(m, opts.smoothing_angle, &new_edges);
+}
+
+/// Bridge two border edge chains (or two faces) with quads using Maya-compatible options.
+pub fn op_bridge_opts(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u32)]>, opts: &BridgeOpts) -> PolyMesh {
+    let mut m = pm.clone();
+    if let Some(fs) = faces.filter(|f| f.len() == 2) {
+        let a = pm.f[fs[0]].clone();
+        let b = pm.f[fs[1]].clone();
+        m = op_delete_faces_keep_verts(&m, fs);
+        bridge_full(&mut m, &a, &b, opts);
+        return m;
+    }
+    let Some(es) = edges else { return m };
+    let Ok(plan) = bridge_edge_plan(pm, es) else { return m };
+    if plan.a_pos.len() == plan.a.len() && plan.b_pos.len() == plan.b.len() {
+        bridge_full(&mut m, &plan.a, &plan.b, opts);
+    } else {
+        bridge_partial(&mut m, &plan, opts);
+    }
     m
+}
+
+/// Bridge two border edge chains (or two faces) with quads.
+pub fn op_bridge(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u32)]>, divisions: u32) -> PolyMesh {
+    let opts = BridgeOpts { divisions, ..BridgeOpts::default() };
+    op_bridge_opts(pm, faces, edges, &opts)
 }
 
 fn op_delete_faces_keep_verts(pm: &PolyMesh, faces: &[usize]) -> PolyMesh {
@@ -5895,8 +6671,395 @@ mod tests {
         assert_eq!(p.f.len(), 2);
         let topo = p.topo();
         let inner = topo.edges.iter().enumerate().find(|(e, _)| topo.edge_faces[*e].len() == 2).unwrap().1;
-        let r = op_delete_edges(&p, &[*inner]);
+        let r = op_delete_edges(&p, &[*inner], false);
         assert_eq!(r.f.len(), 1);
+    }
+
+    fn two_quads() -> PolyMesh {
+        let mut p = primitives::generate("polyPlane", &serde_json::from_str::<serde_json::Map<_, _>>(r#"{"subdivisionsWidth":1,"subdivisionsHeight":1}"#).unwrap()).unwrap();
+        let mut q = primitives::generate("polyPlane", &serde_json::from_str::<serde_json::Map<_, _>>(r#"{"subdivisionsWidth":1,"subdivisionsHeight":1}"#).unwrap()).unwrap();
+        let base = p.v.len() as u32;
+        for v in q.v.drain(..) {
+            p.v.push(DVec3::new(v.x + 4.0, v.y, v.z));
+        }
+        for f in q.f.drain(..) {
+            p.f.push(f.into_iter().map(|i| i + base).collect());
+        }
+        p
+    }
+
+    fn facing_rings(ry: f64, rz: f64) -> PolyMesh {
+        PolyMesh::new(
+            vec![
+                DVec3::new(-2.0, -ry, rz),
+                DVec3::new(-2.0, -ry, -rz),
+                DVec3::new(-2.0, ry, -rz),
+                DVec3::new(-2.0, ry, rz),
+                DVec3::new(2.0, -ry, rz),
+                DVec3::new(2.0, ry, rz),
+                DVec3::new(2.0, ry, -rz),
+                DVec3::new(2.0, -ry, -rz),
+            ],
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
+        )
+    }
+
+    fn border_edges(p: &PolyMesh) -> Vec<(u32, u32)> {
+        let topo = p.topo();
+        topo.edges.iter().enumerate().filter(|(e, _)| topo.edge_faces[*e].len() == 1).map(|(_, &e)| e).collect()
+    }
+
+    fn point_set(p: &PolyMesh, from: usize) -> Vec<(i32, i32, i32)> {
+        let mut v: Vec<_> = p.v[from..].iter().map(|q| ((q.x * 1000.0).round() as i32, (q.y * 1000.0).round() as i32, (q.z * 1000.0).round() as i32)).collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn bridge_twist_taper_offset_smoothing_and_start_vertices() {
+        let p = facing_rings(1.0, 1.0);
+        let es = border_edges(&p);
+        let run = |o: BridgeOpts| op_bridge_opts(&p, None, Some(&es), &o);
+
+        let base = run(BridgeOpts { divisions: 1, ..Default::default() });
+        assert_eq!(point_set(&base, 8), vec![(0, -1000, -1000), (0, -1000, 1000), (0, 1000, -1000), (0, 1000, 1000)]);
+        let hard = base.edge_hard.as_ref().expect("smoothingAngle writes new edge hardness");
+        assert!(hard.values().any(|&h| h) && hard.values().any(|&h| !h), "30 degrees keeps soft ring edges soft and hard corners hard");
+
+        let sharp = run(BridgeOpts { divisions: 1, smoothing_angle: 0.0, ..Default::default() });
+        assert!(sharp.edge_hard.as_ref().unwrap().values().all(|&h| h), "0 smoothing angle hardens every new edge");
+        let smooth = run(BridgeOpts { divisions: 1, smoothing_angle: 180.0, ..Default::default() });
+        assert!(smooth.edge_hard.as_ref().unwrap().values().all(|&h| !h), "180 smoothing angle keeps new edges soft");
+
+        let offset = run(BridgeOpts { divisions: 1, bridge_offset: 1, ..Default::default() });
+        assert_eq!(point_set(&offset, 8), vec![(0, -1000, 0), (0, 0, -1000), (0, 0, 1000), (0, 1000, 0)]);
+
+        let blend_taper = run(BridgeOpts { divisions: 1, curve_type: 1, taper: 0.5, ..Default::default() });
+        assert_eq!(
+            point_set(&blend_taper, 8),
+            vec![(0, -500, -500), (0, -500, 500), (0, 500, -500), (0, 500, 500)]
+        );
+
+        let blend_twist = run(BridgeOpts { divisions: 1, curve_type: 1, twist: 90.0, taper: 0.5, ..Default::default() });
+        assert_eq!(
+            point_set(&blend_twist, 8),
+            vec![(0, -707, 0), (0, 0, -707), (0, 0, 707), (0, 707, 0)],
+            "twist +90 pairs the next corner and rotates smooth offsets 45 degrees"
+        );
+
+        let linear_twist = run(BridgeOpts { divisions: 1, twist: 90.0, ..Default::default() });
+        assert_eq!(point_set(&linear_twist, 8), vec![(0, -1000, 0), (0, 0, -1000), (0, 0, 1000), (0, 1000, 0)]);
+
+        let smooth_dv2 = run(BridgeOpts { divisions: 2, curve_type: 1, ..Default::default() });
+        let xs: Vec<f64> = smooth_dv2.v[8..].iter().map(|q| q.x).collect();
+        assert!(xs.iter().any(|x| *x < -0.53 && *x > -0.57) && xs.iter().any(|x| *x > 0.53 && *x < 0.57), "smooth rows ease along the path: {xs:?}");
+        let linear_dv2 = run(BridgeOpts { divisions: 2, ..Default::default() });
+        assert!(linear_dv2.v[8..].iter().all(|q| (q.x.abs() - 2.0 / 3.0).abs() < 1e-9));
+
+        let started = run(BridgeOpts { divisions: 1, start_vert1: 0, start_vert2: 6, ..Default::default() });
+        assert!(point_set(&started, 8).contains(&(0, 0, 0)), "opposite start vertices pair opposite corners");
+    }
+
+    #[test]
+    fn bridge_smooth_twist_uses_axis_rotation_direction() {
+        let p = facing_rings(2.0, 1.0);
+        let es = border_edges(&p);
+        // Twist +90 on a 4-corner loop pairs each corner with the next corner around the axis.
+        let r = op_bridge_opts(&p, None, Some(&es), &BridgeOpts { divisions: 1, curve_type: 1, twist: 90.0, ..Default::default() });
+        assert_eq!(
+            point_set(&r, 8),
+            vec![(0, -2121, 0), (0, 0, -2121), (0, 0, 2121), (0, 2121, 0)],
+        );
+    }
+
+    #[test]
+    fn bridge_curve_mode_follows_curve_and_taper_ramp() {
+        let p = facing_rings(1.0, 1.0);
+        let es = border_edges(&p);
+        let curve = Curve::new(vec![DVec3::new(-2.0, 0.0, 0.0), DVec3::new(0.0, 0.0, 2.0), DVec3::new(2.0, 0.0, 0.0)], 2, "open", "cv");
+        let r = op_bridge_opts(&p, None, Some(&es), &BridgeOpts { divisions: 2, curve_type: 2, input_curve: Some(curve.clone()), ..Default::default() });
+        assert_eq!(r.v.len(), 16);
+        for (row, t) in [(0usize, 1.0 / 3.0), (1, 2.0 / 3.0)] {
+            let pts = &r.v[8 + row * 4..8 + (row + 1) * 4];
+            let c = pts.iter().copied().sum::<DVec3>() / 4.0;
+            let (want, _) = curve.point_tangent(t);
+            assert!((c - want).length() < 1e-4, "curve row {row} center {c:?} should lie on the input curve {want:?}");
+        }
+        // Maya 2020 curve mode rows for this arch (input curve connected to inputProfile): the section tilts with the tangent.
+        let maya: [(f64, f64, f64); 8] = [
+            (-0.2969, -1.0, 0.0009), (-1.0365, -1.0, 1.7769), (-1.0365, 1.0, 1.7769), (-0.2969, 1.0, 0.0009),
+            (0.2969, -1.0, 0.0009), (1.0365, -1.0, 1.7769), (1.0365, 1.0, 1.7769), (0.2969, 1.0, 0.0009),
+        ];
+        let got: Vec<(i64, i64, i64)> = {
+            let mut v: Vec<_> = r.v[8..].iter().map(|q| ((q.x * 1e2).round() as i64, (q.y * 1e2).round() as i64, (q.z * 1e2).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let want: Vec<(i64, i64, i64)> = {
+            let mut v: Vec<_> = maya.iter().map(|&(x, y, z)| ((x * 1e2).round() as i64, (y * 1e2).round() as i64, (z * 1e2).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(got, want, "curve-mode rows match Maya");
+        let ramp = op_bridge_opts(
+            &p,
+            None,
+            Some(&es),
+            &BridgeOpts { divisions: 3, curve_type: 1, taper: 1.0, taper_curve: vec![(0.0, 0.5, 1), (1.0, 2.0, 1)], ..Default::default() },
+        );
+        let base = op_bridge_opts(&p, None, Some(&es), &BridgeOpts { divisions: 3, curve_type: 1, taper: 1.0, ..Default::default() });
+        for (row, factor) in [0.875, 1.25, 1.625].iter().enumerate() {
+            let pts = &ramp.v[8 + row * 4..8 + (row + 1) * 4];
+            let base_pts = &base.v[8 + row * 4..8 + (row + 1) * 4];
+            let c = pts.iter().copied().sum::<DVec3>() / 4.0;
+            for (q, b) in pts.iter().zip(base_pts) {
+                assert!((( *q - c) - (*b - c) * factor).length() < 1e-9, "taper ramp row {row} scales the Blend offsets by {factor}");
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_blend_uses_maya_degree5_profile() {
+        // Maya 2020 Smooth path reference: dv=2 rows sit at x = -0.5432 / +0.5432 on a 4-unit chord.
+        let p = facing_rings(1.0, 1.0);
+        let es = border_edges(&p);
+        let r = op_bridge_opts(&p, None, Some(&es), &BridgeOpts { divisions: 2, curve_type: 1, ..Default::default() });
+        let row_x = |row: usize| r.v[8 + row * 4].x;
+        assert!((row_x(0) + 0.5432).abs() < 1e-3, "row 1 x = {}", row_x(0));
+        assert!((row_x(1) - 0.5432).abs() < 1e-3, "row 2 x = {}", row_x(1));
+    }
+
+    #[test]
+    fn bridge_blend_matches_maya_twist_and_taper_cases() {
+        // Maya 2020 polyBridgeEdge references (probes: maya_bridge_cases_probe.py / maya_bridge_twist_probe.py).
+        let p = facing_rings(1.0, 1.0);
+        let es = border_edges(&p);
+        let rounded = |m: &PolyMesh| -> Vec<(i64, i64, i64)> {
+            let mut v: Vec<_> = m.v[8..].iter().map(|q| ((q.x * 1e4).round() as i64, (q.y * 1e4).round() as i64, (q.z * 1e4).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let want = |rows: &[&[(f64, f64, f64)]]| -> Vec<(i64, i64, i64)> {
+            let mut v: Vec<_> = rows.iter().flat_map(|r| r.iter()).map(|&(x, y, z)| ((x * 1e4).round() as i64, (y * 1e4).round() as i64, (z * 1e4).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let run = |o: BridgeOpts| rounded(&op_bridge_opts(&p, None, Some(&es), &o));
+
+        let dv2 = run(BridgeOpts { divisions: 2, curve_type: 1, ..Default::default() });
+        assert_eq!(dv2, want(&[&[
+            (-0.54321, -1.0, -1.0), (-0.54321, -1.0, 1.0), (-0.54321, 1.0, 1.0), (-0.54321, 1.0, -1.0),
+            (0.54321, -1.0, -1.0), (0.54321, -1.0, 1.0), (0.54321, 1.0, 1.0), (0.54321, 1.0, -1.0),
+        ]]));
+        let tw30 = run(BridgeOpts { divisions: 2, curve_type: 1, twist: 30.0, ..Default::default() });
+        assert_eq!(tw30, want(&[
+            &[(-0.54321, -0.341549, -1.199541), (-0.54321, -1.199541, 0.341549), (-0.54321, 0.341549, 1.199541), (-0.54321, 1.199541, -0.341549)],
+            &[(0.54321, 0.341549, -1.199541), (0.54321, -1.199541, -0.341549), (0.54321, -0.341549, 1.199541), (0.54321, 1.199541, 0.341549)],
+        ]));
+        let tp05 = run(BridgeOpts { divisions: 4, curve_type: 1, taper: 0.5, ..Default::default() });
+        assert_eq!(tp05, want(&[
+            &[(-1.05792, -0.65, -0.65), (-1.05792, -0.65, 0.65), (-1.05792, 0.65, 0.65), (-1.05792, 0.65, -0.65)],
+            &[(-0.31744, -0.433333, -0.433333), (-0.31744, -0.433333, 0.433333), (-0.31744, 0.433333, 0.433333), (-0.31744, 0.433333, -0.433333)],
+            &[(0.31744, -0.433333, -0.433333), (0.31744, -0.433333, 0.433333), (0.31744, 0.433333, 0.433333), (0.31744, 0.433333, -0.433333)],
+            &[(1.05792, -0.65, -0.65), (1.05792, -0.65, 0.65), (1.05792, 0.65, 0.65), (1.05792, 0.65, -0.65)],
+        ]));
+        let tw60_tp2 = run(BridgeOpts { divisions: 3, curve_type: 1, twist: 60.0, taper: 2.0, ..Default::default() });
+        assert_eq!(tw60_tp2, want(&[
+            &[(-0.853516, 0.265165, -1.377838), (-0.853516, -1.377838, -0.265165), (-0.853516, -0.265165, 1.377838), (-0.853516, 1.377838, 0.265165)],
+            &[(0.0, 1.0, -1.0), (0.0, -1.0, -1.0), (0.0, -1.0, 1.0), (0.0, 1.0, 1.0)],
+            &[(0.853516, 1.377838, -0.265165), (0.853516, -0.265165, -1.377838), (0.853516, -1.377838, 0.265165), (0.853516, 0.265165, 1.377838)],
+        ]));
+        let dv5_tw90 = run(BridgeOpts { divisions: 5, curve_type: 1, twist: 90.0, ..Default::default() });
+        assert_eq!(dv5_tw90, want(&[
+            &[(-1.20216, -0.707107, -1.224745), (-1.20216, -1.224745, 0.707107), (-1.20216, 0.707107, 1.224745), (-1.20216, 1.224745, -0.707107)],
+            &[(-0.54321, -0.366025, -1.366025), (-0.54321, -1.366025, 0.366025), (-0.54321, 0.366025, 1.366025), (-0.54321, 1.366025, -0.366025)],
+            &[(0.0, 0.0, -1.414213), (0.0, -1.414213, 0.0), (0.0, 0.0, 1.414213), (0.0, 1.414213, 0.0)],
+            &[(0.54321, 0.366025, -1.366025), (0.54321, -1.366025, -0.366025), (0.54321, -0.366025, 1.366025), (0.54321, 1.366025, 0.366025)],
+            &[(1.20216, 0.707107, -1.224745), (1.20216, -1.224745, -0.707107), (1.20216, -0.707107, 1.224745), (1.20216, 1.224745, 0.707107)],
+        ]));
+    }
+
+    #[test]
+    fn bridge_reverse_offset_and_ngon_center_match_maya() {
+        // Maya 2020 probes: maya_bridge_rev_probe.py (facing rings) and maya_bridge_poly_probe2.py (pentagon loop).
+        let p = facing_rings(1.0, 1.0);
+        let es = border_edges(&p);
+        let rounded = |m: &PolyMesh, scale: f64| -> Vec<(i64, i64, i64)> {
+            let mut v: Vec<_> = m.v[8..].iter().map(|q| ((q.x * scale).round() as i64, (q.y * scale).round() as i64, (q.z * scale).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let want = |rows: &[&[(f64, f64, f64)]], scale: f64| -> Vec<(i64, i64, i64)> {
+            let mut v: Vec<_> = rows.iter().flat_map(|r| r.iter()).map(|&(x, y, z)| ((x * scale).round() as i64, (y * scale).round() as i64, (z * scale).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let run = |o: BridgeOpts| rounded(&op_bridge_opts(&p, None, Some(&es), &o), 1e3);
+
+        let bo_rev0 = run(BridgeOpts { divisions: 2, curve_type: 1, bridge_offset: 1, ..Default::default() });
+        assert_eq!(bo_rev0, want(&[
+            &[(-0.543, -0.333, -1.0), (-0.543, -1.0, 0.333), (-0.543, 0.333, 1.0), (-0.543, 1.0, -0.333)],
+            &[(0.543, 0.333, -1.0), (0.543, -1.0, -0.333), (0.543, -0.333, 1.0), (0.543, 1.0, 0.333)],
+        ], 1e3));
+        let bo_rev1 = run(BridgeOpts { divisions: 2, curve_type: 1, bridge_offset: 1, reverse: true, ..Default::default() });
+        assert_eq!(bo_rev1, want(&[
+            &[(-0.543, -1.0, -0.333), (-0.543, -0.333, 1.0), (-0.543, 1.0, 0.333), (-0.543, 0.333, -1.0)],
+            &[(0.543, -1.0, 0.333), (0.543, 0.333, 1.0), (0.543, 1.0, -0.333), (0.543, -0.333, -1.0)],
+        ], 1e3));
+        let tw_rev1 = run(BridgeOpts { divisions: 2, curve_type: 1, twist: 30.0, reverse: true, ..Default::default() });
+        assert_eq!(tw_rev1, want(&[
+            &[(-0.543, -1.2, -0.342), (-0.543, -0.342, 1.2), (-0.543, 1.2, 0.342), (-0.543, 0.342, -1.2)],
+            &[(0.543, -1.2, 0.342), (0.543, 0.342, 1.2), (0.543, 1.2, -0.342), (0.543, -0.342, -1.2)],
+        ], 1e3));
+        let tw_bo_rev1 = run(BridgeOpts { divisions: 2, curve_type: 1, twist: 30.0, bridge_offset: 1, reverse: true, ..Default::default() });
+        assert_eq!(tw_bo_rev1, want(&[
+            &[(-0.543, -0.573, -0.114), (-0.543, -0.114, 0.573), (-0.543, 0.573, 0.114), (-0.543, 0.114, -0.573)],
+            &[(0.543, 0.114, 0.573), (0.543, 0.573, -0.114), (0.543, -0.114, -0.573), (0.543, -0.573, 0.114)],
+        ], 1e3));
+
+        // Regular pentagon loops: Maya's loop centre is the per-axis mean of the two smallest + two largest coordinates.
+        let ring = |cx: f64| -> Vec<DVec3> {
+            (0..5).map(|i| {
+                let a = 0.3 + std::f64::consts::TAU * i as f64 / 5.0;
+                DVec3::new(cx, a.cos(), a.sin())
+            }).collect()
+        };
+        let mut verts = ring(-2.0);
+        let mut target = ring(2.0);
+        target.reverse();
+        verts.extend(target);
+        let pent = PolyMesh::new(verts, vec![vec![0, 1, 2, 3, 4], vec![5, 6, 7, 8, 9]]);
+        let pes = border_edges(&pent);
+        assert_eq!(pes.len(), 10);
+        let r = op_bridge_opts(&pent, None, Some(&pes), &BridgeOpts { divisions: 1, curve_type: 1, twist: 30.0, ..Default::default() });
+        let got: Vec<(i64, i64, i64)> = {
+            let mut v: Vec<_> = r.v[10..].iter().map(|q| ((q.x * 1e3).round() as i64, (q.y * 1e3).round() as i64, (q.z * 1e3).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(got, want(&[&[
+            (0.0, 0.01356, 0.96331), (0.0, 0.92266, 0.28293), (0.0, 0.55651, -0.79193), (0.0, -0.57888, -0.77585), (0.0, -0.91445, 0.30895),
+        ]], 1e3));
+    }
+
+    #[test]
+    fn bridge_partial_chain_follows_maya_implied_curve() {
+        // Maya 2020 probes (maya_bridge_chain_probe.py / maya_bridge_chain_probe2.py).
+        let ctrl_err = |p: &PolyMesh, es: &[(u32, u32)], want: [(f64, f64, f64); 6]| {
+            let g = bridge_guide(p, None, Some(es)).expect("bridge guide");
+            let c = bridge_controls(g.cs, g.ct, g.ns, g.nt);
+            for (got, w) in c.iter().zip(want) {
+                assert!(got.distance(DVec3::new(w.0, w.1, w.2)) < 1e-3, "control {got:?} vs {w:?}");
+            }
+        };
+        // Two horizontal quads with one facing border edge each: the curve leaves in-plane, not along the loop normal.
+        let horiz = PolyMesh::new(
+            vec![
+                DVec3::new(-3.0, 0.0, 1.0), DVec3::new(-1.0, 0.0, 1.0), DVec3::new(-1.0, 0.0, -1.0), DVec3::new(-3.0, 0.0, -1.0),
+                DVec3::new(1.0, 1.5, 1.0), DVec3::new(3.0, 1.5, 1.0), DVec3::new(3.0, 1.5, -1.0), DVec3::new(1.0, 1.5, -1.0),
+            ],
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
+        );
+        let es = [(1u32, 2u32), (7u32, 4u32)];
+        ctrl_err(&horiz, &es, [(-1.0, 0.0, 0.0), (-0.375, 0.0, 0.0), (0.25, 0.0, 0.0), (-0.25, 1.5, 0.0), (0.375, 1.5, 0.0), (1.0, 1.5, 0.0)]);
+        let r = op_bridge_opts(&horiz, None, Some(&es), &BridgeOpts { divisions: 4, curve_type: 1, ..Default::default() });
+        let got: Vec<(i64, i64, i64)> = {
+            let mut v: Vec<_> = r.v[8..].iter().map(|q| ((q.x * 1e4).round() as i64, (q.y * 1e4).round() as i64, (q.z * 1e4).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let want: [(f64, f64, f64); 8] = [
+            (-0.44016, 0.08688, 1.0), (-0.44016, 0.08688, -1.0), (-0.10712, 0.47616, 1.0), (-0.10712, 0.47616, -1.0),
+            (0.10712, 1.02384, 1.0), (0.10712, 1.02384, -1.0), (0.44016, 1.41312, 1.0), (0.44016, 1.41312, -1.0),
+        ];
+        let mut want_v: Vec<_> = want.iter().map(|&(x, y, z)| ((x * 1e4).round() as i64, (y * 1e4).round() as i64, (z * 1e4).round() as i64)).collect();
+        want_v.sort_unstable();
+        assert_eq!(got, want_v, "dv=4 Blend rows match Maya");
+        // Two-edge corner chains: the guide direction averages the selected edges' outward directions.
+        let corner = [(0u32, 1u32), (1, 2), (6, 7), (7, 4)];
+        ctrl_err(&horiz, &corner, [(-1.5, 0.0, 0.5), (-0.8813, 0.0, 1.1187), (-0.2626, 0.0, 1.7374), (0.2626, 1.5, -1.7374), (0.8813, 1.5, -1.1187), (1.5, 1.5, -0.5)]);
+
+        // Two vertical quads with horizontal border edges: source leaves downward, target upward (toward the other chain).
+        let vert = PolyMesh::new(
+            vec![
+                DVec3::new(-2.0, -1.0, 1.0), DVec3::new(-2.0, -1.0, -1.0), DVec3::new(-2.0, 1.0, -1.0), DVec3::new(-2.0, 1.0, 1.0),
+                DVec3::new(2.0, 0.5, 1.0), DVec3::new(2.0, 0.5, -1.0), DVec3::new(2.0, 2.5, -1.0), DVec3::new(2.0, 2.5, 1.0),
+            ],
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
+        );
+        let es = [(2u32, 3u32), (4u32, 5u32)];
+        ctrl_err(&vert, &es, [(-2.0, 1.0, 0.0), (-2.0, -0.0078, 0.0), (-2.0, -1.0156, 0.0), (2.0, 2.5156, 0.0), (2.0, 1.5078, 0.0), (2.0, 0.5, 0.0)]);
+    }
+
+    #[test]
+    fn bridge_edges_all_and_partial_chains() {
+        let p = two_quads();
+        let topo = p.topo();
+        let border: Vec<(u32, u32)> = topo.edges.iter().enumerate().filter(|(e, _)| topo.edge_faces[*e].len() == 1).map(|(_, &e)| e).collect();
+        assert_eq!(border.len(), 8);
+        // all border edges: two full loops, 4 bridge quads
+        let r = op_bridge(&p, None, Some(&border), 0);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (8, 12, 6));
+        // two chains of contiguous edges on opposite loops: 2 quads sharing a connector
+        let left_loop = p.boundary_loops().into_iter().find(|l| l.iter().all(|&v| p.v[v as usize].x < 2.0)).unwrap();
+        let right_loop = p.boundary_loops().into_iter().find(|l| l.iter().all(|&v| p.v[v as usize].x > 2.0)).unwrap();
+        let chain = |l: &[u32]| -> Vec<(u32, u32)> { (0..2).map(|i| (l[i], l[(i + 1) % l.len()])).collect() };
+        let mut sel = chain(&left_loop);
+        sel.extend(chain(&right_loop));
+        let r = op_bridge(&p, None, Some(&sel), 0);
+        assert_eq!(r.f.len(), 4, "two partial chains bridge with two quads");
+        assert_eq!(r.v.len(), 8);
+        assert_eq!(r.topo().edges.len(), 11, "adjacent bridge quads share the connector edge");
+        // one edge from each loop: one quad using the existing four vertices
+        let pair = [(left_loop[0], left_loop[1]), (right_loop[3], right_loop[0])];
+        let r = op_bridge(&p, None, Some(&pair), 0);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (8, 10, 3));
+        // one intermediate row, like Maya's default polyBridgeEdge
+        let r = op_bridge(&p, None, Some(&pair), 1);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (10, 13, 4));
+        // invalid selections: interior edges, one loop only, unequal counts
+        let cube = primitives::cube(1.0, 1.0, 1.0, 1, 1, 1);
+        let ct = cube.topo();
+        assert!(validate_bridge_edges(&cube, &[ct.edges[0]]).is_err());
+        assert!(validate_bridge_edges(&p, &chain(&left_loop)).is_err());
+        assert!(validate_bridge_edges(&p, &[(left_loop[0], left_loop[1])]).is_err());
+    }
+
+    #[test]
+    fn delete_edge_cleans_winged_vertices_only_when_requested() {
+        let cube = primitives::cube(1.0, 1.0, 1.0, 1, 1, 1);
+        let topo = cube.topo();
+        let e = topo.edges[0];
+        let r = op_delete_edges(&cube, &[e], false);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (8, 11, 5));
+        let r = op_delete_edges(&cube, &[e], true);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (6, 9, 5));
+        // border edges are never deleted by polyDelEdge
+        let plane = primitives::plane(1.0, 1.0, 1, 1);
+        let topo = plane.topo();
+        let border = topo.edges[0];
+        let r = op_delete_edges(&plane, &[border], true);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (4, 4, 1));
+    }
+
+    #[test]
+    fn delete_vertex_only_removes_winged_vertices() {
+        // quad corner is winged: the quad becomes a triangle
+        let quad = primitives::plane(1.0, 1.0, 1, 1);
+        let r = op_delete_vertices(&quad, &[0]);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (3, 3, 1));
+        // cube corners have three edges: polyDelVertex leaves them alone
+        let cube = primitives::cube(1.0, 1.0, 1.0, 1, 1, 1);
+        let r = op_delete_vertices(&cube, &[0]);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (8, 12, 6));
+        // interior grid vertex has four edges: unchanged; corner is winged
+        let grid = primitives::plane(1.0, 1.0, 2, 2);
+        let center = (0..grid.v.len()).find(|&i| grid.v[i].length() < 1e-9).unwrap() as u32;
+        let r = op_delete_vertices(&grid, &[center]);
+        assert_eq!(r.v.len(), 9);
+        let corner = (0..grid.v.len()).find(|&i| grid.v[i].x < -0.49 && grid.v[i].z < -0.49).unwrap() as u32;
+        let r = op_delete_vertices(&grid, &[corner]);
+        assert_eq!((r.v.len(), r.topo().edges.len(), r.f.len()), (8, 11, 4));
     }
 }
 
