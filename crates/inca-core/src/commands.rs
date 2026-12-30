@@ -3935,4 +3935,278 @@ mod issue92_tests {
         let id = s.find("p").unwrap();
         assert_eq!(counts(&s, &id), (9, 12, 4), "interior vertex is not winged");
     }
+
+    fn faces_world(s: &Scene, id: &str) -> Vec<Vec<(i64, i64, i64)>> {
+        let m = &s.node(id).unwrap().mesh().unwrap().mesh;
+        let q = |v: u32| {
+            let p = m.v[v as usize];
+            ((p.x * 1000.0).round() as i64, (p.y * 1000.0).round() as i64, (p.z * 1000.0).round() as i64)
+        };
+        let mut out: Vec<Vec<(i64, i64, i64)>> = m.f.iter().map(|f| { let mut v: Vec<_> = f.iter().map(|&v| q(v)).collect(); v.sort(); v }).collect();
+        out.sort();
+        out
+    }
+
+    fn f3(pts: &[(f64, f64, f64)]) -> Vec<(i64, i64, i64)> {
+        let mut v: Vec<_> = pts.iter().map(|&(x, y, z)| ((x * 1000.0).round() as i64, (y * 1000.0).round() as i64, (z * 1000.0).round() as i64)).collect();
+        v.sort();
+        v
+    }
+
+    fn assert_faces(s: &Scene, id: &str, want: &[&[(f64, f64, f64)]]) {
+        let mut w: Vec<_> = want.iter().map(|f| f3(f)).collect();
+        w.sort();
+        assert_eq!(faces_world(s, id), w);
+    }
+
+    fn select_edges(s: &mut Scene, obj: &str, pred: impl Fn(DVec3, DVec3) -> bool) -> usize {
+        let id = s.find(obj).unwrap();
+        let m = s.node(&id).unwrap().mesh().unwrap().mesh.clone();
+        let topo = m.topo();
+        let picks: Vec<usize> = topo.edges.iter().enumerate().filter(|(_, &(a, b))| pred(m.v[a as usize], m.v[b as usize])).map(|(i, _)| i).collect();
+        let sel: Vec<String> = picks.iter().map(|e| format!("{obj}.e[{e}]")).collect();
+        mel(s, &format!("select -r {};", sel.join(" "))).unwrap();
+        picks.len()
+    }
+
+    fn select_verts(s: &mut Scene, obj: &str, pred: impl Fn(DVec3) -> bool) -> usize {
+        let id = s.find(obj).unwrap();
+        let m = s.node(&id).unwrap().mesh().unwrap().mesh.clone();
+        let picks: Vec<usize> = (0..m.v.len()).filter(|&i| pred(m.v[i])).collect();
+        let sel: Vec<String> = picks.iter().map(|v| format!("{obj}.vtx[{v}]")).collect();
+        mel(s, &format!("select -r {};", sel.join(" "))).unwrap();
+        picks.len()
+    }
+
+    fn plane2x2(s: &mut Scene) {
+        mel(s, "polyPlane -n p -sx 2 -sy 2 -w 4 -h 4;").unwrap();
+    }
+
+    fn inner(a: DVec3, b: DVec3) -> bool {
+        !((a.x.abs() > 1.9 && b.x.abs() > 1.9) || (a.z.abs() > 1.9 && b.z.abs() > 1.9))
+    }
+
+    /// Maya 2020 reference faces (polyDelEdge on a 2x2 plane and a cube, world-space vertex sets).
+    #[test]
+    fn delete_edge_dissolve_matches_maya_reference() {
+        // one inner edge, with and without -cv
+        let mut s = Scene::new();
+        plane2x2(&mut s);
+        assert_eq!(select_edges(&mut s, "p", |a, b| inner(a, b) && a.x.abs() < 1e-6 && b.x.abs() < 1e-6 && a.z + b.z > 1.0), 1);
+        mel(&mut s, "polyDelEdge;").unwrap();
+        let id = s.find("p").unwrap();
+        assert_eq!(counts(&s, &id), (9, 11, 3));
+        assert_faces(&s, &id, &[
+            &[(-2.0, 0.0, -2.0), (-2.0, 0.0, 0.0), (0.0, 0.0, -2.0), (0.0, 0.0, 0.0)],
+            &[(-2.0, 0.0, 0.0), (-2.0, 0.0, 2.0), (0.0, 0.0, 0.0), (0.0, 0.0, 2.0), (2.0, 0.0, 0.0), (2.0, 0.0, 2.0)],
+            &[(0.0, 0.0, -2.0), (0.0, 0.0, 0.0), (2.0, 0.0, -2.0), (2.0, 0.0, 0.0)],
+        ]);
+        let mut s = Scene::new();
+        plane2x2(&mut s);
+        select_edges(&mut s, "p", |a, b| inner(a, b) && a.x.abs() < 1e-6 && b.x.abs() < 1e-6 && a.z + b.z > 1.0);
+        mel(&mut s, "polyDelEdge -cv true;").unwrap();
+        let id = s.find("p").unwrap();
+        assert_eq!(counts(&s, &id), (8, 10, 3));
+        assert_faces(&s, &id, &[
+            &[(-2.0, 0.0, -2.0), (-2.0, 0.0, 0.0), (0.0, 0.0, -2.0), (0.0, 0.0, 0.0)],
+            &[(-2.0, 0.0, 0.0), (-2.0, 0.0, 2.0), (0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (2.0, 0.0, 2.0)],
+            &[(0.0, 0.0, -2.0), (0.0, 0.0, 0.0), (2.0, 0.0, -2.0), (2.0, 0.0, 0.0)],
+        ]);
+
+        // two inner edges meeting at the centre (L shape)
+        for (cv, nv, faces) in [
+            (false, 9, vec![
+                vec![(-2.0, 0.0, -2.0), (-2.0, 0.0, 0.0), (0.0, 0.0, -2.0), (0.0, 0.0, 0.0)],
+                vec![(-2.0, 0.0, 0.0), (-2.0, 0.0, 2.0), (0.0, 0.0, -2.0), (0.0, 0.0, 0.0), (0.0, 0.0, 2.0), (2.0, 0.0, -2.0), (2.0, 0.0, 0.0), (2.0, 0.0, 2.0)],
+            ]),
+            (true, 6, vec![
+                vec![(-2.0, 0.0, -2.0), (-2.0, 0.0, 0.0), (0.0, 0.0, -2.0)],
+                vec![(-2.0, 0.0, 0.0), (-2.0, 0.0, 2.0), (0.0, 0.0, -2.0), (2.0, 0.0, -2.0), (2.0, 0.0, 2.0)],
+            ]),
+        ] {
+            let mut s = Scene::new();
+            plane2x2(&mut s);
+            let n = select_edges(&mut s, "p", |a, b| {
+                inner(a, b) && ((a.x.abs() < 1e-6 && b.x.abs() < 1e-6 && a.z + b.z > 1.0) || (a.z.abs() < 1e-6 && b.z.abs() < 1e-6 && a.x + b.x > 1.0))
+            });
+            assert_eq!(n, 2);
+            mel(&mut s, &format!("polyDelEdge -cv {};", cv)).unwrap();
+            let id = s.find("p").unwrap();
+            assert_eq!(counts(&s, &id), (nv, nv + 1, 2));
+            let want: Vec<&[(f64, f64, f64)]> = faces.iter().map(|f| f.as_slice()).collect();
+            assert_faces(&s, &id, &want);
+        }
+
+        // all four inner edges: the centre vertex is dropped and the faces merge into one outline
+        for (cv, counts_want, face) in [
+            (false, (8, 8, 1), vec![(-2.0, 0.0, -2.0), (-2.0, 0.0, 0.0), (-2.0, 0.0, 2.0), (0.0, 0.0, -2.0), (0.0, 0.0, 2.0), (2.0, 0.0, -2.0), (2.0, 0.0, 0.0), (2.0, 0.0, 2.0)]),
+            (true, (4, 4, 1), vec![(-2.0, 0.0, -2.0), (-2.0, 0.0, 2.0), (2.0, 0.0, -2.0), (2.0, 0.0, 2.0)]),
+        ] {
+            let mut s = Scene::new();
+            plane2x2(&mut s);
+            assert_eq!(select_edges(&mut s, "p", inner), 4);
+            mel(&mut s, &format!("polyDelEdge -cv {};", cv)).unwrap();
+            let id = s.find("p").unwrap();
+            assert_eq!(counts(&s, &id), counts_want);
+            assert_faces(&s, &id, &[&face]);
+        }
+
+        // the two vertical inner edges: two separate regions, each merging two quads into a 6-gon
+        for (cv, counts_want, faces) in [
+            (false, (9, 10, 2), vec![
+                vec![(-2.0, 0.0, -2.0), (-2.0, 0.0, 0.0), (0.0, 0.0, -2.0), (0.0, 0.0, 0.0), (2.0, 0.0, -2.0), (2.0, 0.0, 0.0)],
+                vec![(-2.0, 0.0, 0.0), (-2.0, 0.0, 2.0), (0.0, 0.0, 0.0), (0.0, 0.0, 2.0), (2.0, 0.0, 0.0), (2.0, 0.0, 2.0)],
+            ]),
+            (true, (6, 7, 2), vec![
+                vec![(-2.0, 0.0, -2.0), (-2.0, 0.0, 0.0), (2.0, 0.0, -2.0), (2.0, 0.0, 0.0)],
+                vec![(-2.0, 0.0, 0.0), (-2.0, 0.0, 2.0), (2.0, 0.0, 0.0), (2.0, 0.0, 2.0)],
+            ]),
+        ] {
+            let mut s = Scene::new();
+            plane2x2(&mut s);
+            assert_eq!(select_edges(&mut s, "p", |a, b| inner(a, b) && a.x.abs() < 1e-6 && b.x.abs() < 1e-6), 2);
+            mel(&mut s, &format!("polyDelEdge -cv {};", cv)).unwrap();
+            let id = s.find("p").unwrap();
+            assert_eq!(counts(&s, &id), counts_want);
+            let want: Vec<&[(f64, f64, f64)]> = faces.iter().map(|f| f.as_slice()).collect();
+            assert_faces(&s, &id, &want);
+        }
+
+        // border edges are never deleted
+        let mut s = Scene::new();
+        plane2x2(&mut s);
+        assert_eq!(select_edges(&mut s, "p", |a, b| !inner(a, b)), 8);
+        mel(&mut s, "polyDelEdge -cv true;").unwrap();
+        let id = s.find("p").unwrap();
+        assert_eq!(counts(&s, &id), (9, 12, 4));
+
+        // cube edge 0 (shared by the front and bottom faces)
+        for (cv, counts_want) in [(false, (8, 11, 5)), (true, (6, 9, 5))] {
+            let mut s = Scene::new();
+            mel(&mut s, &format!("polyCube -n c; select -r c.e[0]; polyDelEdge -cv {};", cv)).unwrap();
+            let id = s.find("c").unwrap();
+            assert_eq!(counts(&s, &id), counts_want);
+        }
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube -n c; select -r c.e[0]; polyDelEdge -cv true;").unwrap();
+        let id = s.find("c").unwrap();
+        assert_faces(&s, &id, &[
+            &[(-0.5, -0.5, -0.5), (-0.5, 0.5, -0.5), (-0.5, 0.5, 0.5)],
+            &[(-0.5, -0.5, -0.5), (-0.5, 0.5, -0.5), (0.5, -0.5, -0.5), (0.5, 0.5, -0.5)],
+            &[(-0.5, -0.5, -0.5), (-0.5, 0.5, 0.5), (0.5, -0.5, -0.5), (0.5, 0.5, 0.5)],
+            &[(-0.5, 0.5, -0.5), (-0.5, 0.5, 0.5), (0.5, 0.5, -0.5), (0.5, 0.5, 0.5)],
+            &[(0.5, -0.5, -0.5), (0.5, 0.5, -0.5), (0.5, 0.5, 0.5)],
+        ]);
+
+        // every edge of a closed shell: Maya removes the whole shell
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube -n c; select -r c.e[*]; polyDelEdge;").unwrap();
+        let id = s.find("c").unwrap();
+        assert_eq!(counts(&s, &id), (0, 0, 0));
+
+        // all four edges of the top face: the top joins the four sides, leaving the bottom outline
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube -n c;").unwrap();
+        assert_eq!(select_edges(&mut s, "c", |a, b| a.y > 0.49 && b.y > 0.49), 4);
+        mel(&mut s, "polyDelEdge;").unwrap();
+        let id = s.find("c").unwrap();
+        assert_eq!(counts(&s, &id), (4, 4, 2));
+
+        // cylinder middle ring: three rows of quads drop to two rows of 6-gons (cv collapses them to quads)
+        let mut s = Scene::new();
+        mel(&mut s, "polyCylinder -n cy -sx 6 -sy 2 -h 2;").unwrap();
+        assert_eq!(select_edges(&mut s, "cy", |a, b| a.y.abs() < 1e-6 && b.y.abs() < 1e-6), 6);
+        mel(&mut s, "polyDelEdge;").unwrap();
+        let id = s.find("cy").unwrap();
+        assert_eq!(counts(&s, &id), (18, 24, 8));
+        assert!(s.node(&id).unwrap().mesh().unwrap().mesh.f.iter().all(|f| f.len() == 6));
+
+        let mut s = Scene::new();
+        mel(&mut s, "polyCylinder -n cy -sx 6 -sy 2 -h 2;").unwrap();
+        assert_eq!(select_edges(&mut s, "cy", |a, b| a.y.abs() < 1e-6 && b.y.abs() < 1e-6), 6);
+        mel(&mut s, "polyDelEdge -cv true;").unwrap();
+        let id = s.find("cy").unwrap();
+        assert_eq!(counts(&s, &id), (12, 18, 8));
+        let mut lens: Vec<usize> = s.node(&id).unwrap().mesh().unwrap().mesh.f.iter().map(|f| f.len()).collect();
+        lens.sort_unstable();
+        assert_eq!(lens, vec![4, 4, 4, 4, 4, 4, 6, 6]);
+    }
+
+    /// Maya 2020 reference for polyDelVertex / delete on vertices: only winged verts go, and a
+    /// vertex whose removal would leave a 2-vertex face is skipped.
+    #[test]
+    fn delete_vertex_face_size_guard_matches_maya() {
+        // quad: all four corners are winged, but Maya only turns it into one triangle
+        let mut s = Scene::new();
+        mel(&mut s, "polyPlane -n p -sx 1 -sy 1 -w 2 -h 2; select -r p.vtx[*]; delete;").unwrap();
+        let id = s.find("p").unwrap();
+        assert_eq!(counts(&s, &id), (3, 3, 1));
+        assert_faces(&s, &id, &[&[(-1.0, 0.0, -1.0), (1.0, 0.0, -1.0), (1.0, 0.0, 1.0)]]);
+
+        let mut s = Scene::new();
+        mel(&mut s, "polyPlane -n p -sx 1 -sy 1 -w 2 -h 2; select -r p.vtx[0:1]; polyDelVertex;").unwrap();
+        assert_eq!(counts(&s, &s.find("p").unwrap()), (3, 3, 1), "two corners of one quad still give a triangle");
+
+        // triangle corners are winged, but no corner can leave 3 vertices
+        let mut s = Scene::new();
+        mel(&mut s, "polyCreateFacet -n t -p -1 0 -1 -p 1 0 -1 -p 0 0 1;").unwrap();
+        let id = s.find("t").unwrap();
+        let before = faces_world(&s, &id);
+        mel(&mut s, "select -r t.vtx[*]; polyDelVertex;").unwrap();
+        assert_eq!(counts(&s, &id), (3, 3, 1));
+        assert_eq!(faces_world(&s, &id), before);
+
+        // 2x2 plane with every vertex selected: each quad loses its first corner, leaving four triangles
+        let mut s = Scene::new();
+        mel(&mut s, "polyPlane -n p -sx 2 -sy 2 -w 4 -h 4; select -r p.vtx[*]; delete;").unwrap();
+        let id = s.find("p").unwrap();
+        assert_eq!(counts(&s, &id), (5, 8, 4));
+        assert!(s.node(&id).unwrap().mesh().unwrap().mesh.f.iter().all(|f| f.len() == 3));
+
+        // deleting a corner leaves the adjacent border midpoint (valence 3) alone
+        let mut s = Scene::new();
+        mel(&mut s, "polyPlane -n p -sx 2 -sy 2 -w 4 -h 4;").unwrap();
+        assert_eq!(select_verts(&mut s, "p", |p| {
+            ((p.x + 2.0).abs() < 1e-6 && (p.z + 2.0).abs() < 1e-6) || (p.x.abs() < 1e-6 && (p.z + 2.0).abs() < 1e-6)
+        }), 2);
+        mel(&mut s, "polyDelVertex;").unwrap();
+        let id = s.find("p").unwrap();
+        assert_eq!(counts(&s, &id), (8, 11, 4));
+        assert_faces(&s, &id, &[
+            &[(-2.0, 0.0, 0.0), (-2.0, 0.0, 2.0), (0.0, 0.0, 0.0), (0.0, 0.0, 2.0)],
+            &[(0.0, 0.0, 0.0), (0.0, 0.0, 2.0), (2.0, 0.0, 0.0), (2.0, 0.0, 2.0)],
+            &[(-2.0, 0.0, 0.0), (0.0, 0.0, -2.0), (0.0, 0.0, 0.0)],
+            &[(0.0, 0.0, -2.0), (0.0, 0.0, 0.0), (2.0, 0.0, -2.0), (2.0, 0.0, 0.0)],
+        ]);
+    }
+
+    /// `delete;` and `polyDel*` dispatch to the same component deletes; vertex mode never drops
+    /// faces (issue #92: Delete Vertex used to wipe the faces around the vertex).
+    #[test]
+    fn delete_command_keeps_faces_and_matches_poly_del() {
+        // vertex mode: deleting a non-winged cube corner leaves the cube intact
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube -n c; select -r c.vtx[0]; delete;").unwrap();
+        let id = s.find("c").unwrap();
+        assert_eq!(counts(&s, &id), (8, 12, 6));
+
+        // edge mode: Delete dissolves the edges and leaves winged vertices; polyDelEdge -cv removes them
+        let mut s = Scene::new();
+        plane2x2(&mut s);
+        select_edges(&mut s, "p", |a, b| inner(a, b) && a.x.abs() < 1e-6 && b.x.abs() < 1e-6);
+        mel(&mut s, "delete;").unwrap();
+        let id = s.find("p").unwrap();
+        assert_eq!(counts(&s, &id), (9, 10, 2));
+
+        // face mode: Delete removes only the face
+        let mut s = Scene::new();
+        mel(&mut s, "polyPlane -n p -sx 2 -sy 2 -w 4 -h 4; select -r p.f[0]; delete;").unwrap();
+        let id = s.find("p").unwrap();
+        assert_eq!(counts(&s, &id), (8, 10, 3));
+
+        // polyDelEdge only looks at edges, polyDelVertex only at vertices
+        let mut s = Scene::new();
+        mel(&mut s, "polyCube -n c; select -r c.vtx[0]; polyDelVertex;").unwrap();
+        assert_eq!(counts(&s, &s.find("c").unwrap()), (8, 12, 6));
+    }
 }

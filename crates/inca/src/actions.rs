@@ -1913,4 +1913,62 @@ mod tests {
             Some("polyBridgeEdge -dv 2 -ctp 1 -d 1 -sd 1 -td 1 -twt 45 -tp 0.5 -sma 60;")
         );
     }
+
+    /// Issue #92: Delete Edge/Vertex and Delete act on the selected components, never the mesh.
+    #[test]
+    fn issue92_delete_actions_remove_components_not_the_mesh() {
+        let mut h = app();
+        let app = h.state_mut();
+        let plane = |app: &mut IncaApp| {
+            app.s = Scene::new();
+            app.exec_mel("polyPlane -n p -sx 2 -sy 2 -w 4 -h 4;", false).unwrap();
+            let id = app.s.find("p").unwrap();
+            let mesh = app.s.node(&id).unwrap().mesh().unwrap().mesh.clone();
+            let topo = mesh.topo();
+            let picks: Vec<String> = topo
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(_, &(a, b))| {
+                    let (pa, pb) = (mesh.v[a as usize], mesh.v[b as usize]);
+                    pa.x.abs() < 1e-6 && pb.x.abs() < 1e-6 && pa.y.abs() < 1e-6 && pb.y.abs() < 1e-6 && !(pa.z.abs() > 1.9 && pb.z.abs() > 1.9)
+                })
+                .map(|(i, _)| format!("p.e[{i}]"))
+                .collect();
+            assert_eq!(picks.len(), 2, "two vertical inner edges");
+            (id, picks.join(" "))
+        };
+
+        // Ctrl+Delete (Delete Edge/Vertex) in edge mode dissolves the loop and its winged vertices
+        let (id, picks) = plane(app);
+        app.set_comp_mode(Some(CompMode::Edge));
+        app.exec_mel(&format!("select -r {picks};"), false).unwrap();
+        app.action("deleteEdgeVertex");
+        let m = &app.s.node(&id).unwrap().mesh().unwrap().mesh;
+        assert_eq!((m.v.len(), m.topo().edges.len(), m.f.len()), (6, 7, 2));
+
+        // plain Delete in edge mode keeps the winged vertices
+        let (id, picks) = plane(app);
+        app.set_comp_mode(Some(CompMode::Edge));
+        app.exec_mel(&format!("select -r {picks};"), false).unwrap();
+        app.action("deleteSel");
+        let m = &app.s.node(&id).unwrap().mesh().unwrap().mesh;
+        assert_eq!((m.v.len(), m.topo().edges.len(), m.f.len()), (9, 10, 2));
+
+        // Delete in vertex mode removes only winged vertices; the faces turn into triangles
+        let (id, _) = plane(app);
+        app.set_comp_mode(Some(CompMode::Vertex));
+        app.exec_mel("select -r p.vtx[*];", false).unwrap();
+        app.action("deleteSel");
+        let m = &app.s.node(&id).unwrap().mesh().unwrap().mesh;
+        assert_eq!((m.v.len(), m.topo().edges.len(), m.f.len()), (5, 8, 4));
+
+        // deleting a single plane corner turns its quad into a triangle instead of dropping it
+        let (id, _) = plane(app);
+        app.set_comp_mode(Some(CompMode::Vertex));
+        app.exec_mel("select -r p.vtx[0];", false).unwrap();
+        app.action("deleteEdgeVertex");
+        let m = &app.s.node(&id).unwrap().mesh().unwrap().mesh;
+        assert_eq!((m.v.len(), m.topo().edges.len(), m.f.len()), (8, 11, 4));
+    }
 }

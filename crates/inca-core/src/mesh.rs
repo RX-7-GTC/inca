@@ -4556,68 +4556,159 @@ fn drop_face_verts(m: &mut PolyMesh, drop: &HashSet<u32>) {
     }
 }
 
-/// Maya `polyDelVertex`: delete winged vertices (connected to exactly two edges), joining the
-/// two edges; other vertices are left alone.
+/// Maya `polyDelVertex`: delete selected winged vertices (connected to exactly two edges) in
+/// index order, skipping any whose removal would leave an adjacent face with fewer than three
+/// vertices. Other vertices are left alone.
 pub fn op_delete_vertices(pm: &PolyMesh, verts: &[u32]) -> PolyMesh {
     let mut m = pm.clone();
-    let topo = m.topo();
-    let winged: HashSet<u32> = verts
-        .iter()
-        .copied()
-        .filter(|&v| topo.vert_edges.get(v as usize).is_some_and(|e| e.len() == 2))
-        .collect();
-    if winged.is_empty() {
-        return m;
+    let mut sel: Vec<u32> = verts.to_vec();
+    sel.sort_unstable();
+    sel.dedup();
+    let mut dropped = false;
+    for v in sel {
+        let topo = m.topo();
+        if topo.vert_edges.get(v as usize).map_or(true, |e| e.len() != 2) {
+            continue;
+        }
+        if topo.vert_faces[v as usize].iter().any(|&fi| m.f[fi].len() <= 3) {
+            continue;
+        }
+        let one: HashSet<u32> = std::iter::once(v).collect();
+        drop_face_verts(&mut m, &one);
+        dropped = true;
     }
-    drop_face_verts(&mut m, &winged);
-    m.clean_faces();
-    m.compact();
+    if dropped {
+        m.clean_faces();
+        m.compact();
+    }
     m
 }
 
-/// Delete edges by merging the faces on either side. `clean_vertices` removes the winged
-/// vertices left behind (`polyDelEdge -cv true`).
+/// Maya `polyDelEdge`: dissolve interior edges, merging the faces in each region connected through
+/// selected edges into one face bounded by its outline. Border edges are ignored. A region with no
+/// outline left (every edge of a closed shell selected) is removed. `clean_vertices` then removes
+/// winged vertices (two edges) that were endpoints of deleted edges.
 pub fn op_delete_edges(pm: &PolyMesh, edges: &[(u32, u32)], clean_vertices: bool) -> PolyMesh {
     let mut m = pm.clone();
+    let topo = m.topo();
+    let nf = m.f.len();
+    let mut parent: Vec<usize> = (0..nf).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
     let mut touched: HashSet<u32> = HashSet::new();
     for &(a, b) in edges {
-        let topo = m.topo();
         let Some(e) = topo.edge(a, b) else { continue };
         let ef = &topo.edge_faces[e];
         if ef.len() != 2 {
             continue;
         }
-        let (f1, f2) = (ef[0], ef[1]);
-        let fa = m.f[f1].clone();
-        let fb = m.f[f2].clone();
-        // fa has a->b or b->a; rotate so the shared edge is last
-        let rot = |f: &Vec<u32>, x: u32, y: u32| -> Option<Vec<u32>> {
-            let n = f.len();
-            let i = f.iter().position(|&v| v == x)?;
-            if f[(i + 1) % n] != y {
-                return None;
-            }
-            Some((0..n).map(|k| f[(i + 1 + k) % n]).collect())
-        };
-        let (ra, rb) = match (rot(&fa, a, b), rot(&fb, b, a)) {
-            (Some(ra), Some(rb)) => (ra, rb),
-            _ => match (rot(&fa, b, a), rot(&fb, a, b)) {
-                (Some(ra), Some(rb)) => (ra, rb),
-                _ => continue,
-            },
-        };
-        // ra = [y ... x], rb = [x ... y]
-        let mut merged = ra.clone();
-        merged.extend(rb[1..rb.len() - 1].iter().copied());
-        m.f[f1] = merged;
-        if let Some(uv) = &mut m.uv {
-            uv[f1] = None;
+        let (ra, rb) = (find(&mut parent, ef[0]), find(&mut parent, ef[1]));
+        if ra != rb {
+            parent[ra] = rb;
         }
-        let keep: Vec<bool> = (0..m.f.len()).map(|i| i != f2).collect();
-        m.retain_faces(&keep);
         touched.insert(a);
         touched.insert(b);
     }
+    if touched.is_empty() {
+        return m;
+    }
+    let mut regions: HashMap<usize, Vec<usize>> = HashMap::new();
+    for fi in 0..nf {
+        let r = find(&mut parent, fi);
+        regions.entry(r).or_default().push(fi);
+    }
+    let mut keep = vec![true; nf];
+    let mut merged: Vec<(usize, Vec<u32>)> = vec![];
+    for mut faces in regions.into_values() {
+        if faces.len() < 2 {
+            continue;
+        }
+        faces.sort_unstable();
+        // Region outline: directed face edges with opposite pairs inside the region cancelled.
+        let mut counts: BTreeMap<(u32, u32), (usize, usize)> = BTreeMap::new();
+        for &fi in &faces {
+            let f = &m.f[fi];
+            for i in 0..f.len() {
+                let (a, b) = epair(f[i], f[(i + 1) % f.len()]);
+                let c = counts.entry((a, b)).or_default();
+                if (f[i], f[(i + 1) % f.len()]) == (a, b) {
+                    c.0 += 1;
+                } else {
+                    c.1 += 1;
+                }
+            }
+        }
+        let mut next: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (&(lo, hi), &(fwd, rev)) in &counts {
+            let cancel = fwd.min(rev);
+            for _ in 0..(fwd - cancel) {
+                next.entry(lo).or_default().push(hi);
+            }
+            for _ in 0..(rev - cancel) {
+                next.entry(hi).or_default().push(lo);
+            }
+        }
+        let mut loops: Vec<Vec<u32>> = vec![];
+        let mut simple = true;
+        loop {
+            let Some(s) = next.iter().find(|(_, v)| !v.is_empty()).map(|(&k, _)| k) else { break };
+            let mut cyc = vec![s];
+            let mut cur = s;
+            loop {
+                let Some(vs) = next.get_mut(&cur) else { simple = false; break };
+                let Some(nx) = vs.pop() else { simple = false; break };
+                if nx == s {
+                    break;
+                }
+                if cyc.contains(&nx) {
+                    simple = false;
+                    break;
+                }
+                cyc.push(nx);
+                cur = nx;
+            }
+            if !simple || cyc.len() < 3 {
+                simple = false;
+                break;
+            }
+            loops.push(cyc);
+            if loops.len() > 1 {
+                simple = false;
+                break;
+            }
+        }
+        if !simple {
+            // shortcut: annular edge rings (two boundary loops) stay unmerged; Maya emits a
+            // pinched two-loop n-gon there, upgrade if such selections matter.
+            continue;
+        }
+        if loops.is_empty() {
+            for &fi in &faces {
+                keep[fi] = false;
+            }
+        } else {
+            let face = loops.pop().unwrap();
+            merged.push((faces[0], face));
+            for &fi in &faces[1..] {
+                keep[fi] = false;
+            }
+        }
+    }
+    if merged.is_empty() && keep.iter().all(|&k| k) {
+        return m;
+    }
+    for (fi, face) in merged {
+        m.f[fi] = face;
+        if let Some(uv) = &mut m.uv {
+            uv[fi] = None;
+        }
+    }
+    m.retain_faces(&keep);
     m.clean_faces();
     if clean_vertices && !touched.is_empty() {
         let topo = m.topo();
