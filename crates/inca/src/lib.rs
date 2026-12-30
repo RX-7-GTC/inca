@@ -21,6 +21,7 @@ pub mod options;
 pub mod panels;
 pub mod prefs;
 pub mod project;
+pub mod python;
 pub mod render_view;
 pub mod rig_tools;
 pub mod scripting;

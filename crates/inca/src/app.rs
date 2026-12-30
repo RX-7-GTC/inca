@@ -155,15 +155,28 @@ pub struct UiHost {
     pub reqs: Vec<(String, Vec<Val>)>,
 }
 
+/// Commands the app handles itself (tools, windows, viewports) when MEL or Python runs them.
+pub const UI_COMMANDS: &[&str] = &["setToolTo", "viewFit", "FrameSelected", "FrameAll", "refresh", "play", "ScriptEditor", "HypershadeWindow", "ContentBrowserWindow", "contentBrowser", "GraphEditor", "RenderViewWindow", "OutlinerWindow", "render", "modelEditor", "workspace", "inViewMessage", "headsUpMessage", "confirmDialog", "promptDialog", "setProject"];
+
 impl Host for UiHost {
     fn ui(&mut self, _s: &mut Scene, cmd: &str, args: &[Val]) -> Option<Result<Val, String>> {
-        const UI: &[&str] = &["setToolTo", "viewFit", "FrameSelected", "FrameAll", "refresh", "play", "ScriptEditor", "HypershadeWindow", "ContentBrowserWindow", "contentBrowser", "GraphEditor", "RenderViewWindow", "OutlinerWindow", "render", "modelEditor", "workspace", "inViewMessage", "headsUpMessage", "confirmDialog", "promptDialog", "setProject"];
-        if UI.contains(&cmd) {
+        if UI_COMMANDS.contains(&cmd) {
             self.reqs.push((cmd.into(), args.to_vec()));
             return Some(Ok(Val::None));
         }
         None
     }
+    fn python(&mut self, i: &mut Interp, s: &mut Scene, src: &str) -> Option<Result<Val, String>> {
+        crate::python::AVAILABLE.then(|| crate::python::exec(i, s, self, src))
+    }
+}
+
+/// The Script Editor's languages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptLang {
+    Mel,
+    Python,
+    Rhai,
 }
 
 #[derive(Clone)]
@@ -256,7 +269,7 @@ pub struct IncaApp {
     pub last_result: String,
     pub script_text: String,
     pub script_log: Vec<(MsgKind, String)>,
-    pub script_lang_rhai: bool,
+    pub script_lang: ScriptLang,
     pub shelf_tab: usize,
     /// Axis orientation per manipulator (move, rotate, scale): true = world, false = object.
     /// The JS defaults are `Manip.space = { translate: 'world', rotate: 'local', scale: 'local' }`.
@@ -646,7 +659,7 @@ impl IncaApp {
             last_result: String::new(),
             script_text: String::from("// MEL\npolySphere -r 1;\nmove -r 0 1 0;\n"),
             script_log: vec![],
-            script_lang_rhai: false,
+            script_lang: ScriptLang::Mel,
             shelf_tab: cc.storage.and_then(|s| eframe::get_value(s, "shelfTab")).unwrap_or(1),
             world_space: [true, false, false],
             snap_grid: false,
@@ -992,10 +1005,16 @@ impl IncaApp {
 
     /// Run MEL as one undoable step, echoing it like Maya's Script Editor.
     pub fn run_mel(&mut self, label: &str, src: &str) -> Result<Val, String> {
+        self.run_script(label, src, ScriptLang::Mel)
+    }
+
+    /// Run a MEL or Python script as one undoable step: the commands it runs take no undo
+    /// checkpoints of their own, so a loop of 10k `cmds.setAttr` calls is still one step.
+    pub fn run_script(&mut self, label: &str, src: &str, lang: ScriptLang) -> Result<Val, String> {
         self.s.checkpoint(label);
         let hist_len = |s: &Scene, id: &str| s.node(id).and_then(|n| n.mesh()).map(|m| m.history.len()).unwrap_or(0);
         let watched: Vec<(String, usize)> = self.s.hilite().into_iter().chain(self.s.sel.iter().cloned()).map(|i| { let n = hist_len(&self.s, &i); (i, n) }).collect();
-        let r = self.run_mel_inner(src);
+        let r = self.run_script_inner(src, lang);
         // a new history node with channels opens the In-View Editor (JS showHistoryEditor)
         for (id, n0) in watched {
             let n1 = hist_len(&self.s, &id);
@@ -1016,9 +1035,9 @@ impl IncaApp {
         r
     }
 
-    fn run_mel_inner(&mut self, src: &str) -> Result<Val, String> {
+    fn run_script_inner(&mut self, src: &str, lang: ScriptLang) -> Result<Val, String> {
         let before = self.s.rev;
-        let r = self.exec_mel(src, true);
+        let r = self.exec_script(src, true, lang);
         if self.s.rev == before {
             // nothing changed (a query or an error): drop the empty undo step
             self.s.undo_stack.pop();
@@ -1028,6 +1047,12 @@ impl IncaApp {
 
     /// Run MEL without an undo checkpoint (the caller made one).
     pub fn exec_mel(&mut self, src: &str, echo: bool) -> Result<Val, String> {
+        self.exec_script(src, echo, ScriptLang::Mel)
+    }
+
+    /// Run MEL or Python without an undo checkpoint (the caller made one). Python runs on the
+    /// same interpreter and host as MEL, so `maya.cmds` raises the same UI requests.
+    pub fn exec_script(&mut self, src: &str, echo: bool, lang: ScriptLang) -> Result<Val, String> {
         if echo {
             for line in src.lines().filter(|l| !l.trim().is_empty()) {
                 self.script_log.push((MsgKind::Echo, line.to_string()));
@@ -1036,7 +1061,12 @@ impl IncaApp {
         let undo_like = src.trim_start().starts_with("undo") || src.trim_start().starts_with("redo");
         let cameras = undo_like.then(|| self.view_cameras());
         let mut host = UiHost::default();
-        let r = self.mel.run(&mut self.s, &mut host, src);
+        let r = match lang {
+            ScriptLang::Mel => self.mel.run(&mut self.s, &mut host, src),
+            ScriptLang::Python => crate::python::exec(&mut self.mel, &mut self.s, &mut host, src),
+            // Rhai keeps its own bridge (scripting::run_rhai)
+            ScriptLang::Rhai => Err("Rhai scripts run from the Script Editor's Rhai tab".into()),
+        };
         if let Some(cameras) = cameras {
             self.restore_view_cameras(cameras);
         }

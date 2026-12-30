@@ -84,6 +84,17 @@ window moves and only the scroll wheel reaches Inca. Change the window manager's
    ```
    The first build takes a few minutes; later builds are quick.
 
+### Python scripting (optional)
+
+Python in the Script Editor (`import maya.cmds as cmds`, `maya.mel.eval`, MEL's `python`) is
+behind the `python` feature, so the default build needs no Python:
+```
+cargo run --release -p inca --features python
+```
+It needs CPython 3.10 or newer, both to build and on the `PATH` (or next to `inca`) when Inca
+runs. Set `PYO3_PYTHON` to pick the interpreter if several are installed. Python only starts
+the first time a script uses it.
+
 Linux builds need no extra packages beyond a C toolchain (`build-essential`); running needs a
 Vulkan or OpenGL driver and X11 / Wayland. Windows needs the MSVC build tools (rustup offers to
 install them). macOS needs the Xcode command line tools (`xcode-select --install`).
@@ -91,6 +102,7 @@ install them). macOS needs the Xcode command line tools (`xcode-select --install
 ## Tests
 ```
 cargo test --workspace     # geometry kernel, construction history, MEL, file IO, booleans, path tracer, rigging, UI logic
+cargo test --workspace --features inca/python   # also the Python scripting tests (needs CPython)
 ```
 Drive the real app from a MEL script and capture the window:
 ```

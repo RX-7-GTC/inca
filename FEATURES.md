@@ -112,7 +112,8 @@ Legend: ✅ built · 🟡 partial / simplified · ⏭ planned
 - ⏭ Render layers, AOVs
 
 ## 12. Scripting & editors
-- ✅ Script Editor (MEL & Rhai tabs, history, save to shelf, load/save scripts)
+- ✅ Script Editor (MEL, Python & Rhai tabs, history, save to shelf, load/save scripts)
+- ✅ Python (`--features python`, CPython): `maya.cmds` over the MEL commands with long/short flags, `maya.mel.eval`, MEL `python`; one undo step per script
 - ✅ MEL-style language: variables, procs, loops, and commands (polyCube, move, rotate, scale, select, setAttr, getAttr, setKeyframe, currentTime, ls, xform, parent, group, duplicate, file, …); Rhai scripting as a second language
 - ✅ Every UI action echoes its command; MEL command reference window
 - ✅ Hypergraph (hierarchy, auto-fit + Frame All / Frame Selection, Show filters for cameras / lights / curves / locators / shape names, marquee selection, MMB-drag a node onto another to parent, double-click rename; input/output connections of every selected object with Maya's row layout, shared materials drawn once, MMB-drag node→node opens the Connection Editor, connection lines coloured by type: green for vector attributes, blue for single values, one line per connection between the same two nodes, hover a line for its attributes)
