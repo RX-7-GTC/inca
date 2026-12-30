@@ -25,10 +25,23 @@ jobs:
           sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
           echo "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json" >> "$GITHUB_ENV"
           echo "LIBGL_ALWAYS_SOFTWARE=1" >> "$GITHUB_ENV"
+      # CPython 3.10+ for the optional `python` feature: Ubuntu uses the system Python with its
+      # headers, macOS and Windows get a pinned interpreter from setup-python.
+      - name: Python headers (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y python3-dev
+      - uses: actions/setup-python@v5
+        if: runner.os != 'Linux'
+        with:
+          python-version: '3.12'
       - name: Test
         run: cargo test --workspace
         env:
           # No debuginfo: every ui_* test binary links wgpu/egui, and the debug build overflowed the ~14 GB ubuntu runner disk.
+          CARGO_PROFILE_DEV_DEBUG: "0"
+      - name: Test (Python feature)
+        run: cargo test -p inca --features python
+        env:
           CARGO_PROFILE_DEV_DEBUG: "0"
       - name: Build (release)
         run: cargo build --release -p inca
