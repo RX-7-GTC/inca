@@ -5242,13 +5242,39 @@ fn bridge_ramp_value(keys: &[(f64, f64, u32)], t: f64) -> f64 {
 
 const BRIDGE_FRAME_SAMPLES: usize = 64;
 
+/// The Smooth + Curve guide curve Maya generates is exactly the implicit Blend control polygon.
+fn bridge_curve_is_implicit(c: &Curve, controls: &[DVec3; 6]) -> bool {
+    if c.degree != 5 || c.form != "open" || c.kind != "cv" || c.cvs.len() != 6 {
+        return false;
+    }
+    let scale = controls.iter().map(|p| p.length()).fold(0.0_f64, f64::max).max(1.0);
+    c.cvs.iter().zip(controls).all(|(a, b)| a.distance(*b) <= 1e-6 * scale)
+}
+
+/// Maya 2020 taper scales the source and target copies separately: `(sa, sb)` for row `i` of `k = divisions + 1`.
+fn bridge_taper_sides(k: usize, i: usize, t: f64) -> (f64, f64) {
+    let m = k / 2;
+    if m == 0 {
+        return (1.0, 1.0);
+    }
+    let (j, swap) = if i > m { (k - i, true) } else { (i, false) };
+    let sa = (m as f64 - j as f64 + j as f64 * t) / m as f64;
+    let den = (m - j + 1) as f64 + (j - 1) as f64 * t;
+    let sb = if k % 2 == 0 {
+        t * (1.0 + (m as f64 - 1.0) * t) / den
+    } else {
+        m as f64 * t * t / den
+    };
+    if swap { (sb, sa) } else { (sa, sb) }
+}
+
 /// Shared path/shape description for one bridge (linear or smooth).
 struct BridgeGeom {
     cs: DVec3,
     ct: DVec3,
+    ns: DVec3,
+    nt: DVec3,
     axis: DVec3,
-    dir_s: f64,
-    dir_t: f64,
     curve: Option<Curve>,
     controls: Option<[DVec3; 6]>,
     frames: Vec<DQuat>,
@@ -5263,19 +5289,26 @@ impl BridgeGeom {
         let ns = loop_normal_from_vec(ns_raw, chord, DVec3::X);
         let nt = loop_normal_from_vec(nt_raw, chord, ns);
         let axis = if chord.length_squared() > 1e-12 { chord.normalize() } else { ns };
-        let custom = opts.direction == 1;
-        let curve = (opts.curve_type == 2).then(|| opts.input_curve.clone()).flatten();
-        let controls = if opts.curve_type != 0 && curve.is_none() {
-            Some(bridge_controls(cs, ct, ns, nt))
-        } else {
-            None
-        };
+        let mut curve = (opts.curve_type == 2).then(|| opts.input_curve.clone()).flatten();
+        let mut controls = None;
+        if opts.curve_type != 0 {
+            let implicit = bridge_controls(cs, ct, ns, nt);
+            let is_implicit = match &curve {
+                Some(c) => bridge_curve_is_implicit(c, &implicit),
+                None => true,
+            };
+            if is_implicit {
+                controls = Some(implicit);
+                curve = None;
+            }
+        }
+        let explicit_curve = curve.is_some();
         let mut g = BridgeGeom {
             cs,
             ct,
+            ns,
+            nt,
             axis,
-            dir_s: if custom && opts.source_direction == 1 { -1.0 } else { 1.0 },
-            dir_t: if custom && opts.target_direction == 1 { -1.0 } else { 1.0 },
             curve,
             controls,
             frames: Vec::with_capacity(BRIDGE_FRAME_SAMPLES + 1),
@@ -5283,7 +5316,7 @@ impl BridgeGeom {
             q0: DQuat::IDENTITY,
             q1: DQuat::IDENTITY,
         };
-        if opts.curve_type != 0 {
+        if opts.curve_type != 0 && explicit_curve {
             let mut q = frame_for_normal(ns);
             let (_, mut prev) = g.center_tangent(0.0);
             g.frames.push(q);
@@ -5301,13 +5334,11 @@ impl BridgeGeom {
                 g.frames.push(q);
                 g.tangents.push(t);
             }
-            if g.curve.is_some() {
-                let ft = frame_for_normal(nt);
-                let corr = ft * g.frames[BRIDGE_FRAME_SAMPLES].inverse();
-                for k in 0..=BRIDGE_FRAME_SAMPLES {
-                    let s = k as f64 / BRIDGE_FRAME_SAMPLES as f64;
-                    g.frames[k] = DQuat::IDENTITY.slerp(corr, s) * g.frames[k];
-                }
+            let ft = frame_for_normal(nt);
+            let corr = ft * g.frames[BRIDGE_FRAME_SAMPLES].inverse();
+            for k in 0..=BRIDGE_FRAME_SAMPLES {
+                let s = k as f64 / BRIDGE_FRAME_SAMPLES as f64;
+                g.frames[k] = DQuat::IDENTITY.slerp(corr, s) * g.frames[k];
             }
             g.q0 = g.frames[0];
             g.q1 = *g.frames.last().unwrap();
@@ -5356,22 +5387,45 @@ impl BridgeGeom {
         DQuat::from_rotation_arc(ti, tu) * q
     }
 
-    fn point(&self, s: DVec3, t: DVec3, u: f64, opts: &BridgeOpts) -> DVec3 {
+    fn point(&self, s: DVec3, t: DVec3, i: usize, steps: usize, opts: &BridgeOpts) -> DVec3 {
+        let u = i as f64 / steps as f64;
         if opts.curve_type == 0 {
             return s.lerp(t, u);
         }
-        let bent = opts.direction == 1 && (self.dir_s < 0.0 || self.dir_t < 0.0);
-        let scale = opts.taper.max(0.0) * bridge_ramp_value(&opts.taper_curve, u);
+        let taper = opts.taper.max(0.0);
+        let ramp = bridge_ramp_value(&opts.taper_curve, u);
+        let bent = opts.direction == 1 && (opts.source_direction == 1 || opts.target_direction == 1);
         let half = opts.twist.to_radians() * 0.5;
         if bent {
+            let dir_s = if opts.source_direction == 1 { -1.0 } else { 1.0 };
+            let dir_t = if opts.target_direction == 1 { -1.0 } else { 1.0 };
             let u2 = u * u;
             let h01 = 3.0 * u2 - 2.0 * u2 * u;
-            let prof = h01 + 1.4 * u * (1.0 - u) * ((1.0 - u) * self.dir_s - u * self.dir_t);
+            let prof = h01 + 1.4 * u * (1.0 - u) * ((1.0 - u) * dir_s - u * dir_t);
             let center = self.cs.lerp(self.ct, prof);
             let rs = rotate_about_axis(s - self.cs, self.axis, half);
             let rt = rotate_about_axis(t - self.ct, self.axis, -half);
-            return center + (rs * (1.0 - h01) + rt * h01) * scale;
+            return center + (rs * (1.0 - h01) + rt * h01) * (taper * ramp);
         }
+        if let Some(c) = &self.controls {
+            // Maya Blend: rotate the source and target copies onto the neighbouring row tangents,
+            // twist each about its tangent, then blend; taper scales the two copies separately.
+            let step = 1.0 / steps as f64;
+            let center = bezier5(c, u);
+            let prev = bezier5(c, (u - step).max(0.0));
+            let next = bezier5(c, (u + step).min(1.0));
+            let fallback = if self.axis.length_squared() > 0.5 { self.axis } else { self.ns };
+            let inc = (center - prev).normalize_or(fallback);
+            let out = (next - center).normalize_or(fallback);
+            let ra = DQuat::from_rotation_arc(self.ns, inc);
+            let rb = DQuat::from_rotation_arc(self.nt, out);
+            let twist = opts.twist.to_radians();
+            let a = rotate_about_axis(ra * (s - self.cs), inc, twist * u);
+            let b = rotate_about_axis(rb * (t - self.ct), out, -twist * (1.0 - u));
+            let (sa, sb) = bridge_taper_sides(steps, i, taper);
+            return center + (a * ((1.0 - u) * sa) + b * (u * sb)) * ramp;
+        }
+        // Edited input curve: parallel-transported frame, cross-section stays rigid.
         let (center, _) = self.center_tangent(u);
         let q = self.frame_at(u);
         let s_l = self.q0.inverse() * (s - self.cs);
@@ -5380,7 +5434,7 @@ impl BridgeGeom {
             let (sa, ca) = a.sin_cos();
             DVec3::new(v.x * ca - v.y * sa, v.x * sa + v.y * ca, v.z)
         };
-        let local = rot(s_l, half).lerp(rot(t_l, -half), u) * scale;
+        let local = rot(s_l, half).lerp(rot(t_l, -half), u) * (taper * ramp);
         center + q * local
     }
 }
@@ -5449,10 +5503,9 @@ fn bridge_loop_faces(m: &mut PolyMesh, a: &[u32], b: &[u32], opts: &BridgeOpts) 
     let geom = BridgeGeom::new(cs, ct, ns, nt, opts);
     let mut rows: Vec<Vec<u32>> = vec![a.to_vec()];
     for d in 1..steps {
-        let u = d as f64 / steps as f64;
         let mut row = Vec::with_capacity(n);
         for i in 0..n {
-            let p = geom.point(m.v[a[i] as usize], m.v[b[i] as usize], u, opts);
+            let p = geom.point(m.v[a[i] as usize], m.v[b[i] as usize], d, steps, opts);
             m.v.push(p);
             row.push((m.v.len() - 1) as u32);
         }
@@ -5498,7 +5551,7 @@ fn bridge_layer_vert(
     if let Some(&v) = cache.get(&(a, b, layer)) {
         return v;
     }
-    let p = geom.point(m.v[a as usize], m.v[b as usize], layer as f64 / steps as f64, opts);
+    let p = geom.point(m.v[a as usize], m.v[b as usize], layer, steps, opts);
     m.v.push(p);
     let v = (m.v.len() - 1) as u32;
     cache.insert((a, b, layer), v);
@@ -6668,6 +6721,56 @@ mod tests {
         let row_x = |row: usize| r.v[8 + row * 4].x;
         assert!((row_x(0) + 0.5432).abs() < 1e-3, "row 1 x = {}", row_x(0));
         assert!((row_x(1) - 0.5432).abs() < 1e-3, "row 2 x = {}", row_x(1));
+    }
+
+    #[test]
+    fn bridge_blend_matches_maya_twist_and_taper_cases() {
+        // Maya 2020 polyBridgeEdge references (probes: maya_bridge_cases_probe.py / maya_bridge_twist_probe.py).
+        let p = facing_rings(1.0, 1.0);
+        let es = border_edges(&p);
+        let rounded = |m: &PolyMesh| -> Vec<(i64, i64, i64)> {
+            let mut v: Vec<_> = m.v[8..].iter().map(|q| ((q.x * 1e4).round() as i64, (q.y * 1e4).round() as i64, (q.z * 1e4).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let want = |rows: &[&[(f64, f64, f64)]]| -> Vec<(i64, i64, i64)> {
+            let mut v: Vec<_> = rows.iter().flat_map(|r| r.iter()).map(|&(x, y, z)| ((x * 1e4).round() as i64, (y * 1e4).round() as i64, (z * 1e4).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let run = |o: BridgeOpts| rounded(&op_bridge_opts(&p, None, Some(&es), &o));
+
+        let dv2 = run(BridgeOpts { divisions: 2, curve_type: 1, ..Default::default() });
+        assert_eq!(dv2, want(&[&[
+            (-0.54321, -1.0, -1.0), (-0.54321, -1.0, 1.0), (-0.54321, 1.0, 1.0), (-0.54321, 1.0, -1.0),
+            (0.54321, -1.0, -1.0), (0.54321, -1.0, 1.0), (0.54321, 1.0, 1.0), (0.54321, 1.0, -1.0),
+        ]]));
+        let tw30 = run(BridgeOpts { divisions: 2, curve_type: 1, twist: 30.0, ..Default::default() });
+        assert_eq!(tw30, want(&[
+            &[(-0.54321, -0.341549, -1.199541), (-0.54321, -1.199541, 0.341549), (-0.54321, 0.341549, 1.199541), (-0.54321, 1.199541, -0.341549)],
+            &[(0.54321, 0.341549, -1.199541), (0.54321, -1.199541, -0.341549), (0.54321, -0.341549, 1.199541), (0.54321, 1.199541, 0.341549)],
+        ]));
+        let tp05 = run(BridgeOpts { divisions: 4, curve_type: 1, taper: 0.5, ..Default::default() });
+        assert_eq!(tp05, want(&[
+            &[(-1.05792, -0.65, -0.65), (-1.05792, -0.65, 0.65), (-1.05792, 0.65, 0.65), (-1.05792, 0.65, -0.65)],
+            &[(-0.31744, -0.433333, -0.433333), (-0.31744, -0.433333, 0.433333), (-0.31744, 0.433333, 0.433333), (-0.31744, 0.433333, -0.433333)],
+            &[(0.31744, -0.433333, -0.433333), (0.31744, -0.433333, 0.433333), (0.31744, 0.433333, 0.433333), (0.31744, 0.433333, -0.433333)],
+            &[(1.05792, -0.65, -0.65), (1.05792, -0.65, 0.65), (1.05792, 0.65, 0.65), (1.05792, 0.65, -0.65)],
+        ]));
+        let tw60_tp2 = run(BridgeOpts { divisions: 3, curve_type: 1, twist: 60.0, taper: 2.0, ..Default::default() });
+        assert_eq!(tw60_tp2, want(&[
+            &[(-0.853516, 0.265165, -1.377838), (-0.853516, -1.377838, -0.265165), (-0.853516, -0.265165, 1.377838), (-0.853516, 1.377838, 0.265165)],
+            &[(0.0, 1.0, -1.0), (0.0, -1.0, -1.0), (0.0, -1.0, 1.0), (0.0, 1.0, 1.0)],
+            &[(0.853516, 1.377838, -0.265165), (0.853516, -0.265165, -1.377838), (0.853516, -1.377838, 0.265165), (0.853516, 0.265165, 1.377838)],
+        ]));
+        let dv5_tw90 = run(BridgeOpts { divisions: 5, curve_type: 1, twist: 90.0, ..Default::default() });
+        assert_eq!(dv5_tw90, want(&[
+            &[(-1.20216, -0.707107, -1.224745), (-1.20216, -1.224745, 0.707107), (-1.20216, 0.707107, 1.224745), (-1.20216, 1.224745, -0.707107)],
+            &[(-0.54321, -0.366025, -1.366025), (-0.54321, -1.366025, 0.366025), (-0.54321, 0.366025, 1.366025), (-0.54321, 1.366025, -0.366025)],
+            &[(0.0, 0.0, -1.414213), (0.0, -1.414213, 0.0), (0.0, 0.0, 1.414213), (0.0, 1.414213, 0.0)],
+            &[(0.54321, 0.366025, -1.366025), (0.54321, -1.366025, -0.366025), (0.54321, -0.366025, 1.366025), (0.54321, 1.366025, 0.366025)],
+            &[(1.20216, 0.707107, -1.224745), (1.20216, -1.224745, -0.707107), (1.20216, -0.707107, 1.224745), (1.20216, 1.224745, 0.707107)],
+        ]));
     }
 
     #[test]
