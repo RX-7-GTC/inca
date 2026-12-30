@@ -251,6 +251,20 @@ pub fn apply(ty: &str, pm: &PolyMesh, p: &Params, ctx: &dyn OpCtx) -> Result<OpO
                 merge_vertex_tolerance: num_or(p, "mergeVertexTolerance", 0.0),
                 smoothing_angle: num_or(p, "smoothingAngle", 30.0),
             };
+            let input_matrix = p
+                .get("inputMatrix")
+                .and_then(|v| serde_json::from_value::<Vec<f64>>(v.clone()).ok())
+                .filter(|a| a.len() == 16)
+                .map(|a| crate::math::DMat4::from_cols_slice(&a));
+            if bool_or(p, "worldSpace", false) {
+                if let Some(m) = input_matrix {
+                    // polyBevel3 worldSpace: Maya bevels the mesh under its creation-time world
+                    // matrix and inverse-transforms the result, so object scaling doesn't stretch it.
+                    let mut out = mesh::op_bevel_params(&pm.transformed(&m), &es, &params);
+                    out.mesh = out.mesh.transformed(&m.inverse());
+                    return Ok(out);
+                }
+            }
             mesh::op_bevel_params(pm, &es, &params)
         }
         "polySplitRing" => {

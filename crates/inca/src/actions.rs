@@ -598,7 +598,7 @@ pub fn mel_for(app: &IncaApp, id: &str) -> Option<String> {
             }
             "bevel" => format!(
                 // Maya's Bevel tool settings don't expose these; the Marking Menu hardcodes them.
-                "polyBevel -offsetAsFraction 1 -forceParallel 0 -offset 0.2 -f {} -segments {} -depth {} -mitering {} -miterAlong {} -chamfer {} -angleTolerance 180 -subdivideNgons 1 -mergeVertices 1 -mergeVertexTolerance 0.0001 -smoothingAngle 30 -ch {ch};",
+                "polyBevel -offsetAsFraction 1 -forceParallel 0 -offset 0.2 -f {} -segments {} -depth {} -mitering {} -miterAlong {} -chamfer {} -angleTolerance 180 -subdivideNgons 1 -mergeVertices 1 -mergeVertexTolerance 0.0001 -smoothingAngle 30 -worldSpace 1 -ch {ch};",
                 f(opt("bevel", "fraction")),
                 opt("bevel", "segments") as i64,
                 f(opt("bevel", "depth")),
@@ -1970,5 +1970,34 @@ mod tests {
         app.action("deleteEdgeVertex");
         let m = &app.s.node(&id).unwrap().mesh().unwrap().mesh;
         assert_eq!((m.v.len(), m.topo().edges.len(), m.f.len()), (8, 11, 4));
+    }
+
+    /// Issue #48: Maya's Bevel tool defaults to world-space offset, so scaling the object
+    /// beforehand doesn't stretch the bevel.
+    #[test]
+    fn bevel_action_ignores_object_scale_like_maya() {
+        let mut h = app();
+        let app = h.state_mut();
+        app.s = Scene::new();
+        app.exec_mel("polyCube -n c; scale 3 1 1 c; select -r c;", false).unwrap();
+        assert!(mel_for(app, "bevel").unwrap().contains("-worldSpace 1"));
+        app.action("bevel");
+        let id = app.s.find("c").unwrap();
+        let wm = app.s.world_matrix(&id);
+        let m = &app.s.node(&id).unwrap().mesh().unwrap().mesh;
+        let xs: Vec<f64> = {
+            let mut v: Vec<f64> = m.v.iter().map(|p| (wm.transform_point3(*p).x * 1000.0).round() / 1000.0).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            v.dedup();
+            v
+        };
+        let ys: Vec<f64> = {
+            let mut v: Vec<f64> = m.v.iter().map(|p| (wm.transform_point3(*p).y * 1000.0).round() / 1000.0).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            v.dedup();
+            v
+        };
+        assert_eq!(xs, vec![-1.5, -1.25, 1.25, 1.5]);
+        assert_eq!(ys, vec![-0.5, -0.25, 0.25, 0.5]);
     }
 }

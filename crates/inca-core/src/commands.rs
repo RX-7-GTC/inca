@@ -1482,6 +1482,13 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
                 p.insert("mergeVertices".into(), json!(a.b(&["mergeVertices", "mv"], false)));
                 p.insert("mergeVertexTolerance".into(), json!(a.f(&["mergeVertexTolerance", "mvt"]).unwrap_or(0.0)));
                 p.insert("smoothingAngle".into(), json!(a.f(&["smoothingAngle", "sa"]).unwrap_or(30.0)));
+                // Maya's polyBevel3 -worldSpace: bevel in world space using the object's world
+                // matrix at creation, then store the result back in local space.
+                let ws = a.b(&["ws", "worldSpace"], false);
+                p.insert("worldSpace".into(), json!(ws));
+                if ws {
+                    p.insert("inputMatrix".into(), json!(s.world_matrix(&id).to_cols_array()));
+                }
                 let r = s.apply_op(&id, "polyBevel", p, history_on(&a));
                 apply_op_selection(s, &id, &r);
                 out.push(last_history_name(s, &id));
@@ -3449,6 +3456,75 @@ mod tests {
         mel(&mut s, "polyCube -n b2; polyBevel -segments 2 -mitering 1;").unwrap();
         let b = s.find("b2").unwrap();
         assert!(s.node(&b).unwrap().mesh().unwrap().mesh.boundary_loops().is_empty());
+    }
+
+    /// Maya 2020: polyBevel3 -worldSpace 1 on a scaled cube bevels in world space, so an
+    /// existing object scale doesn't stretch the bevel. The node keeps the world matrix from
+    /// creation time for later history edits (fraction, upstream params).
+    #[test]
+    fn bevel_world_space_ignores_object_scale_like_maya() {
+        let world_sets = |s: &Scene, id: &str| -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+            let wm = s.world_matrix(id);
+            let m = &s.node(id).unwrap().mesh().unwrap().mesh;
+            let ps: Vec<DVec3> = m.v.iter().map(|p| wm.transform_point3(*p)).collect();
+            let axis = |f: fn(&DVec3) -> f64| -> Vec<i64> {
+                let mut v: Vec<i64> = ps.iter().map(|p| (f(p) * 1000.0).round() as i64).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            (axis(|p| p.x), axis(|p| p.y), axis(|p| p.z))
+        };
+        let close = |got: &[i64], want: &[i64]| {
+            assert_eq!(got.len(), want.len(), "got {got:?} want {want:?}");
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1), "got {got:?} want {want:?}");
+        };
+        let flags = "-offsetAsFraction 1 -forceParallel 0 -offset 0.2 -f 0.5 -segments 1 -depth 1 -mitering 0 -miterAlong 0 -chamfer 1 -angleTolerance 180 -subdivideNgons 1 -mergeVertices 1 -mergeVertexTolerance 0.0001 -smoothingAngle 30";
+        let world_ys = [-500, -250, 250, 500];
+
+        // worldSpace off: local-space bevel stretched by the object's 3x X scale
+        let mut s = Scene::new();
+        mel(&mut s, &format!("polyCube -n c; scale 3 1 1 c; select -r c; polyBevel {flags};")).unwrap();
+        let id = s.find("c").unwrap();
+        let (xs, ys, zs) = world_sets(&s, &id);
+        close(&xs, &[-1500, -750, 750, 1500]);
+        close(&ys, &world_ys);
+        close(&zs, &world_ys);
+
+        // worldSpace on: uniform world-space bevel
+        let mut s = Scene::new();
+        mel(&mut s, &format!("polyCube -n c; scale 3 1 1 c; select -r c; polyBevel {flags} -worldSpace 1;")).unwrap();
+        let id = s.find("c").unwrap();
+        let (xs, ys, zs) = world_sets(&s, &id);
+        close(&xs, &[-1500, -1250, 1250, 1500]);
+        close(&ys, &world_ys);
+        close(&zs, &world_ys);
+        let hist = s.history_metas(&id);
+        let idx = hist.iter().position(|h| h.ty == "polyBevel").expect("polyBevel history");
+        let p = s.history_node(&id, idx).unwrap().params;
+        assert_eq!(p.get("worldSpace").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(p.get("inputMatrix"), Some(&json!([3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])));
+        // history edits re-use the creation-time matrix, matching Maya
+        s.set_history_param(&id, idx, "fraction", json!(0.2));
+        let (xs, ys, _) = world_sets(&s, &id);
+        close(&xs, &[-1500, -1400, 1400, 1500]);
+        close(&ys, &[-500, -400, 400, 500]);
+        mel(&mut s, "scale 6 1 1 c;").unwrap();
+        let (xs, ys, _) = world_sets(&s, &id);
+        close(&xs, &[-3000, -2800, 2800, 3000]);
+        close(&ys, &[-500, -400, 400, 500]);
+        s.set_history_param(&id, idx, "fraction", json!(0.5));
+        let (xs, ys, _) = world_sets(&s, &id);
+        close(&xs, &[-3000, -2500, 2500, 3000]);
+        close(&ys, &world_ys);
+
+        // a parent group's scale is part of the captured world matrix
+        let mut s = Scene::new();
+        mel(&mut s, &format!("polyCube -n c; scale 2 1 1 c; group -n g c; scale 2 1 1 g; select -r c; polyBevel {flags} -worldSpace 1;")).unwrap();
+        let id = s.find("c").unwrap();
+        let (xs, ys, _) = world_sets(&s, &id);
+        close(&xs, &[-2000, -1750, 1750, 2000]);
+        close(&ys, &world_ys);
     }
 
     #[test]
