@@ -3527,6 +3527,59 @@ mod tests {
         close(&ys, &world_ys);
     }
 
+    /// Maya 2020 polyBevel3 edge smoothing: edges surviving from the input keep their
+    /// hardness, new bevel edges are hard at or above smoothingAngle (measured in the bevel's
+    /// space, so a world-space bevel on a scaled object still shades flat and faceted).
+    #[test]
+    fn bevel_hard_edges_match_maya_around_smoothing_angle() {
+        let flags = "-offsetAsFraction 1 -forceParallel 0 -offset 0.2 -f 0.5 -segments 1 -depth 1 -mitering 0 -miterAlong 0 -chamfer 1 -angleTolerance 180 -subdivideNgons 1 -mergeVertices 1 -mergeVertexTolerance 0.0001";
+        let counts = |s: &Scene, id: &str| -> (usize, usize) {
+            let m = &s.node(id).unwrap().mesh().unwrap().mesh;
+            let topo = m.topo();
+            let hard = m.hard_edges(&topo);
+            (hard.iter().filter(|&&h| !h).count(), hard.iter().filter(|&&h| h).count())
+        };
+        let run = |setup: &str, sel: &str, extra: &str| -> (Scene, String) {
+            let mut s = Scene::new();
+            mel(&mut s, &format!("{setup} {sel} polyBevel {flags} {extra} -ch 0;")).unwrap();
+            let id = s.find("c").unwrap();
+            (s, id)
+        };
+        // all cube edges: sa30 hard, sa180 soft; two segments soften only the strip edges (Maya 72/36 of 108)
+        let (s, id) = run("polyCube -n c;", "select -r c.e[*];", "-smoothingAngle 30");
+        assert_eq!(counts(&s, &id), (0, 48));
+        let (s, id) = run("polyCube -n c;", "select -r c.e[*];", "-smoothingAngle 180");
+        assert_eq!(counts(&s, &id), (48, 0));
+        let (s, id) = run("polyCube -n c;", "select -r c.e[*];", "-segments 2 -smoothingAngle 30");
+        assert_eq!(counts(&s, &id), (72, 36));
+        // world-space bevel on a 3x1x1 scaled cube: all edges hard, every face flat shaded
+        let (s, id) = run("polyCube -n c; scale 3 1 1 c;", "select -r c;", "-worldSpace 1 -smoothingAngle 30");
+        assert_eq!(counts(&s, &id), (0, 48));
+        let (s2, id2) = run("polyCube -n c; scale 3 1 1 c;", "select -r c;", "-segments 2 -worldSpace 1 -smoothingAngle 30");
+        assert_eq!(counts(&s2, &id2), (72, 36));
+        let mut s3 = Scene::new();
+        mel(&mut s3, &format!("polyCube -n c; scale 3 1 1 c; select -r c; polyBevel {flags} -worldSpace 1 -smoothingAngle 30 -ch 1;")).unwrap();
+        let id3 = s3.find("c").unwrap();
+        assert_eq!(counts(&s3, &id3), (0, 48));
+        let m = &s3.node(&id3).unwrap().mesh().unwrap().mesh;
+        let normals = m.corner_normals();
+        for (fi, f) in m.f.iter().enumerate() {
+            let n = m.face_normal(fi).normalize_or_zero();
+            assert!(f.iter().enumerate().all(|(ci, _)| normals[fi][ci].dot(n) > 0.9999), "face {fi} should be flat shaded");
+        }
+        // editing the node's smoothingAngle re-evaluates the stored world-space bevel
+        let idx = s3.history_metas(&id3).iter().position(|h| h.ty == "polyBevel").unwrap();
+        s3.set_history_param(&id3, idx, "smoothingAngle", json!(180.0));
+        assert_eq!(counts(&s3, &id3), (48, 0));
+        // one edge: surviving (even trimmed) original edges keep their flags; the 4 new bevel edges follow the angle
+        let (s, id) = run("polyCube -n c;", "select -r c.e[0];", "-smoothingAngle 30");
+        assert_eq!(counts(&s, &id), (0, 15));
+        let (s, id) = run("polyCube -n c;", "select -r c.e[0];", "-smoothingAngle 180");
+        assert_eq!(counts(&s, &id), (4, 11));
+        let (s, id) = run("polyCube -n c; polySoftEdge -a 180 c.e[*];", "select -r c.e[0];", "-smoothingAngle 30");
+        assert_eq!(counts(&s, &id), (11, 4));
+    }
+
     #[test]
     fn nonlinear_deformer_follows_handle() {
         let mut s = Scene::new();

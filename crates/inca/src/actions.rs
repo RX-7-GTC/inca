@@ -1999,5 +1999,13 @@ mod tests {
         };
         assert_eq!(xs, vec![-1.5, -1.25, 1.25, 1.5]);
         assert_eq!(ys, vec![-0.5, -0.25, 0.25, 0.5]);
+        // Maya's bevel leaves every edge of the scaled box hard, so the faces shade flat
+        let topo = m.topo();
+        assert!(m.hard_edges(&topo).iter().all(|&h| h), "scaled bevel must stay flat shaded");
+        let normals = m.corner_normals();
+        for (fi, f) in m.f.iter().enumerate() {
+            let n = m.face_normal(fi).normalize_or_zero();
+            assert!(f.iter().enumerate().all(|(ci, _)| normals[fi][ci].dot(n) > 0.9999), "face {fi} has smoothed corner normals");
+        }
     }
 }

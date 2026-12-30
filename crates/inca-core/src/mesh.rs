@@ -963,11 +963,68 @@ pub fn op_bevel_params(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> 
     let mut clamped = *p;
     clamped.segments = clamped.segments.max(1);
     let p = &clamped;
-    if p.chamfer {
-        bevel_round(pm, edges, p)
+    let (mut out, inherit) = if p.chamfer {
+        (bevel_round(pm, edges, p), true)
+    } else if let Some(o) = bevel_sharp_all_edges(pm, edges, p) {
+        // The quad-grid path rebuilds every face, so no edge survives from the input.
+        (o, false)
     } else {
-        bevel_sharp(pm, edges, p)
+        (bevel_sharp(pm, edges, p), true)
+    };
+    finish_bevel_smoothing(pm, &mut out.mesh, p.smoothing_angle, inherit);
+    out
+}
+
+/// Assign explicit hard/soft flags to a bevel result like Maya's polyBevel3: edges that survive
+/// from the input (possibly trimmed to a shorter segment along an original edge) keep their
+/// input hardness; every new edge is hard when its faces meet at or beyond `smoothing_angle` in
+/// the space the bevel was built in. `out` is already compacted, so source vertices are matched
+/// by position (for world-space bevels both meshes are in world space here).
+fn finish_bevel_smoothing(src: &PolyMesh, out: &mut PolyMesh, smoothing_angle: f64, inherit: bool) {
+    let src_topo = src.topo();
+    let src_hard = src.hard_edges(&src_topo);
+    let mut src_at: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    for (i, p) in src.v.iter().enumerate() {
+        src_at.entry(point_key(*p)).or_insert(i as u32);
     }
+    let topo = out.topo();
+    let fnorm: Vec<DVec3> = (0..out.f.len()).map(|i| out.face_normal(i).normalize_or_zero()).collect();
+    let angle = smoothing_angle.clamp(0.0, 180.0);
+    let on_segment = |p: DVec3, p0: DVec3, p1: DVec3| -> bool {
+        let seg = p1 - p0;
+        let len2 = seg.length_squared();
+        if len2 < 1e-24 {
+            return false;
+        }
+        let t = (p - p0).dot(seg) / len2;
+        (-1e-6..=1.0 + 1e-6).contains(&t) && (p0 + seg * t).distance(p) <= 1e-6 * seg.length().max(1.0)
+    };
+    let mut map = BTreeMap::new();
+    for (ei, &(a, b)) in topo.edges.iter().enumerate() {
+        let mut inherited = None;
+        if inherit {
+            for (v, other) in [(a, b), (b, a)] {
+                let Some(&sk) = src_at.get(&point_key(out.v[v as usize])) else { continue };
+                for &se in &src_topo.vert_edges[sk as usize] {
+                    let (c, d) = src_topo.edges[se];
+                    let far = if c == sk { d } else { c };
+                    if on_segment(out.v[other as usize], src.v[sk as usize], src.v[far as usize]) {
+                        inherited = Some(src_hard[se]);
+                        break;
+                    }
+                }
+                if inherited.is_some() {
+                    break;
+                }
+            }
+        }
+        let is_hard = inherited.unwrap_or_else(|| match topo.edge_faces[ei].as_slice() {
+            [f, g] if f != g => fnorm[*f].dot(fnorm[*g]).clamp(-1.0, 1.0).acos().to_degrees() >= angle - 1e-9,
+            _ => true,
+        });
+        map.insert(ekey(a, b).to_string(), is_hard);
+    }
+    out.edge_hard = Some(map);
 }
 
 /// Rounded (Chamfer On) bevel: the original path with the arc/contour corner patch.
@@ -1123,9 +1180,6 @@ fn bevel_sharp_all_edges(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -
 }
 
 fn bevel_sharp(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> OpOut {
-    if let Some(out) = bevel_sharp_all_edges(pm, edges, p) {
-        return out;
-    }
     if let Some(mut out) = bevel_sharp_corner(pm, edges, p) {
         fill_bevel_uvs(pm, &mut out.mesh, &[], &[], &[], &[], true);
         out
