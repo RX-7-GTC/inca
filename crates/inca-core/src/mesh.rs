@@ -5058,23 +5058,88 @@ pub struct BridgeGuide {
     pub nt: DVec3,
 }
 
+/// Average of the selected edge midpoints (equals the loop centroid for a whole loop).
 fn selected_center(m: &PolyMesh, loops: &[u32], pos: &[usize]) -> DVec3 {
-    let mut set = HashSet::new();
     let n = loops.len();
+    if pos.is_empty() {
+        return loop_centroid(m, loops);
+    }
+    let mut acc = DVec3::ZERO;
     for &p in pos {
-        set.insert(loops[p]);
-        set.insert(loops[(p + 1) % n]);
+        acc += m.v[loops[p] as usize] + m.v[loops[(p + 1) % n] as usize];
     }
-    if set.is_empty() {
-        loop_centroid(m, loops)
+    acc / (2 * pos.len()) as f64
+}
+
+/// Average of each selected border edge's in-surface direction away from its adjacent face.
+/// Zero for a whole closed loop, where the caller falls back to the loop area normal.
+fn chain_outward_dir(m: &PolyMesh, loops: &[u32], pos: &[usize]) -> DVec3 {
+    let topo = m.topo();
+    let n = loops.len();
+    let mut acc = DVec3::ZERO;
+    for &p in pos {
+        let a = loops[p];
+        let b = loops[(p + 1) % n];
+        let Some(ei) = topo.edge(a, b) else { continue };
+        let Some(&fi) = topo.edge_faces[ei].first() else { continue };
+        let f = &m.f[fi];
+        if f.is_empty() {
+            continue;
+        }
+        let fc = f.iter().fold(DVec3::ZERO, |s, &v| s + m.v[v as usize]) / f.len() as f64;
+        let t = (m.v[b as usize] - m.v[a as usize]).normalize_or_zero();
+        let mut w = (m.v[a as usize] + m.v[b as usize]) * 0.5 - fc;
+        w -= t * w.dot(t);
+        acc += w.normalize_or_zero();
+    }
+    acc
+}
+
+/// Oriented control normal for one side of the implicit Blend path: whole loops use the loop area normal,
+/// partial chains leave the surface across their selected edges (Maya's implied-curve direction).
+fn bridge_side_normal(m: &PolyMesh, loops: &[u32], pos: &[usize], chord: DVec3, fallback: DVec3, target: bool) -> DVec3 {
+    let full = pos.len() == loops.len();
+    let d = if full { DVec3::ZERO } else { chain_outward_dir(m, loops, pos) };
+    let mut n = if d.length_squared() > 1e-18 { d } else { loop_area_vec(m, loops, loop_centroid(m, loops)) };
+    n = n.normalize_or_zero();
+    if n.length_squared() < 0.5 {
+        n = fallback.normalize_or_zero();
+    }
+    if n.length_squared() < 0.5 {
+        n = DVec3::X;
+    }
+    if !target || full {
+        if chord.length_squared() > 1e-12 {
+            if n.dot(chord) < 0.0 {
+                n = -n;
+            }
+        } else if n.dot(fallback) < 0.0 {
+            n = -n;
+        }
     } else {
-        set.iter().fold(DVec3::ZERO, |acc, &v| acc + m.v[v as usize]) / set.len() as f64
+        // Partial target: extend toward the source, keeping the outward direction on a tie.
+        let tol = 1e-9 * chord.length().max(1e-12);
+        if n.dot(-chord) < -tol {
+            n = -n;
+        }
+        n = -n;
     }
+    n
+}
+
+/// Centres and oriented control normals for edge-chained bridges (guide curve and partial bridges share this).
+fn bridge_edge_frames(m: &PolyMesh, a: &[u32], a_pos: &[usize], b: &[u32], b_pos: &[usize]) -> (DVec3, DVec3, DVec3, DVec3) {
+    let cs = selected_center(m, a, a_pos);
+    let ct = selected_center(m, b, b_pos);
+    let chord = ct - cs;
+    let ns = bridge_side_normal(m, a, a_pos, chord, DVec3::X, false);
+    let nt = bridge_side_normal(m, b, b_pos, chord, ns, true);
+    (cs, ct, ns, nt)
 }
 
 /// Centers and forward normals of the chosen source/target loops.
 pub fn bridge_guide(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u32)]>) -> Option<BridgeGuide> {
-    let (cs, ct, ns_raw, nt_raw) = if let Some(fs) = faces.filter(|f| f.len() == 2) {
+    if let Some(fs) = faces.filter(|f| f.len() == 2) {
         let center = |fi: usize| {
             let f = &pm.f[fi];
             if f.is_empty() {
@@ -5083,18 +5148,14 @@ pub fn bridge_guide(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32
                 f.iter().fold(DVec3::ZERO, |acc, &v| acc + pm.v[v as usize]) / f.len() as f64
             }
         };
-        (center(fs[0]), center(fs[1]), pm.face_normal(fs[0]), pm.face_normal(fs[1]))
-    } else {
-        let plan = bridge_edge_plan(pm, edges?).ok()?;
-        let cs = selected_center(pm, &plan.a, &plan.a_pos);
-        let ct = selected_center(pm, &plan.b, &plan.b_pos);
-        let ns = loop_area_vec(pm, &plan.a, loop_centroid(pm, &plan.a));
-        let nt = loop_area_vec(pm, &plan.b, loop_centroid(pm, &plan.b));
-        (cs, ct, ns, nt)
-    };
-    let chord = ct - cs;
-    let ns = loop_normal_from_vec(ns_raw, chord, DVec3::X);
-    let nt = loop_normal_from_vec(nt_raw, chord, ns);
+        let (cs, ct) = (center(fs[0]), center(fs[1]));
+        let chord = ct - cs;
+        let ns = loop_normal_from_vec(pm.face_normal(fs[0]), chord, DVec3::X);
+        let nt = loop_normal_from_vec(pm.face_normal(fs[1]), chord, ns);
+        return Some(BridgeGuide { cs, ct, ns, nt });
+    }
+    let plan = bridge_edge_plan(pm, edges?).ok()?;
+    let (cs, ct, ns, nt) = bridge_edge_frames(pm, &plan.a, &plan.a_pos, &plan.b, &plan.b_pos);
     Some(BridgeGuide { cs, ct, ns, nt })
 }
 
@@ -5284,10 +5345,9 @@ struct BridgeGeom {
 }
 
 impl BridgeGeom {
-    fn new(cs: DVec3, ct: DVec3, ns_raw: DVec3, nt_raw: DVec3, opts: &BridgeOpts) -> Self {
+    /// `ns` / `nt` are already oriented into the gap (see `bridge_edge_frames` / `loop_normal_from_vec`).
+    fn new(cs: DVec3, ct: DVec3, ns: DVec3, nt: DVec3, opts: &BridgeOpts) -> Self {
         let chord = ct - cs;
-        let ns = loop_normal_from_vec(ns_raw, chord, DVec3::X);
-        let nt = loop_normal_from_vec(nt_raw, chord, ns);
         let axis = if chord.length_squared() > 1e-12 { chord.normalize() } else { ns };
         let mut curve = (opts.curve_type == 2).then(|| opts.input_curve.clone()).flatten();
         let mut controls = None;
@@ -5498,8 +5558,9 @@ fn bridge_loop_faces(m: &mut PolyMesh, a: &[u32], b: &[u32], opts: &BridgeOpts) 
     let steps = opts.divisions as usize + 1;
     let cs = loop_centroid(m, a);
     let ct = loop_centroid(m, b);
-    let ns = loop_area_vec(m, a, cs);
-    let nt = loop_area_vec(m, b, ct);
+    let chord = ct - cs;
+    let ns = loop_normal_from_vec(loop_area_vec(m, a, cs), chord, DVec3::X);
+    let nt = loop_normal_from_vec(loop_area_vec(m, b, ct), chord, ns);
     let geom = BridgeGeom::new(cs, ct, ns, nt, opts);
     let mut rows: Vec<Vec<u32>> = vec![a.to_vec()];
     for d in 1..steps {
@@ -5565,10 +5626,7 @@ fn bridge_partial(m: &mut PolyMesh, plan: &BridgeEdgePlan, opts: &BridgeOpts) {
         return;
     }
     let old_edges: HashSet<u64> = m.topo().edges.iter().map(|&(x, y)| ekey(x, y)).collect();
-    let cs = selected_center(m, &plan.a, &plan.a_pos);
-    let ct = selected_center(m, &plan.b, &plan.b_pos);
-    let ns = loop_area_vec(m, &plan.a, loop_centroid(m, &plan.a));
-    let nt = loop_area_vec(m, &plan.b, loop_centroid(m, &plan.b));
+    let (cs, ct, ns, nt) = bridge_edge_frames(m, &plan.a, &plan.a_pos, &plan.b, &plan.b_pos);
     let mut b_pos = plan.b_pos.clone();
     let mlen = b_pos.len();
     if mlen > 1 {
@@ -6771,6 +6829,55 @@ mod tests {
             &[(0.54321, 0.366025, -1.366025), (0.54321, -1.366025, -0.366025), (0.54321, -0.366025, 1.366025), (0.54321, 1.366025, 0.366025)],
             &[(1.20216, 0.707107, -1.224745), (1.20216, -1.224745, -0.707107), (1.20216, -0.707107, 1.224745), (1.20216, 1.224745, 0.707107)],
         ]));
+    }
+
+    #[test]
+    fn bridge_partial_chain_follows_maya_implied_curve() {
+        // Maya 2020 probes (maya_bridge_chain_probe.py / maya_bridge_chain_probe2.py).
+        let ctrl_err = |p: &PolyMesh, es: &[(u32, u32)], want: [(f64, f64, f64); 6]| {
+            let g = bridge_guide(p, None, Some(es)).expect("bridge guide");
+            let c = bridge_controls(g.cs, g.ct, g.ns, g.nt);
+            for (got, w) in c.iter().zip(want) {
+                assert!(got.distance(DVec3::new(w.0, w.1, w.2)) < 1e-3, "control {got:?} vs {w:?}");
+            }
+        };
+        // Two horizontal quads with one facing border edge each: the curve leaves in-plane, not along the loop normal.
+        let horiz = PolyMesh::new(
+            vec![
+                DVec3::new(-3.0, 0.0, 1.0), DVec3::new(-1.0, 0.0, 1.0), DVec3::new(-1.0, 0.0, -1.0), DVec3::new(-3.0, 0.0, -1.0),
+                DVec3::new(1.0, 1.5, 1.0), DVec3::new(3.0, 1.5, 1.0), DVec3::new(3.0, 1.5, -1.0), DVec3::new(1.0, 1.5, -1.0),
+            ],
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
+        );
+        let es = [(1u32, 2u32), (7u32, 4u32)];
+        ctrl_err(&horiz, &es, [(-1.0, 0.0, 0.0), (-0.375, 0.0, 0.0), (0.25, 0.0, 0.0), (-0.25, 1.5, 0.0), (0.375, 1.5, 0.0), (1.0, 1.5, 0.0)]);
+        let r = op_bridge_opts(&horiz, None, Some(&es), &BridgeOpts { divisions: 4, curve_type: 1, ..Default::default() });
+        let got: Vec<(i64, i64, i64)> = {
+            let mut v: Vec<_> = r.v[8..].iter().map(|q| ((q.x * 1e4).round() as i64, (q.y * 1e4).round() as i64, (q.z * 1e4).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let want: [(f64, f64, f64); 8] = [
+            (-0.44016, 0.08688, 1.0), (-0.44016, 0.08688, -1.0), (-0.10712, 0.47616, 1.0), (-0.10712, 0.47616, -1.0),
+            (0.10712, 1.02384, 1.0), (0.10712, 1.02384, -1.0), (0.44016, 1.41312, 1.0), (0.44016, 1.41312, -1.0),
+        ];
+        let mut want_v: Vec<_> = want.iter().map(|&(x, y, z)| ((x * 1e4).round() as i64, (y * 1e4).round() as i64, (z * 1e4).round() as i64)).collect();
+        want_v.sort_unstable();
+        assert_eq!(got, want_v, "dv=4 Blend rows match Maya");
+        // Two-edge corner chains: the guide direction averages the selected edges' outward directions.
+        let corner = [(0u32, 1u32), (1, 2), (6, 7), (7, 4)];
+        ctrl_err(&horiz, &corner, [(-1.5, 0.0, 0.5), (-0.8813, 0.0, 1.1187), (-0.2626, 0.0, 1.7374), (0.2626, 1.5, -1.7374), (0.8813, 1.5, -1.1187), (1.5, 1.5, -0.5)]);
+
+        // Two vertical quads with horizontal border edges: source leaves downward, target upward (toward the other chain).
+        let vert = PolyMesh::new(
+            vec![
+                DVec3::new(-2.0, -1.0, 1.0), DVec3::new(-2.0, -1.0, -1.0), DVec3::new(-2.0, 1.0, -1.0), DVec3::new(-2.0, 1.0, 1.0),
+                DVec3::new(2.0, 0.5, 1.0), DVec3::new(2.0, 0.5, -1.0), DVec3::new(2.0, 2.5, -1.0), DVec3::new(2.0, 2.5, 1.0),
+            ],
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
+        );
+        let es = [(2u32, 3u32), (4u32, 5u32)];
+        ctrl_err(&vert, &es, [(-2.0, 1.0, 0.0), (-2.0, -0.0078, 0.0), (-2.0, -1.0156, 0.0), (2.0, 2.5156, 0.0), (2.0, 1.5078, 0.0), (2.0, 0.5, 0.0)]);
     }
 
     #[test]
