@@ -103,6 +103,8 @@ fn cb_attr_multiplier(attr: &str) -> f64 {
     let attr = inca_core::scene::alias(attr);
     if attr.starts_with("rotate") {
         -50.0
+    } else if attr == "twist" {
+        50.0
     } else if attr == "translateZ" {
         -1.0
     } else {
@@ -1858,7 +1860,9 @@ fn channel_row_impl(app: &mut IncaApp, ui: &mut egui::Ui, targets: &[NodeRef], a
                         // typed expressions: "2*3", or relative "+=2" "-=1" "*=2" "/=2" applied to each selected object's own value
                         let rel: std::cell::Cell<Option<(char, f64)>> = std::cell::Cell::new(None);
                         let x0 = x;
-                        let mut dv = egui::DragValue::new(&mut x).speed(if kind == ChanKind::Int { 0.1 } else { 0.02 }).max_decimals(3).custom_parser(|t| {
+                        // twist is an angle in degrees: the general float drag speed is unusably fine for it
+                        let speed = if kind == ChanKind::Int { 0.1 } else if inca_core::scene::alias(attr) == "twist" { 0.5 } else { 0.02 };
+                        let mut dv = egui::DragValue::new(&mut x).speed(speed).max_decimals(3).custom_parser(|t| {
                             let t = t.trim();
                             for op in ['+', '-', '*', '/'] {
                                 if let Some(rest) = t.strip_prefix(op).and_then(|r| r.strip_prefix('=')) {
@@ -8318,7 +8322,7 @@ fn ae_history_channel_row(app: &mut IncaApp, ui: &mut egui::Ui, id: &str, i: usi
     let resp = match c.kind {
         ChanKind::Float => {
             let mut x = cur.as_f64().unwrap_or(0.0);
-            let (lo, hi) = ae_soft_range(c.min, c.max, x);
+            let (lo, hi) = if c.key == "twist" { ae_twist_range(x) } else { ae_soft_range(c.min, c.max, x) };
             ui.add_enabled_ui(enabled, |ui| {
                 let resp = ae_slider(ui, egui::Slider::new(&mut x, lo..=hi).max_decimals(3).clamping(egui::SliderClamping::Never));
                 if enabled && resp.changed() {
@@ -8607,6 +8611,17 @@ fn ae_soft_range(min: Option<f64>, max: Option<f64>, x: f64) -> (f64, f64) {
     }
     if hi <= lo {
         hi = lo + 1.0;
+    }
+    (lo, hi)
+}
+
+/// Twist is an angle in degrees; a ±10 slider range makes the rail crawl, so give it Maya's ±180 turn.
+fn ae_twist_range(x: f64) -> (f64, f64) {
+    let (mut lo, mut hi) = (-180.0, 180.0);
+    if x > hi {
+        hi = x + 10.0;
+    } else if x < lo {
+        lo = x - 10.0;
     }
     (lo, hi)
 }

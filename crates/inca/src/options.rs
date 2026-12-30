@@ -116,7 +116,9 @@ pub fn dialog(app: &mut IncaApp, ctx: &egui::Context) {
                 let v = vals.get_mut(o.key).unwrap();
                 match o.kind {
                     Kind::Float => {
-                        ui.add(egui::DragValue::new(v).speed(0.01).max_decimals(4));
+                        // twist is an angle in degrees: drag it coarser than the other float options
+                        let speed = if o.key == "twist" { 0.5 } else { 0.01 };
+                        ui.add(egui::DragValue::new(v).speed(speed).max_decimals(4));
                     }
                     Kind::Int => {
                         let mut i = *v as i64;
