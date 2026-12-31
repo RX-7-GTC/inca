@@ -1872,6 +1872,22 @@ mod tests {
     }
 
     #[test]
+    fn bridge_action_joins_two_edges_of_one_border_or_shows_an_error() {
+        let mut h = app();
+        let app = h.state_mut();
+        app.s = Scene::new();
+        app.exec_mel("polyPlane -n p -sx 3 -sy 2 -w 3 -h 2; delete p.f[1]; select -r p.e[0] p.e[1];", false).unwrap();
+        let id = app.s.find("p").unwrap();
+        app.action("bridge");
+        assert_eq!(app.s.node(&id).unwrap().mesh().unwrap().mesh.f.len(), 5, "connected edges are not bridged");
+        assert!(app.last_result.starts_with("// Error: "), "the command line says why: {}", app.last_result);
+        app.exec_mel("select -r p.e[1] p.e[7];", false).unwrap();
+        app.action("bridge");
+        assert_eq!(app.s.node(&id).unwrap().mesh().unwrap().mesh.f.len(), 6, "the gap is bridged");
+        assert!(app.s.history_metas(&id).iter().any(|h| h.ty == "polyBridgeEdge"));
+    }
+
+    #[test]
     fn bridge_action_switches_to_show_manipulator() {
         let mut h = app();
         let app = h.state_mut();

@@ -2155,6 +2155,8 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
                     crate::mesh::validate_bridge_edges(&mesh.mesh, &e)?;
                     p.insert("edges".into(), crate::params::edges_value(&e));
                 } else {
+                    let mesh = s.node(&id).and_then(|n| n.mesh()).ok_or("Select a polygon mesh.")?;
+                    crate::mesh::validate_bridge_faces(&mesh.mesh, &faces)?;
                     p.insert("faces".into(), json!(faces));
                 }
                 p.insert("owner".into(), json!(id));
@@ -2200,7 +2202,7 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
                 out.push(last_history_name(s, &id));
             }
             if out.is_empty() {
-                return Err("Select edges.".into());
+                return Err("Select two sets of border edges or two faces to bridge.".into());
             }
             Ok(strs(out))
         }
@@ -3911,6 +3913,53 @@ mod issue92_tests {
         .unwrap();
         let id = s.find("mesh").unwrap();
         assert_eq!(counts(&s, &id), (11, 16, 6), "two partial chains with default divisions=1 (matches Maya)");
+    }
+
+    #[test]
+    fn poly_bridge_edge_joins_one_border_and_reports_what_it_cannot_bridge() {
+        // A 3x2 plane without its front middle face: both sides of the gap lie on one border.
+        let u = "polyPlane -n p -sx 3 -sy 2 -w 3 -h 2; delete p.f[1];";
+        for curve_type in 0..3 {
+            let mut s = Scene::new();
+            mel(&mut s, &format!("{u} select -r p.e[1] p.e[7]; polyBridgeEdge -dv 0 -ctp {curve_type};")).unwrap();
+            let id = s.find("p").unwrap();
+            assert_eq!(counts(&s, &id), (12, 17, 6), "curve type {curve_type}: the gap is closed by one quad");
+            assert!(s.nodes.values().filter_map(|n| match &n.shape { Shape::Curve(c) => Some(c), _ => None }).all(|c| c.cvs.iter().all(|v| v.is_finite())));
+        }
+
+        let mixed = "polyCube -n c; polyCone -n k -sx 4; move 5 0 0 k; polyUnite -n p c k;";
+        for (setup, pick, why) in [
+            (u, "p.e[0] p.e[1]", "connected edges"),
+            (u, "p.e[2] p.e[6]", "interior edges"),
+            (u, "p.f[0]", "one face"),
+            (u, "p.vtx[0:1]", "vertices"),
+            (u, "p", "no components"),
+            (mixed, "p.f[0] p.f[7]", "a quad and a triangle"),
+            (u, "p.f[2:3]", "faces that share an edge"),
+            ("polyPlane -n p -sx 1 -sy 1;", "p.e[0] p.e[3]", "opposite edges of one face"),
+        ] {
+            let mut s = Scene::new();
+            mel(&mut s, &format!("{setup} select -r {pick};")).unwrap();
+            let id = s.find("p").unwrap();
+            let before = counts(&s, &id);
+            let err = mel(&mut s, "polyBridgeEdge;").expect_err(why);
+            assert!(!err.is_empty(), "{why}");
+            assert_eq!(counts(&s, &id), before, "{why}: the mesh must not change");
+            assert!(s.history_metas(&id).iter().all(|h| h.ty != "polyBridgeEdge"), "{why}: no history node");
+        }
+    }
+
+    #[test]
+    fn poly_bridge_edge_partial_chains_wind_like_the_surrounding_faces() {
+        let mut s = Scene::new();
+        mel(&mut s, "polyPlane -n a -sx 1 -sy 1 -w 2 -h 2; polyPlane -n b -sx 1 -sy 1 -w 2 -h 2; move -r 4 0 0 b; polyUnite -n m a b; select -r m.e[1] m.e[7]; polyBridgeEdge -dv 1;").unwrap();
+        let id = s.find("m").unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for f in &s.node(&id).unwrap().mesh().unwrap().mesh.f {
+            for i in 0..f.len() {
+                assert!(seen.insert((f[i], f[(i + 1) % f.len()])), "neighbouring faces must run along their shared edge in opposite directions");
+            }
+        }
     }
 
     #[test]
