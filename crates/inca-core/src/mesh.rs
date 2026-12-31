@@ -963,16 +963,199 @@ pub fn op_bevel_params(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> 
     let mut clamped = *p;
     clamped.segments = clamped.segments.max(1);
     let p = &clamped;
-    let (mut out, inherit) = if p.chamfer {
-        (bevel_round(pm, edges, p), true)
-    } else if let Some(o) = bevel_sharp_all_edges(pm, edges, p) {
-        // The quad-grid path rebuilds every face, so no edge survives from the input.
-        (o, false)
-    } else {
-        (bevel_sharp(pm, edges, p), true)
+    let build = |width: &HashMap<u32, f64>| {
+        if p.chamfer {
+            (bevel_round(pm, edges, p, width), true)
+        } else if let Some(o) = bevel_sharp_all_edges(pm, edges, p) {
+            // The quad-grid path rebuilds every face, so no edge survives from the input.
+            (o, false)
+        } else {
+            (bevel_sharp(pm, edges, p, width), true)
+        }
     };
+    let (width, backed_off) = bevel_widths(pm, edges, p);
+    let (mut out, mut inherit) = build(&width);
+    // At the exact limit insets land on each other. Some shapes still close cleanly there (a
+    // cube face becomes a pyramid); the others stop just short of it.
+    if let Some(width) = backed_off {
+        if !bevel_is_sound(&out.mesh, pm) {
+            (out, inherit) = build(&width);
+        }
+    }
     finish_bevel_smoothing(pm, &mut out.mesh, p.smoothing_angle, inherit);
     out
+}
+
+/// Bevel width at each vertex of the bevelled edges, limited so that no face is turned inside
+/// out: along every face edge the points moving in from both ends must not pass each other, and
+/// no convex corner may turn the other way.
+/// The second map is given when a width is exactly at that limit, and stays just below it.
+fn bevel_widths(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> (HashMap<u32, f64>, Option<HashMap<u32, f64>>) {
+    let topo = pm.topo();
+    let bev: HashSet<(u32, u32)> = edges.iter().map(|&(a, b)| epair(a, b)).filter(|e| topo.edge(e.0, e.1).is_some_and(|i| topo.edge_faces[i].len() == 2)).collect();
+    // Maya's Fraction is relative to the maximum offset; all-edge selections can only move
+    // half the shortest edge before opposite insets meet.
+    let factor = p.fraction.clamp(0.001, 1.0) * if edges.len() == topo.edges.len() { 0.5 } else { 1.0 };
+    let mut width: HashMap<u32, f64> = HashMap::new();
+    for v in bev.iter().flat_map(|&(a, b)| [a, b]) {
+        width.entry(v).or_insert_with(|| {
+            // when Offset As Fraction is off, Maya uses the absolute `offset`
+            if !p.offset_as_fraction {
+                return p.offset.max(1e-9);
+            }
+            factor * topo.vert_edges[v as usize].iter().map(|&e| {
+                let (a, b) = topo.edges[e];
+                pm.v[a as usize].distance(pm.v[b as usize])
+            }).fold(f64::INFINITY, f64::min)
+        });
+    }
+    if !p.offset_as_fraction {
+        return (width, None);
+    }
+    let hard = if p.miter_along == BevelMiterAlong::HardEdge { pm.hard_edges(&topo) } else { vec![] };
+    // Narrowing one vertex leaves its neighbours in a different shape, so go on until all fit.
+    let narrowed = |mut width: HashMap<u32, f64>, limit: f64| -> HashMap<u32, f64> {
+        for _ in 0..16 {
+            let room = bevel_room(pm, &topo, &bev, &hard, p, &width);
+            let mut fits = true;
+            for (v, w) in width.iter_mut() {
+                if let Some(r) = room.get(v).filter(|&&r| r < limit) {
+                    // stop just short of the limit
+                    *w *= r * 0.99;
+                    fits = false;
+                }
+            }
+            if fits {
+                break;
+            }
+        }
+        width
+    };
+    let width = narrowed(width, 1.0 - 1e-6);
+    let at_limit = bevel_room(pm, &topo, &bev, &hard, p, &width).values().any(|&r| r <= 1.0 + 1e-6);
+    let backed_off = at_limit.then(|| narrowed(width.clone(), 1.0 + 1e-6));
+    (width, backed_off)
+}
+
+/// Direction, per unit of width, that the corner between bevelled edges v-p and v-x moves in.
+fn miter_direction(pm: &PolyMesh, topo: &Topo, hard: &[bool], along: BevelMiterAlong, p: u32, v: u32, x: u32) -> DVec3 {
+    let to = |n: u32| (pm.v[n as usize] - pm.v[v as usize]).normalize_or_zero();
+    let center = to(p) + to(x);
+    if !matches!(along, BevelMiterAlong::Edge | BevelMiterAlong::HardEdge) {
+        return center;
+    }
+    let others: Vec<DVec3> = topo.vert_edges[v as usize].iter().filter_map(|&e| {
+        let (a, b) = topo.edges[e];
+        let n = if a == v { b } else { a };
+        (n != p && n != x && (along == BevelMiterAlong::Edge || hard[e])).then(|| to(n))
+    }).collect();
+    if others.is_empty() { center } else { others.iter().copied().sum::<DVec3>() / others.len() as f64 }
+}
+
+/// How much of its width each vertex can keep before a face around it turns inside out: more
+/// than 1 when there is room left.
+fn bevel_room(pm: &PolyMesh, topo: &Topo, bev: &HashSet<(u32, u32)>, hard: &[bool], p: &BevelParams, width: &HashMap<u32, f64>) -> HashMap<u32, f64> {
+    let mut room: HashMap<u32, f64> = HashMap::new();
+    for (fi, f) in pm.f.iter().enumerate() {
+        let n = f.len();
+        if !f.iter().any(|v| width.contains_key(v)) {
+            continue;
+        }
+        // the face's inset points as (original vertex, its position, movement at full width)
+        let mut pts: Vec<(u32, DVec3, DVec3)> = Vec::with_capacity(n + 2);
+        for i in 0..n {
+            let (o, v, x) = (f[(i + n - 1) % n], f[i], f[(i + 1) % n]);
+            let pv = pm.v[v as usize];
+            let Some(&w) = width.get(&v) else {
+                pts.push((v, pv, DVec3::ZERO));
+                continue;
+            };
+            let to_prev = (pm.v[o as usize] - pv).normalize_or_zero() * w;
+            let to_next = (pm.v[x as usize] - pv).normalize_or_zero() * w;
+            match (bev.contains(&epair(o, v)), bev.contains(&epair(v, x))) {
+                (true, true) if p.mitering != BevelMitering::None => pts.push((v, pv, miter_direction(pm, topo, hard, p.miter_along, o, v, x) * w)),
+                (true, false) => pts.push((v, pv, to_next)),
+                (false, true) => pts.push((v, pv, to_prev)),
+                _ => pts.extend([(v, pv, to_prev), (v, pv, to_next)]),
+            }
+        }
+        let normal = pm.face_normal(fi).normalize_or_zero();
+        let m = pts.len();
+        let mut limit = |vs: [u32; 3], t: f64| {
+            for v in vs {
+                if width.contains_key(&v) {
+                    let r = room.entry(v).or_insert(f64::INFINITY);
+                    *r = r.min(t);
+                }
+            }
+        };
+        for i in 0..m {
+            let (p, q, r) = (pts[i], pts[(i + 1) % m], pts[(i + 2) % m]);
+            let (e, de) = (q.1 - p.1, q.2 - p.2);
+            let (g, dg) = (r.1 - q.1, r.2 - q.2);
+            // the two ends of an edge meet
+            let shrink = -de.dot(e);
+            if p.0 != q.0 && shrink > 0.0 {
+                limit([p.0, q.0, q.0], e.length_squared() / shrink);
+            }
+            // a convex corner straightens out: (e + t de) x (g + t dg) along the normal
+            let (c0, c1, c2) = (e.cross(g).dot(normal), (e.cross(dg) + de.cross(g)).dot(normal), de.cross(dg).dot(normal));
+            let tiny = 1e-9 * (e.length() + de.length()) * (g.length() + dg.length());
+            let t = if c0 > tiny {
+                let disc = c1 * c1 - 4.0 * c2 * c0;
+                // the smaller positive root, in the form that stays exact when c2 is near zero
+                (disc >= 0.0 && c1 < disc.sqrt()).then(|| 2.0 * c0 / (disc.sqrt() - c1))
+            } else {
+                // two points of one vertex start out together
+                (c0.abs() <= tiny && c1 > tiny && c2 < 0.0).then(|| -c1 / c2)
+            };
+            if let Some(t) = t.filter(|&t| t > 0.0) {
+                limit([p.0, q.0, r.0], t);
+            }
+        }
+    }
+    room
+}
+
+/// Unit normal and twice the area of a face.
+fn face_normal_area2(v: &[DVec3], f: &[u32]) -> (DVec3, f64) {
+    let p0 = v[f[0] as usize];
+    let n = (1..f.len().max(2) - 1).map(|i| (v[f[i] as usize] - p0).cross(v[f[i + 1] as usize] - p0)).sum::<DVec3>();
+    (n.normalize_or_zero(), n.length())
+}
+
+/// Two faces with these normals lie back to back over their common edge.
+fn is_folded(a: DVec3, b: DVec3) -> bool {
+    a.dot(b) <= -0.9
+}
+
+/// Faces without area, vertices in the same place as another one, and faces folded back over a
+/// neighbour.
+fn mesh_defects(m: &PolyMesh, size: f64) -> [usize; 3] {
+    let normals: Vec<(DVec3, f64)> = m.f.iter().map(|f| face_normal_area2(&m.v, f)).collect();
+    let flat = normals.iter().filter(|n| n.1 <= 1e-10 * size * size).count();
+    let mut places = HashSet::new();
+    let doubled = m.v.iter().filter(|&&p| {
+        let k = (p / (1e-8 * size)).round();
+        !places.insert((k.x as i64, k.y as i64, k.z as i64))
+    }).count();
+    let folded = m.topo().edge_faces.iter().filter(|fs| matches!(fs[..], [f, g] if f == g || is_folded(normals[f].0, normals[g].0))).count();
+    [flat, doubled, folded]
+}
+
+/// The bevel added no defect that the input `src` didn't have.
+fn bevel_is_sound(m: &PolyMesh, src: &PolyMesh) -> bool {
+    let (mut lo, mut hi) = (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY));
+    for p in &src.v {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    let size = (hi - lo).length();
+    if src.v.is_empty() || size <= 0.0 {
+        return true;
+    }
+    let found = mesh_defects(m, size);
+    found == [0; 3] || found.iter().zip(mesh_defects(src, size)).all(|(&a, b)| a <= b)
 }
 
 /// Assign explicit hard/soft flags to a bevel result like Maya's polyBevel3: edges that survive
@@ -1028,8 +1211,8 @@ fn finish_bevel_smoothing(src: &PolyMesh, out: &mut PolyMesh, smoothing_angle: f
 }
 
 /// Rounded (Chamfer On) bevel: the original path with the arc/contour corner patch.
-fn bevel_round(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> OpOut {
-    let (mut out, origins, bevel_faces, bevel_uv) = op_bevel_one(pm, edges, p);
+fn bevel_round(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams, width: &HashMap<u32, f64>) -> OpOut {
+    let (mut out, origins, bevel_faces, bevel_uv) = op_bevel_one(pm, edges, p, width);
     let mut strip_groups = Vec::new();
     let mut strip_group_uvs = Vec::new();
     let mut corner_faces = Vec::new();
@@ -1050,10 +1233,11 @@ fn bevel_round(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> OpOut {
             strip_group_uvs.push(bevel_uv.get(&bf).copied());
         }
     }
-    // Unspllit corner n-gons (Segments 1, or Chamfer Off) still need the corner fill.
-    if corner_faces.is_empty() {
+    // Unsplit corner n-gons still need the corner fill. Chamfer Off corners already have the
+    // UVs of the faces they lie on.
+    if corner_faces.is_empty() && p.chamfer {
         if let Some(sel) = &out.select_faces {
-            let bf: HashSet<usize> = bevel_faces.iter().copied().collect();
+            let bf: HashSet<usize> = strip_groups.iter().flatten().copied().collect();
             corner_faces = sel.iter().copied().filter(|fi| !bf.contains(fi)).collect();
         }
     }
@@ -1065,7 +1249,7 @@ fn bevel_round(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> OpOut {
         // corners. Until a real miter solve lands, fall back to Center instead of folding.
         if has_coincident_new(&out.mesh, pm.v.len(), 1e-9) {
             let fallback = BevelParams { miter_along: BevelMiterAlong::Center, ..*p };
-            return bevel_round(pm, edges, &fallback);
+            return bevel_round(pm, edges, &fallback, width);
         }
     }
     if p.merge_vertices && p.merge_vertex_tolerance > 0.0 {
@@ -1074,7 +1258,7 @@ fn bevel_round(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> OpOut {
         }
     }
     let all_edges = edges.len() == pm.topo().edges.len();
-    fill_bevel_uvs(pm, &mut out.mesh, &strip_groups, &strip_group_uvs, &corner_faces, &corner_meta, all_edges);
+    fill_bevel_uvs(pm, &mut out.mesh, &strip_groups, &strip_group_uvs, &corner_faces, &corner_meta, all_edges, !p.chamfer);
     out.mesh.compact();
     out
 }
@@ -1104,7 +1288,9 @@ fn bevel_sharp_all_edges(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -
     // Chamfer Off subdivides as (segments + 1) / 2; Segments 1 and 2 are both 3x3 grids.
     let k = ((p.segments.max(1) + 1) / 2).max(1);
     let mut out = PolyMesh { soft_angle: pm.soft_angle.min(p.smoothing_angle), ..Default::default() };
-    let mut vmap: HashMap<(i64, i64, i64), u32> = HashMap::new();
+    // Grid points on the input's vertices (v, v, 0) and edges (low, high, step from low), so
+    // the faces on both sides share them.
+    let mut shared: HashMap<(u32, u32, usize), u32> = HashMap::new();
     let mut selected = Vec::new();
     for fi in 0..pm.f.len() {
         let f = &pm.f[fi];
@@ -1116,39 +1302,51 @@ fn bevel_sharp_all_edges(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -
         );
         let fuv = pm.face_uv(fi).filter(|u| u.len() == 4)?;
         let (uv00, uv10, uv11, uv01) = (fuv[0], fuv[1], fuv[2], fuv[3]);
-        let len_u = ((p10 - p00).length() + (p11 - p01).length()) * 0.5;
-        let len_v = ((p01 - p00).length() + (p11 - p10).length()) * 0.5;
-        if len_u <= 1e-12 || len_v <= 1e-12 {
-            return None;
-        }
-        let wu = (w / len_u).clamp(0.0, 0.499);
-        let wv = (w / len_v).clamp(0.0, 0.499);
-        let mut us = Vec::with_capacity(2 * k + 2);
-        let mut vs = Vec::with_capacity(2 * k + 2);
-        for i in 0..=2 * k + 1 {
-            if i <= k {
-                us.push(wu * i as f64 / k as f64);
-            } else {
-                us.push(1.0 - wu + wu * (i - k - 1) as f64 / k as f64);
+        // Each side is cut `w` from its ends along its own length, so faces of different shapes
+        // agree on the edge between them.
+        let last = 2 * k + 1;
+        let cuts = |a: DVec3, b: DVec3| -> Option<Vec<f64>> {
+            let len = a.distance(b);
+            if len <= 1e-12 {
+                return None;
             }
-            if i <= k {
-                vs.push(wv * i as f64 / k as f64);
-            } else {
-                vs.push(1.0 - wv + wv * (i - k - 1) as f64 / k as f64);
-            }
-        }
-        let bil = |u: f64, v: f64| p00 * ((1.0 - u) * (1.0 - v)) + p10 * (u * (1.0 - v)) + p11 * (u * v) + p01 * ((1.0 - u) * v);
-        let bil_uv = |u: f64, v: f64| uv00 * ((1.0 - u) * (1.0 - v)) + uv10 * (u * (1.0 - v)) + uv11 * (u * v) + uv01 * ((1.0 - u) * v);
-        let mut grid = vec![vec![0u32; 2 * k + 2]; 2 * k + 2];
-        for i in 0..=2 * k + 1 {
-            for j in 0..=2 * k + 1 {
-                let q = bil(us[i], vs[j]);
-                let key = point_key(q);
-                let id = *vmap.entry(key).or_insert_with(|| {
+            let t = (w / len).clamp(0.0, 0.499);
+            Some((0..=last).map(|i| if i <= k { t * i as f64 / k as f64 } else { 1.0 - t + t * (i - k - 1) as f64 / k as f64 }).collect())
+        };
+        let (u0, u1, v0, v1) = (cuts(p00, p10)?, cuts(p01, p11)?, cuts(p00, p01)?, cuts(p10, p11)?);
+        // where the line between the cuts on two opposite sides crosses the other pair's
+        let cell = |i: usize, j: usize| -> (f64, f64) {
+            let (du, dv) = (u1[i] - u0[i], v1[j] - v0[j]);
+            let u = (u0[i] + du * v0[j]) / (1.0 - du * dv);
+            (u, v0[j] + dv * u)
+        };
+        let bil = |(u, v): (f64, f64)| p00 * ((1.0 - u) * (1.0 - v)) + p10 * (u * (1.0 - v)) + p11 * (u * v) + p01 * ((1.0 - u) * v);
+        let bil_uv = |(u, v): (f64, f64)| uv00 * ((1.0 - u) * (1.0 - v)) + uv10 * (u * (1.0 - v)) + uv11 * (u * v) + uv01 * ((1.0 - u) * v);
+        let on_edge = |a: u32, b: u32, i: usize| match i {
+            0 => (a, a, 0),
+            i if i == last => (b, b, 0),
+            i if a < b => (a, b, i),
+            i => (b, a, last - i),
+        };
+        let mut grid = vec![vec![0u32; last + 1]; last + 1];
+        for i in 0..=last {
+            for j in 0..=last {
+                let q = bil(cell(i, j));
+                let key = match (i, j) {
+                    (i, 0) => Some(on_edge(f[0], f[1], i)),
+                    (i, j) if j == last => Some(on_edge(f[3], f[2], i)),
+                    (0, j) => Some(on_edge(f[0], f[3], j)),
+                    (i, j) if i == last => Some(on_edge(f[1], f[2], j)),
+                    _ => None,
+                };
+                let mut push = || {
                     out.v.push(q);
                     (out.v.len() - 1) as u32
-                });
-                grid[i][j] = id;
+                };
+                grid[i][j] = match key {
+                    Some(key) => *shared.entry(key).or_insert_with(push),
+                    None => push(),
+                };
             }
         }
         let want = pm.face_normal(fi);
@@ -1159,10 +1357,10 @@ fn bevel_sharp_all_edges(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -
             for j in 0..2 * k + 1 {
                 let mut verts = vec![grid[i][j], grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1]];
                 let mut uvs = vec![
-                    bil_uv(us[i], vs[j]),
-                    bil_uv(us[i + 1], vs[j]),
-                    bil_uv(us[i + 1], vs[j + 1]),
-                    bil_uv(us[i], vs[j + 1]),
+                    bil_uv(cell(i, j)),
+                    bil_uv(cell(i + 1, j)),
+                    bil_uv(cell(i + 1, j + 1)),
+                    bil_uv(cell(i, j + 1)),
                 ];
                 if flip {
                     verts.reverse();
@@ -1179,13 +1377,13 @@ fn bevel_sharp_all_edges(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -
     Some(OpOut { mesh: out, select_faces: Some(selected), ..Default::default() })
 }
 
-fn bevel_sharp(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> OpOut {
+fn bevel_sharp(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams, width: &HashMap<u32, f64>) -> OpOut {
     if let Some(mut out) = bevel_sharp_corner(pm, edges, p) {
-        fill_bevel_uvs(pm, &mut out.mesh, &[], &[], &[], &[], true);
+        fill_bevel_uvs(pm, &mut out.mesh, &[], &[], &[], &[], true, true);
         out
     } else {
-        // Fallback for selections the sharp face-grid path does not cover yet.
-        bevel_round(pm, edges, p)
+        // Selections the sharp face-grid path does not cover.
+        bevel_round(pm, edges, p, width)
     }
 }
 
@@ -1394,7 +1592,8 @@ fn bevel_sharp_corner(pm: &PolyMesh, edges: &[(u32, u32)], p: &BevelParams) -> O
                     if let (Some(src), Some(dst)) = (fuv, nuv.as_mut()) {
                         let ua = src[i];
                         let ub = src[(i + 1) % f.len()];
-                        dst.push(ua + (ub - ua) * t);
+                        // `t` runs from the lower vertex
+                        dst.push(ua + (ub - ua) * if forward { t } else { 1.0 - t });
                     }
                 }
             }
@@ -1848,6 +2047,7 @@ fn fill_bevel_uvs(
     corner_faces: &[usize],
     corner_meta: &[(u32, DVec3)],
     all_edges: bool,
+    sharp: bool,
 ) {
     if pm.uv.is_none() {
         return;
@@ -1916,8 +2116,8 @@ fn fill_bevel_uvs(
             continue;
         }
         let (b0, a0, a1, b1) = (first[0], first[1], last[2], last[3]);
-        let (f1, f2, quad, seam) = match strip_group_uvs.get(gi).copied().flatten() {
-            Some((a, b, q, s)) => (a, b, Some(q), s),
+        let (f1, f2, quad, seam, edge) = match strip_group_uvs.get(gi).copied().flatten() {
+            Some((a, b, q, s, e)) => (a, b, Some(q), s, Some(e)),
             None => {
                 let (Some(a), Some(b)) = (across(group[0], b0, a0), across(*group.last().unwrap(), a1, b1)) else {
                     continue;
@@ -1931,7 +2131,7 @@ fn fill_bevel_uvs(
                         Some((a1 - a2).length() > 1e-5 || (b1 - b2).length() > 1e-5)
                     })
                     .unwrap_or(false);
-                (a, b, None, seam)
+                (a, b, None, seam, None)
             }
         };
         let Some((ub0, ua0, ua1, ub1)) = (|| {
@@ -2014,7 +2214,9 @@ fn fill_bevel_uvs(
         let ta = profile_t(&a_ids);
         let tb = profile_t(&b_ids);
         let split = (seg + 1) / 2;
-        if !seam {
+        // Chamfer Off strips fold at the original edge, so they always take the per-chart rows
+        // below, which run through that edge's own UVs.
+        if !seam && !sharp {
             // Same UV island: one continuous strip between the two exact cut lines. The rows
             // stay straight instead of kinking between two face projections.
             let lerp = |p: DVec2, q: DVec2, t: f64| p + (q - p) * t;
@@ -2039,7 +2241,7 @@ fn fill_bevel_uvs(
         }
         // Existing UV seam: each half stays in its own chart. Cut-line row -> original
         // edge row, with rows following the 3D profile length.
-        let Some((oa, ob)) = orig_edge(f1, f2) else { continue };
+        let Some((oa, ob)) = edge.or_else(|| orig_edge(f1, f2)) else { continue };
         let a_pos = mesh.v[a0 as usize];
         let b_pos = mesh.v[b0 as usize];
         let da = pm.v[oa as usize].distance_squared(a_pos) + pm.v[ob as usize].distance_squared(b_pos);
@@ -2774,9 +2976,11 @@ pub fn op_bevel(pm: &PolyMesh, edges: &[(u32, u32)], fraction: f64) -> OpOut {
     op_bevel_params(pm, edges, &BevelParams { fraction, ..Default::default() })
 }
 
-type BevelFaceUv = (usize, usize, [DVec2; 4], bool);
+/// The two original faces of a strip, its cut-line UVs, whether it crosses a UV seam, and the
+/// bevelled edge.
+type BevelFaceUv = (usize, usize, [DVec2; 4], bool, (u32, u32));
 
-fn op_bevel_one(pm: &PolyMesh, edges: &[(u32, u32)], params: &BevelParams) -> (OpOut, HashMap<(u32, u32), DVec3>, Vec<usize>, HashMap<usize, BevelFaceUv>) {
+fn op_bevel_one(pm: &PolyMesh, edges: &[(u32, u32)], params: &BevelParams, width: &HashMap<u32, f64>) -> (OpOut, HashMap<(u32, u32), (DVec3, u32)>, Vec<usize>, HashMap<usize, BevelFaceUv>) {
     let topo = pm.topo();
     // UV of each modified face at each of its corners, keyed by (face, vertex). The bevel
     // strip needs these per-face values at a miter, where Maya keeps separate UVs.
@@ -2785,23 +2989,8 @@ fn op_bevel_one(pm: &PolyMesh, edges: &[(u32, u32)], params: &BevelParams) -> (O
     if bev.is_empty() {
         return (pm.clone().into(), HashMap::new(), vec![], HashMap::new());
     }
-    let fraction = params.fraction.clamp(0.001, 1.0);
     let touched: HashSet<u32> = bev.iter().flat_map(|&(a, b)| [a, b]).collect();
-    // Bevel width per vertex. Offset As Fraction uses the shortest edge at each end; when off,
-    // Maya uses the absolute `offset`.
-    let all_edges = edges.len() == topo.edges.len();
-    let width = |v: u32| -> f64 {
-        if !params.offset_as_fraction {
-            return params.offset.max(1e-9);
-        }
-        let m = topo.vert_edges[v as usize].iter().map(|&e| {
-            let (a, b) = topo.edges[e];
-            pm.v[a as usize].distance(pm.v[b as usize])
-        }).fold(f64::INFINITY, f64::min);
-        // Maya's Fraction is relative to the maximum offset; all-edge selections can
-        // only move half the shortest edge before opposite insets meet.
-        fraction * if all_edges { 0.5 } else { 1.0 } * m
-    };
+    let width = |v: u32| width[&v];
     // Maya's polyBevel smoothing angle: bevels read as facets
     let mut out = PolyMesh { v: pm.v.clone(), soft_angle: pm.soft_angle.min(params.smoothing_angle), ..Default::default() };
     // points on non-bevelled edges, shared by the faces on both sides
@@ -2813,14 +3002,25 @@ fn op_bevel_one(pm: &PolyMesh, edges: &[(u32, u32)], params: &BevelParams) -> (O
             (out.v.len() - 1) as u32
         })
     };
-    let mut new_verts: HashSet<u32> = HashSet::new();
+    // new points, with the original vertex each one was cut from
+    let mut new_verts: HashMap<u32, u32> = HashMap::new();
     // Corner point next to a bevelled edge: (face, vertex, other vertex of the bevel edge).
     let mut corner: HashMap<(usize, u32, u32), u32> = HashMap::new();
-    // Original vertex position for each bevel-face short edge, used by the profile subdivision.
-    let mut origins: HashMap<(u32, u32), DVec3> = HashMap::new();
+    // For each bevel-face short edge, the point its profile rounds off and the original vertex
+    // it belongs to; used by the profile subdivision.
+    let mut origins: HashMap<(u32, u32), (DVec3, u32)> = HashMap::new();
     let is_bev = |a: u32, b: u32| bev.contains(&epair(a, b));
+    // a face along the plain edge v-x has a bevelled edge next to it at v
+    let strip_ends_on = |x: u32, v: u32| {
+        topo.edge(x, v).is_some_and(|e| topo.edge_faces[e].iter().any(|&f| {
+            let f = &pm.f[f];
+            let n = f.len();
+            let i = f.iter().position(|&y| y == v).unwrap();
+            let (p, q) = (f[(i + n - 1) % n], f[(i + 1) % n]);
+            is_bev(v, if p == x { q } else { p })
+        }))
+    };
     let hard = pm.hard_edges(&topo);
-    let is_hard = |a: u32, b: u32| topo.edge(a, b).is_some_and(|e| hard[e]);
     for (fi, f) in pm.f.iter().enumerate() {
         let n = f.len();
         let mut nf = vec![];
@@ -2870,8 +3070,8 @@ fn op_bevel_one(pm: &PolyMesh, edges: &[(u32, u32)], params: &BevelParams) -> (O
                         let b = (out.v.len() - 1) as u32;
                         corner.insert((fi, v, p), a);
                         corner.insert((fi, v, x), b);
-                        new_verts.insert(a);
-                        new_verts.insert(b);
+                        new_verts.insert(a, v);
+                        new_verts.insert(b, v);
                         nf.push(a);
                         nf.push(b);
                         nuv.push(uv_prev);
@@ -2879,34 +3079,14 @@ fn op_bevel_one(pm: &PolyMesh, edges: &[(u32, u32)], params: &BevelParams) -> (O
                     } else {
                         // shortcut: Patch/Radial share the Uniform corner; upgrade when corner
                         // patches are needed.
-                        let center = (pm.v[p as usize] - pm.v[v as usize]).normalize_or_zero() + (pm.v[x as usize] - pm.v[v as usize]).normalize_or_zero();
-                        let d = match params.miter_along {
-                            BevelMiterAlong::Edge | BevelMiterAlong::HardEdge => {
-                                let mut sum = DVec3::ZERO;
-                                let mut count = 0;
-                                for &e in &topo.vert_edges[v as usize] {
-                                    let (a, b) = topo.edges[e];
-                                    let n = if a == v { b } else { a };
-                                    if n == p || n == x {
-                                        continue;
-                                    }
-                                    if params.miter_along == BevelMiterAlong::HardEdge && !is_hard(v, n) {
-                                        continue;
-                                    }
-                                    sum += (pm.v[n as usize] - pm.v[v as usize]).normalize_or_zero();
-                                    count += 1;
-                                }
-                                if count == 0 { center } else { sum / count as f64 }
-                            }
-                            _ => center,
-                        };
+                        let d = miter_direction(pm, &topo, &hard, params.miter_along, p, v, x);
                         // Edge/HardEdge can land exactly on a point already created on the
                         // non-bevelled edge; weld_new_vertices merges the duplicate afterwards.
                         out.v.push(pm.v[v as usize] + d * width(v));
                         let id = (out.v.len() - 1) as u32;
                         corner.insert((fi, v, p), id);
                         corner.insert((fi, v, x), id);
-                        new_verts.insert(id);
+                        new_verts.insert(id, v);
                         nf.push(id);
                         nuv.push(uv_miter);
                     }
@@ -2914,24 +3094,38 @@ fn op_bevel_one(pm: &PolyMesh, edges: &[(u32, u32)], params: &BevelParams) -> (O
                 (true, false) => {
                     let id = edge_pt(&mut out, v, x);
                     corner.insert((fi, v, p), id);
-                    new_verts.insert(id);
+                    new_verts.insert(id, v);
                     nf.push(id);
                     nuv.push(uv_next);
                 }
                 (false, true) => {
                     let id = edge_pt(&mut out, v, p);
                     corner.insert((fi, v, x), id);
-                    new_verts.insert(id);
+                    new_verts.insert(id, v);
                     nf.push(id);
                     nuv.push(uv_prev);
+                }
+                (false, false) if !params.chamfer => {
+                    // The face keeps its corner; it only takes the points where strips on the
+                    // other side of its two edges end.
+                    if strip_ends_on(p, v) {
+                        nf.push(edge_pt(&mut out, v, p));
+                        nuv.push(uv_prev);
+                    }
+                    nf.push(v);
+                    nuv.push(uvc);
+                    if strip_ends_on(x, v) {
+                        nf.push(edge_pt(&mut out, v, x));
+                        nuv.push(uv_next);
+                    }
                 }
                 (false, false) => {
                     let a = edge_pt(&mut out, v, p);
                     let b = edge_pt(&mut out, v, x);
                     corner.insert((fi, v, p), a);
                     corner.insert((fi, v, x), b);
-                    new_verts.insert(a);
-                    new_verts.insert(b);
+                    new_verts.insert(a, v);
+                    new_verts.insert(b, v);
                     nf.push(a);
                     nf.push(b);
                     nuv.push(uv_prev);
@@ -2953,7 +3147,10 @@ fn op_bevel_one(pm: &PolyMesh, edges: &[(u32, u32)], params: &BevelParams) -> (O
     let mut sel = vec![];
     let mut bevel_faces = vec![];
     let mut bevel_uv: HashMap<usize, BevelFaceUv> = HashMap::new();
-    for &(a, b) in &bev {
+    // sorted, so the result doesn't depend on HashSet order
+    let mut bev_sorted: Vec<(u32, u32)> = bev.iter().copied().collect();
+    bev_sorted.sort_unstable();
+    for &(a, b) in &bev_sorted {
         let e = topo.edge(a, b).unwrap();
         let (f1, f2) = (topo.edge_faces[e][0], topo.edge_faces[e][1]);
         // orient so f1 runs a -> b
@@ -2975,8 +3172,8 @@ fn op_bevel_one(pm: &PolyMesh, edges: &[(u32, u32)], params: &BevelParams) -> (O
             let ab = pm.v[other as usize] - pm.v[end_v as usize];
             pm.v[end_v as usize] + ab * ((mid - pm.v[end_v as usize]).dot(ab) / ab.length_squared())
         };
-        origins.insert(epair(c1a, c2a), end(c1a, c2a, a, b));
-        origins.insert(epair(c1b, c2b), end(c1b, c2b, b, a));
+        origins.insert(epair(c1a, c2a), (end(c1a, c2a, a, b), a));
+        origins.insert(epair(c1b, c2b), (end(c1b, c2b, b, a), b));
         let quv = [
             face_uv_at.get(&(f1, c1b)).copied(),
             face_uv_at.get(&(f1, c1a)).copied(),
@@ -2996,14 +3193,16 @@ fn op_bevel_one(pm: &PolyMesh, edges: &[(u32, u32)], params: &BevelParams) -> (O
                 }
                 _ => true,
             };
-            bevel_uv.insert(bf, (f1, f2, [quv[0].unwrap(), quv[1].unwrap(), quv[2].unwrap(), quv[3].unwrap()], seam));
+            bevel_uv.insert(bf, (f1, f2, [quv[0].unwrap(), quv[1].unwrap(), quv[2].unwrap(), quv[3].unwrap()], seam, (a, b)));
         }
         sel.push(bf);
         bevel_faces.push(bf);
     }
     // fill the holes left at vertices where several bevelled edges meet
     for l in out.boundary_loops() {
-        if l.iter().all(|v| new_verts.contains(v)) {
+        // a loop around several original vertices is a hole of the input
+        let corner = new_verts.get(&l[0]);
+        if corner.is_some() && l.iter().all(|v| new_verts.get(v) == corner) {
             sel.push(out.add_face(l, None, None));
         }
     }
@@ -3180,7 +3379,7 @@ fn subdivide_bevel(
     bevel_faces: &[usize],
     bevel_uv: &HashMap<usize, BevelFaceUv>,
     selected: &[usize],
-    origins: &HashMap<(u32, u32), DVec3>,
+    origins: &HashMap<(u32, u32), (DVec3, u32)>,
     p: &BevelParams,
     strip_groups: &mut Vec<Vec<usize>>,
     strip_group_uvs: &mut Vec<Option<BevelFaceUv>>,
@@ -3190,6 +3389,10 @@ fn subdivide_bevel(
     let bevel_set: HashSet<usize> = bevel_faces.iter().copied().collect();
     let selected_set: HashSet<usize> = selected.iter().copied().collect();
     let mut chains: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    // Chamfer Off: points on the way from a strip corner to the original vertex, shared by the
+    // strips on both sides, and the vertex at each original one that the strips fold at.
+    let mut legs: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let mut folds: HashMap<u32, u32> = HashMap::new();
     for &fi in bevel_faces {
         let f = mesh.f.get(fi)?;
         if f.len() != 4 {
@@ -3202,19 +3405,70 @@ fn subdivide_bevel(
             if chains.contains_key(&key) {
                 continue;
             }
-            let orig = *origins.get(&key)?;
-            chains.insert(key, bevel_profile(&mut mesh.v, key.0, key.1, orig, p.segments, p));
+            let (orig, corner_v) = *origins.get(&key)?;
+            let chain = if p.chamfer {
+                bevel_profile(&mut mesh.v, key.0, key.1, orig, p.segments, p)
+            } else {
+                // Follow the two original faces through the corner. Maya rounds the requested
+                // count up to an even number of segments, split evenly over both legs.
+                let k = p.segments.div_ceil(2).max(1);
+                let mut leg = |v: &mut Vec<DVec3>, from: u32| -> Vec<u32> {
+                    legs.entry((corner_v, from)).or_insert_with(|| {
+                        let start = v[from as usize];
+                        (1..k).map(|j| {
+                            v.push(start.lerp(orig, j as f64 / k as f64));
+                            (v.len() - 1) as u32
+                        }).collect()
+                    }).clone()
+                };
+                let mut c = vec![key.0];
+                c.extend(leg(&mut mesh.v, key.0));
+                c.push(*folds.entry(corner_v).or_insert_with(|| {
+                    mesh.v.push(orig);
+                    (mesh.v.len() - 1) as u32
+                }));
+                c.extend(leg(&mut mesh.v, key.1).into_iter().rev());
+                c.push(key.1);
+                c
+            };
+            chains.insert(key, chain);
         }
     }
     if chains.is_empty() {
         return None;
     }
+    // the faces that kept their corner run along the legs too
+    for f in &mut mesh.f {
+        for v in f.iter_mut() {
+            if let Some(&c) = folds.get(v) {
+                *v = c;
+            }
+        }
+    }
+    for ((corner_v, from), leg) in legs {
+        let mut c = vec![from];
+        c.extend(leg);
+        c.push(folds[&corner_v]);
+        if c[0] > c[c.len() - 1] {
+            c.reverse();
+        }
+        chains.insert(epair(from, folds[&corner_v]), c);
+    }
+    let folds: HashSet<u32> = folds.into_values().collect();
+    // the original face on each directed edge, for the Chamfer Off corners that lie on them
+    let on_face: HashMap<(u32, u32), usize> = if p.chamfer {
+        HashMap::new()
+    } else {
+        (0..pm.f.len()).flat_map(|fi| { let f = &mesh.f[fi]; (0..f.len()).map(move |i| ((f[i], f[(i + 1) % f.len()]), fi)) }).collect()
+    };
     let junctions: HashSet<u32> = chains.values().flat_map(|c| [c[0], *c.last().unwrap()]).collect();
     let mut extra: Vec<DVec3> = Vec::new();
     let mut new_f: Vec<Vec<u32>> = Vec::with_capacity(mesh.f.len());
     let mut new_uv: Option<Vec<Option<Vec<DVec2>>>> = mesh.uv.as_ref().map(|_| Vec::with_capacity(mesh.f.len()));
     let mut new_fm: Option<Vec<Option<String>>> = mesh.fm.as_ref().map(|_| Vec::with_capacity(mesh.f.len()));
     let mut new_sel = Vec::new();
+    // corner patches: faces in `new_f`, and the n-gon each one fills
+    let mut patches: Vec<(std::ops::Range<usize>, Vec<u32>)> = Vec::new();
     for (fi, f) in mesh.f.iter().enumerate() {
         if bevel_set.contains(&fi) {
             let (b0, a0, a1, b1) = (f[0], f[1], f[2], f[3]);
@@ -3263,7 +3517,9 @@ fn subdivide_bevel(
                     let a = src.get(i).copied().unwrap_or_default();
                     let b = src.get((i + 1) % n).copied().unwrap_or_default();
                     let center = chain.iter().fold(DVec3::ZERO, |acc, &id| acc + mesh.v[id as usize]) / chain.len() as f64;
-                    let corner = pm.f.get(fi).and_then(|pf| {
+                    // a leg runs straight to the corner the face still has
+                    let leg = folds.contains(&u) || folds.contains(&v);
+                    let corner = pm.f.get(fi).filter(|_| !leg).and_then(|pf| {
                         let uvs = pm.face_uv(fi)?;
                         let (j, v) = pf.iter().enumerate().min_by(|(_, &x), (_, &y)| {
                             mesh.v[x as usize].distance_squared(center).total_cmp(&mesh.v[y as usize].distance_squared(center))
@@ -3301,6 +3557,20 @@ fn subdivide_bevel(
                 }
             }
             let is_corner = selected_set.contains(&fi);
+            if is_corner && !p.chamfer {
+                for (rim, face) in fan_sharp_corner(&mesh.v, &nf, &folds) {
+                    let owner = on_face.get(&(rim.1, rim.0)).copied();
+                    new_sel.push(new_f.len());
+                    if let Some(uv) = &mut new_uv {
+                        uv.push(owner.and_then(|o| face.iter().map(|&v| face_project_uv(pm, o, mesh.v[v as usize])).collect()));
+                    }
+                    if let Some(fm_out) = &mut new_fm {
+                        fm_out.push(owner.and_then(|o| pm.face_mat(o).cloned()));
+                    }
+                    new_f.push(face);
+                }
+                continue;
+            }
             let fm = mesh.fm.as_ref().and_then(|m| m.get(fi)).cloned().flatten();
             let before = new_f.len();
             if p.chamfer
@@ -3311,6 +3581,7 @@ fn subdivide_bevel(
             {
                 // The corner n-gon became Maya's quad ring patch.
                 corner_faces.extend(before..new_f.len());
+                patches.push((before..new_f.len(), nf));
             } else {
                 let idx = new_f.len();
                 new_f.push(nf);
@@ -3330,7 +3601,145 @@ fn subdivide_bevel(
     mesh.f = new_f;
     mesh.uv = new_uv;
     mesh.fm = new_fm;
+    undo_folded_patches(mesh, patches, &mut new_sel, strip_groups, corner_faces, corner_meta);
     Some(new_sel)
+}
+
+/// The quad ring patch is laid out for a corner of three square edges. On a sharper corner, or
+/// one where more edges meet, it can collapse or fold back over itself or the strips around it:
+/// such a corner keeps its single n-gon.
+fn undo_folded_patches(
+    mesh: &mut PolyMesh,
+    patches: Vec<(std::ops::Range<usize>, Vec<u32>)>,
+    sel: &mut Vec<usize>,
+    strip_groups: &mut [Vec<usize>],
+    corner_faces: &mut Vec<usize>,
+    corner_meta: &mut Vec<(u32, DVec3)>,
+) {
+    if patches.is_empty() {
+        return;
+    }
+    let normals: Vec<DVec3> = mesh.f.iter().map(|f| face_normal_area2(&mesh.v, f).0).collect();
+    let mut patch_of = vec![usize::MAX; mesh.f.len()];
+    for (i, (range, _)) in patches.iter().enumerate() {
+        patch_of[range.clone()].fill(i);
+    }
+    let mut folded: HashSet<usize> = HashSet::new();
+    for fs in &mesh.topo().edge_faces {
+        if let [f, g] = fs[..] {
+            let inside = patch_of[f] != usize::MAX && patch_of[f] == patch_of[g];
+            if is_folded(normals[f], normals[g]) || (inside && normals[f].dot(normals[g]) < 0.0) {
+                folded.extend([f, g]);
+            }
+        }
+    }
+    for (range, ngon) in &patches {
+        let size = ngon.iter().map(|&v| mesh.v[v as usize].distance(mesh.v[ngon[0] as usize])).fold(0.0, f64::max);
+        let ids: HashSet<u32> = range.clone().flat_map(|f| mesh.f[f].iter().copied()).collect();
+        let places: HashSet<(i64, i64, i64)> = ids.iter().map(|&v| {
+            let k = ((mesh.v[v as usize] - mesh.v[ngon[0] as usize]) / (1e-7 * size).max(1e-300)).round();
+            (k.x as i64, k.y as i64, k.z as i64)
+        }).collect();
+        if places.len() < ids.len() || range.clone().any(|f| face_normal_area2(&mesh.v, &mesh.f[f]).1 <= 1e-9 * size * size) {
+            folded.insert(range.start);
+        }
+    }
+    // faces to drop: all but the first of each folded patch, which becomes the n-gon
+    let mut dropped: HashSet<usize> = HashSet::new();
+    let mut inner: HashSet<u32> = HashSet::new();
+    for (range, ngon) in patches {
+        if !range.clone().any(|f| folded.contains(&f)) {
+            continue;
+        }
+        inner.extend(range.clone().flat_map(|f| mesh.f[f].iter().copied()).filter(|v| !ngon.contains(v)));
+        dropped.extend(range.start + 1..range.end);
+        mesh.f[range.start] = ngon;
+    }
+    if dropped.is_empty() {
+        return;
+    }
+    let mut index = vec![usize::MAX; mesh.f.len()];
+    let mut next = 0;
+    for (fi, slot) in index.iter_mut().enumerate() {
+        if !dropped.contains(&fi) {
+            *slot = next;
+            next += 1;
+        }
+    }
+    let kept = |list: &mut Vec<usize>| {
+        list.retain(|f| !dropped.contains(f));
+        list.iter_mut().for_each(|f| *f = index[*f]);
+    };
+    kept(sel);
+    kept(corner_faces);
+    strip_groups.iter_mut().for_each(kept);
+    corner_meta.retain(|(v, _)| !inner.contains(v));
+    let mut keep = index.iter().map(|&i| i != usize::MAX);
+    mesh.f.retain(|_| keep.next().unwrap());
+    for uv in mesh.uv.iter_mut() {
+        let mut keep = index.iter().map(|&i| i != usize::MAX);
+        uv.retain(|_| keep.next().unwrap());
+    }
+    for fm in mesh.fm.iter_mut() {
+        let mut keep = index.iter().map(|&i| i != usize::MAX);
+        fm.retain(|_| keep.next().unwrap());
+    }
+}
+
+/// Fill a Chamfer Off corner whose rim `rim` runs through its original vertex (one of `folds`).
+/// Strips that share a leg to that vertex already meet there; what is left are the corners of
+/// the original faces between unbevelled edges, which fan from the vertex. Returns each face
+/// with one of the rim edges it covers.
+fn fan_sharp_corner(v: &[DVec3], rim: &[u32], folds: &HashSet<u32>) -> Vec<((u32, u32), Vec<u32>)> {
+    // drop the legs the rim runs out and straight back on
+    let mut l = rim.to_vec();
+    while l.len() >= 3 {
+        let n = l.len();
+        let Some(i) = (0..n).find(|&i| l[(i + n - 1) % n] == l[(i + 1) % n]) else { break };
+        let j = (i + 1) % n;
+        l.remove(i.max(j));
+        l.remove(i.min(j));
+    }
+    if l.len() < 3 {
+        return vec![];
+    }
+    let Some(start) = l.iter().position(|x| folds.contains(x)) else {
+        return vec![((l[0], l[1]), l)];
+    };
+    l.rotate_left(start);
+    let c = l[0];
+    let flat = |a: u32, b: u32| {
+        let (a, b) = (v[a as usize] - v[c as usize], v[b as usize] - v[c as usize]);
+        a.cross(b).length() <= 1e-9 * a.length().max(b.length()).powi(2)
+    };
+    let mut out = vec![];
+    for arc in l.split(|&x| x == c) {
+        // A rim edge in line with the vertex (part of a leg) has no area of its own and joins
+        // the face before it, or the first face when nothing comes before.
+        let mut lead: Vec<u32> = vec![];
+        let mut open: Option<((u32, u32), Vec<u32>)> = None;
+        for w in arc.windows(2) {
+            if flat(w[0], w[1]) {
+                match &mut open {
+                    Some((_, f)) => f.push(w[1]),
+                    None => lead.push(w[0]),
+                }
+                continue;
+            }
+            if let Some((e, mut f)) = open.take() {
+                f.push(c);
+                out.push((e, f));
+            }
+            let mut f = std::mem::take(&mut lead);
+            f.extend([w[0], w[1]]);
+            open = Some(((w[0], w[1]), f));
+        }
+        if let Some((e, mut f)) = open {
+            f.push(c);
+            out.push((e, f));
+        }
+    }
+    out
 }
 
 /// Merge new bevel vertices that landed on the same position (different strips can meet at a
@@ -3420,73 +3829,55 @@ fn weld_new_vertices(mesh: &mut PolyMesh, sel: &mut Vec<usize>, first_new: usize
     true
 }
 
-/// Profile points from `u` to `w` at one end of a bevel strip. `orig` is the original corner
-/// position the profile bulges toward when `chamfer` is on.
+/// Chamfer On profile points from `u` to `w` at one end of a bevel strip. `orig` is the original
+/// corner position the profile bulges toward.
 fn bevel_profile(v: &mut Vec<DVec3>, u: u32, w: u32, orig: DVec3, segments: usize, p: &BevelParams) -> Vec<u32> {
     let p0 = v[u as usize];
     let p1 = v[w as usize];
     let mut ids = vec![u];
     let n = segments.max(2);
-    if p.chamfer {
-        let mid = (p0 + p1) * 0.5;
-        // Maya's Depth 1 is a true circular arc. The quadratic below only matches the arc at
-        // t = 1/2, which throws off every other split point on 3+ segment corners.
-        if (p.depth - 1.0).abs() < 1e-9 {
-            let a = p0 - orig;
-            let b = p1 - orig;
-            let (la, lb) = (a.length(), b.length());
-            if la > 1e-12 && lb > 1e-12 {
-                let cos = (a.dot(b) / (la * lb)).clamp(-1.0, 1.0);
-                let half_cos = ((1.0 + cos) * 0.5).sqrt();
-                let half_sin = ((1.0 - cos) * 0.5).sqrt();
-                let cut = (la + lb) * 0.5;
-                let d = (a / la + b / lb).normalize_or_zero();
-                if half_cos > 1e-9 && half_sin > 1e-9 && d.length_squared() > 0.5 {
-                    let c = orig + d * (cut / half_cos);
-                    let r0 = p0 - c;
-                    let r1 = p1 - c;
-                    let r = r0.length();
-                    let arc = (r0.dot(r1) / (r * r)).clamp(-1.0, 1.0).acos();
-                    let u = (r1 - r0 * arc.cos()).normalize_or_zero();
-                    if u.length_squared() > 0.5 && arc > 1e-9 {
-                        for i in 1..n {
-                            let phi = arc * i as f64 / n as f64;
-                            v.push(c + r0 * phi.cos() + u * (r * phi.sin()));
-                            ids.push((v.len() - 1) as u32);
-                        }
-                        ids.push(w);
-                        return ids;
+    let mid = (p0 + p1) * 0.5;
+    // Maya's Depth 1 is a true circular arc. The quadratic below only matches the arc at
+    // t = 1/2, which throws off every other split point on 3+ segment corners.
+    if (p.depth - 1.0).abs() < 1e-9 {
+        let a = p0 - orig;
+        let b = p1 - orig;
+        let (la, lb) = (a.length(), b.length());
+        if la > 1e-12 && lb > 1e-12 {
+            let cos = (a.dot(b) / (la * lb)).clamp(-1.0, 1.0);
+            let half_cos = ((1.0 + cos) * 0.5).sqrt();
+            let half_sin = ((1.0 - cos) * 0.5).sqrt();
+            let cut = (la + lb) * 0.5;
+            let d = (a / la + b / lb).normalize_or_zero();
+            // Between faces in one plane the arc is a line, and its angle too small to compute;
+            // the quadratic below gives that line.
+            if half_cos > 1e-5 && half_sin > 1e-9 && d.length_squared() > 0.5 {
+                let c = orig + d * (cut / half_cos);
+                let r0 = p0 - c;
+                let r1 = p1 - c;
+                let r = r0.length();
+                let arc = (r0.dot(r1) / (r * r)).clamp(-1.0, 1.0).acos();
+                let u = (r1 - r0 * arc.cos()).normalize_or_zero();
+                if u.length_squared() > 0.5 && arc > 1e-9 {
+                    for i in 1..n {
+                        let phi = arc * i as f64 / n as f64;
+                        v.push(c + r0 * phi.cos() + u * (r * phi.sin()));
+                        ids.push((v.len() - 1) as u32);
                     }
+                    ids.push(w);
+                    return ids;
                 }
             }
         }
-        // 2 * (1 - 1/sqrt(2)): a quadratic through `orig` that matches Maya's quarter-round
-        // midpoint at depth 1. Depth 0 is a straight chamfer.
-        let ctrl = mid + (orig - mid) * (0.828_427_124_746_190_3 * p.depth);
-        for i in 1..n {
-            let t = i as f64 / n as f64;
-            let pt = p0 * ((1.0 - t) * (1.0 - t)) + ctrl * (2.0 * (1.0 - t) * t) + p1 * (t * t);
-            v.push(pt);
-            ids.push((v.len() - 1) as u32);
-        }
-    } else {
-        // No chamfer: follow the two original edges through the corner. Maya rounds the
-        // requested count up to an even number of segments, split evenly over both legs.
-        let k = ((segments.max(1) + 1) / 2).max(1);
-        let mut pts = Vec::new();
-        for j in 1..k {
-            let t = j as f64 / k as f64;
-            pts.push(p0 + (orig - p0) * t);
-        }
-        pts.push(orig);
-        for j in 1..k {
-            let t = j as f64 / k as f64;
-            pts.push(orig + (p1 - orig) * t);
-        }
-        for pt in pts {
-            v.push(pt);
-            ids.push((v.len() - 1) as u32);
-        }
+    }
+    // 2 * (1 - 1/sqrt(2)): a quadratic through `orig` that matches Maya's quarter-round
+    // midpoint at depth 1. Depth 0 is a straight chamfer.
+    let ctrl = mid + (orig - mid) * (0.828_427_124_746_190_3 * p.depth);
+    for i in 1..n {
+        let t = i as f64 / n as f64;
+        let pt = p0 * ((1.0 - t) * (1.0 - t)) + ctrl * (2.0 * (1.0 - t) * t) + p1 * (t * t);
+        v.push(pt);
+        ids.push((v.len() - 1) as u32);
     }
     ids.push(w);
     ids
@@ -7215,5 +7606,251 @@ mod bevel_uv_tests {
         let ce = corner_edges(&pm, DVec3::new(0.5, 0.5, 0.5));
         let o = op_bevel_params(&pm, &ce, &BevelParams { fraction: 0.2, segments: 1, chamfer: false, ..Default::default() });
         assert_no_bad_uvs(&o, "3-edge sharp corner");
+    }
+}
+
+#[cfg(test)]
+mod bevel_shape_tests {
+    use super::*;
+
+    fn prim(ty: &str, json: &str) -> PolyMesh {
+        crate::primitives::generate(ty, &serde_json::from_str::<serde_json::Map<_, _>>(json).unwrap()).unwrap()
+    }
+
+    fn meshes() -> Vec<(&'static str, PolyMesh)> {
+        vec![
+            ("cube", prim("polyCube", "{}")),
+            ("sphere", prim("polySphere", r#"{"subdivisionsAxis":8,"subdivisionsHeight":6}"#)),
+            ("cylinder", prim("polyCylinder", r#"{"subdivisionsAxis":8}"#)),
+            ("capped cylinder", prim("polyCylinder", r#"{"subdivisionsAxis":6,"subdivisionsCaps":1}"#)),
+            ("ringed cylinder", prim("polyCylinder", r#"{"subdivisionsAxis":4,"subdivisionsCaps":2}"#)),
+            ("prism", prim("polyPrism", "{}")),
+            ("square cone", prim("polyCone", r#"{"subdivisionsAxis":4}"#)),
+            ("cone", prim("polyCone", r#"{"subdivisionsAxis":8}"#)),
+            ("torus", prim("polyTorus", r#"{"subdivisionsAxis":8,"subdivisionsHeight":6}"#)),
+            ("icosahedron", prim("polyPlatonic", r#"{"primitive":2}"#)),
+            ("grid", prim("polyPlane", r#"{"subdivisionsWidth":3,"subdivisionsHeight":3}"#)),
+        ]
+    }
+
+    /// One edge, a face's border, the edges at one vertex, and the whole object.
+    fn selections(m: &PolyMesh) -> Vec<(&'static str, Vec<(u32, u32)>)> {
+        let t = m.topo();
+        let inner: Vec<(u32, u32)> = (0..t.edges.len()).filter(|&e| t.edge_faces[e].len() == 2).map(|e| t.edges[e]).collect();
+        let f = &m.f[0];
+        let v = inner[0].0;
+        vec![
+            ("one edge", vec![inner[0]]),
+            ("face border", (0..f.len()).map(|i| (f[i], f[(i + 1) % f.len()])).collect()),
+            ("one vertex", inner.iter().copied().filter(|&(a, b)| a == v || b == v).collect()),
+            ("object", t.edges.clone()),
+        ]
+    }
+
+    /// Manifold, as open as the input, and with no collapsed, duplicated or folded part.
+    fn check(out: &PolyMesh, src: &PolyMesh) -> Result<(), String> {
+        let mut dir: HashSet<(u32, u32)> = HashSet::new();
+        for f in &out.f {
+            if (0..f.len()).any(|i| !dir.insert((f[i], f[(i + 1) % f.len()]))) {
+                return Err(format!("{f:?} reuses an edge"));
+            }
+        }
+        if out.boundary_loops().len() != src.boundary_loops().len() {
+            return Err("holes".into());
+        }
+        if !bevel_is_sound(out, src) {
+            return Err("collapsed or folded faces".into());
+        }
+        match (0..out.f.len()).find(|&f| out.face_uv(f).is_none_or(|u| u.len() != out.f[f].len())) {
+            Some(f) => Err(format!("face {f} has no UVs")),
+            None => Ok(()),
+        }
+    }
+
+    /// The menu's bevel on shapes other than a cube: selections whose insets would pass each
+    /// other, corners sharper than a cube's or with more edges, and Chamfer Off.
+    #[test]
+    fn bevel_stays_clean_on_every_shape_and_width() {
+        let mut bad = vec![];
+        for (name, m) in meshes() {
+            for (set, edges) in selections(&m) {
+                for fraction in [0.1, 0.5, 0.8, 1.0] {
+                    for segments in [1, 2, 3, 6] {
+                        for depth in [1.0, 0.0] {
+                            for chamfer in [true, false] {
+                                for merge_vertices in [true, false] {
+                                    let p = BevelParams { fraction, segments, depth, chamfer, merge_vertices, merge_vertex_tolerance: 1e-4, ..Default::default() };
+                                    if let Err(e) = check(&op_bevel_params(&m, &edges, &p).mesh, &m) {
+                                        bad.push(format!("{name}, {set}: f{fraction} sg{segments} d{depth} chamfer {chamfer} merge {merge_vertices}: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} failures:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// An equilateral triangle's insets meet at a third of its side, not at half.
+    #[test]
+    fn bevel_width_stops_before_a_face_turns_inside_out() {
+        let m = prim("polyPlatonic", r#"{"primitive":2}"#);
+        let f = m.f[0].clone();
+        let border: Vec<(u32, u32)> = (0..3).map(|i| (f[i], f[(i + 1) % 3])).collect();
+        let side = m.v[f[0] as usize].distance(m.v[f[1] as usize]);
+        for (fraction, want) in [(0.2, 0.2), (0.5, 0.33), (1.0, 0.33)] {
+            let (w, _) = bevel_widths(&m, &border, &BevelParams { fraction, ..Default::default() });
+            for v in &f {
+                assert!((w[v] / side - want).abs() < 1e-6, "fraction {fraction}: {} of the side, want {want}", w[v] / side);
+            }
+            // face 0 shrinks but keeps facing out
+            let out = op_bevel_params(&m, &border, &BevelParams { fraction, ..Default::default() }).mesh;
+            assert!(out.face_normal(0).normalize().dot(m.face_normal(0).normalize()) > 0.999, "fraction {fraction}");
+        }
+        // an absolute offset is taken as given
+        let abs = BevelParams { offset_as_fraction: false, offset: 0.7, ..Default::default() };
+        assert!(bevel_widths(&m, &border, &abs).0.values().all(|&w| w == 0.7));
+    }
+
+    /// Chamfer Off only splits faces: a solid with flat faces keeps its volume and corners, and
+    /// every new face lies in an old one, with the UVs that face has there.
+    #[test]
+    fn chamfer_off_keeps_the_surface_and_its_uvs() {
+        for (name, m) in meshes().into_iter().filter(|(n, _)| !["sphere", "torus", "grid"].contains(n)) {
+            for (set, edges) in selections(&m) {
+                for segments in [1, 3, 4] {
+                    let what = format!("{name}, {set}, {segments} segments");
+                    let p = BevelParams { fraction: 0.3, segments, chamfer: false, ..Default::default() };
+                    let out = op_bevel_params(&m, &edges, &p).mesh;
+                    assert!((out.signed_volume() - m.signed_volume()).abs() < 1e-9, "{what}: volume");
+                    assert!(m.v.iter().all(|v| out.v.iter().any(|q| q.distance(*v) < 1e-9)), "{what}: lost a corner");
+                    for (fi, f) in out.f.iter().enumerate() {
+                        let on = |s: usize| {
+                            let n = m.face_normal(s).normalize();
+                            n.dot(face_normal_area2(&out.v, f).0) > 1.0 - 1e-9 && f.iter().all(|&v| n.dot(out.v[v as usize] - m.v[m.f[s][0] as usize]).abs() < 1e-9)
+                        };
+                        let uv = out.face_uv(fi).unwrap();
+                        // coplanar faces (a cylinder's cap rings) may each hold it
+                        let ok = (0..m.f.len()).filter(|&s| on(s)).any(|s| {
+                            f.iter().zip(uv).all(|(&v, u)| face_project_uv(&m, s, out.v[v as usize]).unwrap().distance(*u) < 1e-6)
+                        });
+                        assert!(ok, "{what}: face {fi} {f:?} left the surface or its UVs");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same bevel gives the same mesh every time.
+    #[test]
+    fn bevel_does_not_depend_on_hash_order() {
+        let m = prim("polyCube", "{}");
+        let border = &selections(&m)[1].1;
+        let p = BevelParams { fraction: 0.2, segments: 3, ..Default::default() };
+        let first = op_bevel_params(&m, border, &p).mesh;
+        for _ in 0..20 {
+            let again = op_bevel_params(&m, border, &p).mesh;
+            assert_eq!((&again.v, &again.f, &again.uv), (&first.v, &first.f, &first.uv));
+        }
+        // the strips' UVs too, where no corner patch is in play
+        let m = prim("polyPlatonic", r#"{"primitive":3}"#);
+        let e = [m.topo().edges[0]];
+        let first = op_bevel_params(&m, &e, &p).mesh;
+        for _ in 0..20 {
+            assert_eq!(op_bevel_params(&m, &e, &p).mesh.uv, first.uv);
+        }
+    }
+
+    fn grid(w: usize, h: usize) -> PolyMesh {
+        prim("polyPlane", &format!(r#"{{"width":{w},"height":{h},"subdivisionsWidth":{w},"subdivisionsHeight":{h}}}"#))
+    }
+
+    fn at(m: &PolyMesh, x: f64, y: f64, z: f64) -> u32 {
+        m.v.iter().position(|p| p.distance(DVec3::new(x, y, z)) < 1e-9).unwrap() as u32
+    }
+
+    /// Later history nodes store vertex numbers, so a Chamfer Off bevel that was fine before
+    /// keeps its numbering: moved points first, the shared corner after them.
+    #[test]
+    fn chamfer_off_keeps_the_vertex_order_of_a_plain_edge() {
+        let c = prim("polyCube", "{}");
+        let out = op_bevel_params(&c, &[(0, 1)], &BevelParams { chamfer: false, ..Default::default() }).mesh;
+        assert_eq!(out.v.len(), 12);
+        assert_eq!(out.v[..6], c.v[2..]);
+        assert!(out.v[6..10].iter().all(|p| !c.v.contains(p)));
+        assert!(out.v[10..].iter().all(|p| *p == c.v[0] || *p == c.v[1]));
+    }
+
+    /// What is wrong elsewhere in the mesh doesn't change a bevel.
+    #[test]
+    fn bevel_ignores_defects_it_did_not_make() {
+        let c = prim("polyCube", "{}");
+        let mut two = c.clone();
+        two.v.extend(c.v.iter().map(|p| *p + DVec3::X));
+        two.f.extend(c.f.iter().map(|f| f.iter().map(|v| v + 8).collect::<Vec<_>>()));
+        two.uv = None;
+        let top: Vec<(u32, u32)> = c.topo().edges.into_iter().filter(|&(a, b)| c.v[a as usize].y > 0.4 && c.v[b as usize].y > 0.4).collect();
+        let p = BevelParams { merge_vertices: true, merge_vertex_tolerance: 1e-4, ..Default::default() };
+        assert_eq!(op_bevel_params(&c, &top, &p).mesh.v.len(), 9, "a pyramid");
+        assert_eq!(op_bevel_params(&two, &top, &p).mesh.v.len(), 9 + 8);
+    }
+
+    /// Two corners held back by their neighbours also hold back the corner between them.
+    #[test]
+    fn narrowed_corners_narrow_the_one_between() {
+        let m = grid(6, 6);
+        let v = |x: i32, y: i32| at(&m, x as f64 - 3.0, 0.0, y as f64 - 3.0);
+        let edges = [(v(1, 1), v(1, 2)), (v(1, 1), v(2, 1)), (v(1, 3), v(1, 4)), (v(3, 1), v(4, 1))];
+        for fraction in [0.8, 0.95] {
+            let out = op_bevel_params(&m, &edges, &BevelParams { fraction, ..Default::default() }).mesh;
+            for f in &out.f {
+                for i in 0..f.len() {
+                    let [a, b, c] = [0, 1, 2].map(|k| out.v[f[(i + k) % f.len()] as usize]);
+                    assert!((b - a).cross(c - b).y > -1e-9, "fraction {fraction}: {f:?} turns back at {b}");
+                }
+            }
+        }
+    }
+
+    /// Chamfer Off on open meshes: nothing is cut away at the border, and holes stay holes.
+    #[test]
+    fn chamfer_off_keeps_borders_and_holes() {
+        let area = |m: &PolyMesh| m.f.iter().map(|f| face_normal_area2(&m.v, f).1 * 0.5).sum::<f64>();
+        let m = op_triangulate(&grid(2, 1), None);
+        let edge = (at(&m, 0.0, 0.0, -0.5), at(&m, 0.0, 0.0, 0.5));
+        let mut open = prim("polyCube", "{}");
+        open.f.remove(1);
+        if let Some(uv) = &mut open.uv {
+            uv.remove(1);
+        }
+        let rest = { let t = open.topo(); (0..t.edges.len()).filter(|&e| t.edge_faces[e].len() == 2).map(|e| t.edges[e]).collect::<Vec<_>>() };
+        for segments in [1, 4] {
+            let p = BevelParams { fraction: 0.3, segments, chamfer: false, ..Default::default() };
+            assert!((area(&op_bevel_params(&m, &[edge], &p).mesh) - 2.0).abs() < 1e-9);
+            let out = op_bevel_params(&open, &rest, &p).mesh;
+            assert_eq!(out.boundary_loops().len(), 1);
+            assert!((area(&out) - 5.0).abs() < 1e-9);
+        }
+        let on = op_bevel_params(&open, &rest, &BevelParams { fraction: 0.3, ..Default::default() }).mesh;
+        assert_eq!(on.boundary_loops().len(), 1, "Chamfer On keeps the hole too");
+    }
+
+    /// Two faces that share two edges: each strip takes the UVs of its own edge.
+    #[test]
+    fn chamfer_off_strip_uvs_follow_the_bevelled_half() {
+        let v = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 1.0), (0.0, 0.0, 1.0), (0.0, 0.0, -1.0), (1.0, 0.0, -1.0), (0.4, 0.0, 0.0)];
+        let mut m = PolyMesh::new(v.iter().map(|&(x, y, z)| DVec3::new(x, y, z)).collect(), vec![vec![6, 0, 3, 2, 1], vec![0, 6, 1, 5, 4]]);
+        m.uv = Some(m.f.iter().map(|f| Some(f.iter().map(|&i| DVec2::new(m.v[i as usize].x, -m.v[i as usize].z)).collect())).collect());
+        for edge in [(0, 6), (1, 6)] {
+            let out = op_bevel_params(&m, &[edge], &BevelParams { fraction: 0.3, segments: 4, chamfer: false, ..Default::default() }).mesh;
+            for (fi, f) in out.f.iter().enumerate() {
+                for (&i, u) in f.iter().zip(out.face_uv(fi).unwrap()) {
+                    let p = out.v[i as usize];
+                    assert!(u.distance(DVec2::new(p.x, -p.z)) < 1e-9, "edge {edge:?}, face {fi}: {p} has {u}");
+                }
+            }
+        }
     }
 }
