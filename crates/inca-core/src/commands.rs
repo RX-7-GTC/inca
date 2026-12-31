@@ -4044,6 +4044,27 @@ mod issue92_tests {
     }
 
     #[test]
+    fn poly_bridge_edge_loops_and_faces_wind_like_their_neighbours() {
+        let cubes = "polyCube -n a; polyCube -n b; move 0 3 0 b;";
+        for (label, src) in [
+            ("two faces", format!("{cubes} polyUnite -n m a b; select -r m.f[1] m.f[9]; polyBridgeEdge -dv 1;")),
+            ("two border loops", format!("{cubes} delete a.f[1]; delete b.f[3]; polyUnite -n m a b; select -r m.e[2] m.e[4] m.e[10:12] m.e[20] m.e[22:23]; polyBridgeEdge -dv 1;")),
+            ("two faces that look the same way", format!("{cubes} move 3 0 1 b; polyUnite -n m a b; select -r m.f[1] m.f[7]; polyBridgeEdge -dv 1;")),
+            ("the outlines of two coplanar planes", "polyPlane -n a -sx 1 -sy 1; polyPlane -n b -sx 1 -sy 1; move 3 0 1 b; polyUnite -n m a b; select -r m.e[*]; polyBridgeEdge -dv 1;".to_string()),
+        ] {
+            let mut s = Scene::new();
+            mel(&mut s, &src).unwrap();
+            let id = s.find("m").unwrap();
+            let mut seen = std::collections::HashSet::new();
+            for f in &s.node(&id).unwrap().mesh().unwrap().mesh.f {
+                for i in 0..f.len() {
+                    assert!(seen.insert((f[i], f[(i + 1) % f.len()])), "{label}: neighbouring faces must run along their shared edge in opposite directions");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn poly_bridge_edge_accepts_loop_edges_selected_as_multiple_ranges() {
         let mut s = Scene::new();
         mel(

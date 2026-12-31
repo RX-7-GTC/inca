@@ -5539,8 +5539,16 @@ fn bridge_pair_loop(m: &PolyMesh, la: &[u32], lb: &[u32], opts: &BridgeOpts) -> 
     if n == 0 {
         return (la.to_vec(), lb.to_vec());
     }
-    let mut best = (f64::INFINITY, 0usize, false);
-    for rev in [false, true] {
+    // The target runs against the source, so the new faces wind like their neighbours on both sides.
+    // Only loops that look the same way along the bridge (one side's normals are flipped) may run
+    // alongside instead, where reversing would cross the tube.
+    let (ca, cb) = (loop_centroid(m, la), loop_centroid(m, lb));
+    let along = (cb - ca).normalize_or_zero();
+    let facing = |l: &[u32], c: DVec3| loop_area_vec(m, l, c).normalize_or_zero().dot(along);
+    let (fa, fb) = (facing(la, ca), facing(lb, cb));
+    let same_way = fa * fb > 0.0 && fa.abs().min(fb.abs()) > 0.5;
+    let mut best = (f64::INFINITY, 0usize, true);
+    for &rev in if same_way { &[true, false][..] } else { &[true][..] } {
         let base: Vec<u32> = if rev { lb.iter().rev().copied().collect() } else { lb.to_vec() };
         for s in 0..n {
             let d: f64 = (0..n)
@@ -5610,8 +5618,9 @@ fn bridge_loop_faces(m: &mut PolyMesh, a: &[u32], b: &[u32], opts: &BridgeOpts) 
     for r in 0..rows.len() - 1 {
         for i in 0..n {
             let j = (i + 1) % n;
-            // a is in face winding of the removed/boundary side: side faces go b->a
-            m.add_face(vec![rows[r][j], rows[r][i], rows[r + 1][i], rows[r + 1][j]], None, None);
+            // `a` runs like the face that would close it (a removed face, or the cap of a border loop),
+            // so side faces follow it to wind like the faces around them.
+            m.add_face(vec![rows[r][i], rows[r][j], rows[r + 1][j], rows[r + 1][i]], None, None);
         }
     }
 }
@@ -6758,6 +6767,18 @@ mod tests {
 
         let started = run(BridgeOpts { divisions: 1, start_vert1: 0, start_vert2: 6, ..Default::default() });
         assert!(point_set(&started, 8).contains(&(0, 0, 0)), "opposite start vertices pair opposite corners");
+    }
+
+    #[test]
+    fn bridge_between_stacked_planes_that_face_the_same_way_is_not_crossed() {
+        let square = [DVec3::ZERO, DVec3::Z, DVec3::Z + DVec3::X, DVec3::X];
+        let v = square.iter().copied().chain(square.iter().map(|&p| p + DVec3::Y * 3.0)).collect();
+        let p = PolyMesh::new(v, vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
+        let r = op_bridge_opts(&p, None, Some(&border_edges(&p)), &BridgeOpts { divisions: 0, ..Default::default() });
+        assert_eq!(r.f.len(), 6);
+        for (a, b) in r.topo().edges.into_iter().filter(|&(a, b)| (a < 4) != (b < 4)) {
+            assert!((r.v[a as usize].distance(r.v[b as usize]) - 3.0).abs() < 1e-9, "connector {a}-{b} crosses the tube");
+        }
     }
 
     #[test]
