@@ -3,6 +3,7 @@
 use crate::materials::Pbr;
 use crate::math::{Aabb, DMat4, DVec2, DVec3, Ray};
 use crate::scene::{Scene, Shape};
+use inca_mesh::{CornerNormals, FaceNormals, Triangulation};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -327,22 +328,33 @@ impl RenderScene {
             let wm = s.world_matrix(&id);
             match &n.shape {
                 Shape::Mesh(m) => {
-                    let pm = if m.smooth_level > 0 { crate::mesh::subdivide(&m.mesh, settings.smooth_divisions.clamp(1, 4), true) } else { m.mesh.clone() };
+                    let pm = if m.smooth_level > 0 { std::sync::Arc::new(crate::mesh::subdivide(&m.mesh, settings.smooth_divisions.clamp(1, 4), true)) } else { std::sync::Arc::clone(&m.mesh) };
                     let nm = DMat4::from_mat3(glam::DMat3::from_mat4(wm).inverse().transpose());
-                    let normals = pm.corner_normals();
+                    // the kernel's derived data, when the node's view is already cached (the PolyMesh code
+                    // below is the reference; building the view just for this would be slower)
+                    let kd = if m.smooth_level > 0 { None } else { s.kernel_mesh_exact_if_cached(&id) }
+                        .map(|k| (CornerNormals::compute(&k, &FaceNormals::compute(&k)), Triangulation::compute(&k), k));
+                    let mut normals = if kd.is_some() { vec![] } else { pm.corner_normals() };
                     let flip = wm.determinant() < 0.0;
                     for fi in 0..pm.f.len() {
                         let f = &pm.f[fi];
                         let mi = mat_of(pm.face_mat(fi).map(|x| x.as_str()).unwrap_or(&m.material), &mut mats);
                         let uv = pm.face_uv(fi);
-                        for t in pm.triangulate_face(fi) {
+                        let (cn, face_tris): (Vec<DVec3>, Vec<[usize; 3]>) = match &kd {
+                            Some((cns, trs, k)) => {
+                                let fid = inca_mesh::FaceId::new(fi);
+                                (k.face_corners(fid).map(|h| cns.get(h)).collect(), trs.face(fid).iter().map(|t| t.map(|x| x as usize)).collect())
+                            }
+                            None => (std::mem::take(&mut normals[fi]), pm.triangulate_face(fi)),
+                        };
+                        for t in face_tris {
                             let mut c = t;
                             if flip {
                                 c.swap(1, 2);
                             }
                             tris.push(Tri {
                                 p: c.map(|k| wm.transform_point3(pm.v[f[k] as usize])),
-                                n: c.map(|k| nm.transform_vector3(normals[fi][k]).normalize_or_zero()),
+                                n: c.map(|k| nm.transform_vector3(cn[k]).normalize_or_zero()),
                                 uv: c.map(|k| uv.map(|u| u[k]).unwrap_or_default()),
                                 mat: mi,
                             });
@@ -816,6 +828,51 @@ mod tests {
         assert_eq!(acc[0], 0.0);
         let px = rs.resolve(&acc, 1);
         assert_eq!(px.len(), 32 * 24 * 4);
+    }
+
+    fn tri_bits(rs: &RenderScene) -> Vec<[u64; 19]> {
+        rs.tris
+            .iter()
+            .map(|t| {
+                let mut o = [0u64; 19];
+                let f = t.p.iter().chain(&t.n).flat_map(|v| v.to_array()).chain(t.uv.iter().flat_map(|v| v.to_array()));
+                for (d, x) in o.iter_mut().zip(f.map(f64::to_bits).chain([t.mat as u64])) {
+                    *d = x;
+                }
+                o
+            })
+            .collect()
+    }
+
+    /// The kernel path (view cached) builds exactly the triangles of the PolyMesh path (view cold).
+    #[test]
+    fn kernel_tris_match_polymesh_over_fixtures() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/meshes");
+        let mut n = 0;
+        for ent in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = ent.path();
+            if path.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let pm: crate::mesh::PolyMesh = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let bad_uv = (0..pm.f.len()).any(|fi| pm.face_uv(fi).is_some_and(|u| u.len() != pm.f[fi].len()));
+            if bad_uv || pm.f.iter().any(|f| f.iter().any(|&i| i as usize >= pm.v.len())) {
+                continue; // the PolyMesh code panics on these, or the view is not exact
+            }
+            let mut s = Scene::new();
+            let id = s.create_mesh_from(pm, "m", None, None);
+            let cam = s.find("persp").unwrap();
+            s.nodes.get_mut(&cam).unwrap().xf.t = [3.0, 2.25, 3.0];
+            let build = |s: &Scene| RenderScene::build(s, "persp", RenderSettings { width: 8, height: 8, samples: 1, bounces: 1, ..Default::default() });
+            let old = build(&s);
+            assert_eq!(s.kernel_stats().1, 0, "{name}: the cold build must not make a view");
+            assert!(s.kernel_mesh_exact(&id).is_some(), "{name}");
+            let new = build(&s);
+            assert_eq!(tri_bits(&old), tri_bits(&new), "{name}");
+            n += 1;
+        }
+        assert!(n > 20, "{n} fixtures");
     }
 
     #[test]
