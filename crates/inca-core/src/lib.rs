@@ -7,6 +7,7 @@ pub mod math;
 pub mod text;
 pub mod mesh;
 pub(crate) mod bevel_uv_template;
+pub mod kernel;
 pub mod ops;
 pub mod params;
 pub mod primitives;
