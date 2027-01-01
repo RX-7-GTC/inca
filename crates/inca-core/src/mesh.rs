@@ -5087,6 +5087,8 @@ pub fn op_mirror(pm: &PolyMesh, axis: usize, position: f64, merge: bool, thresho
 }
 
 const BRIDGE_EDGE_ERR: &str = "Invalid selection : polyBridgeEdge requires equal number of border edges to be selected for source and target selection.";
+const BRIDGE_JOINED_ERR: &str = "Invalid selection : the selected border edges are already joined by faces.";
+const BRIDGE_FACE_ERR: &str = "Invalid selection : polyBridgeEdge requires two separate faces with the same number of vertices.";
 
 /// Maya `polyBridgeEdge` options. Defaults match the command/node defaults.
 #[derive(Clone, Debug)]
@@ -5157,6 +5159,16 @@ fn order_loop_positions(loop_len: usize, mut pos: Vec<usize>) -> Vec<usize> {
     (0..k).map(|j| pos[(start + j) % k]).collect()
 }
 
+/// Split the selected positions of one border loop into its runs of consecutive edges,
+/// each in loop order. A run may wrap past the loop's first vertex.
+fn split_loop_runs(loop_len: usize, pos: &[usize]) -> Vec<Vec<usize>> {
+    let on: HashSet<usize> = pos.iter().copied().collect();
+    pos.iter()
+        .filter(|&&i| !on.contains(&((i + loop_len - 1) % loop_len)))
+        .map(|&start| (0..loop_len).map(|k| (start + k) % loop_len).take_while(|i| on.contains(i)).collect())
+        .collect()
+}
+
 fn bridge_edge_plan(pm: &PolyMesh, edges: &[(u32, u32)]) -> Result<BridgeEdgePlan, String> {
     if edges.is_empty() {
         return Err(BRIDGE_EDGE_ERR.into());
@@ -5178,6 +5190,32 @@ fn bridge_edge_plan(pm: &PolyMesh, edges: &[(u32, u32)]) -> Result<BridgeEdgePla
             (!p.is_empty()).then_some((l, p))
         })
         .collect();
+    // `boundary_loops` can miss edges where borders touch at a vertex: never bridge only part of a selection.
+    if hits.iter().map(|(_, p)| p.len()).sum::<usize>() != sel.len() {
+        return Err(BRIDGE_EDGE_ERR.into());
+    }
+    // Two separate chains on the same border, e.g. the opposite sides of a gap or a hole.
+    if let [(l, pos)] = hits.as_slice() {
+        let mut runs = split_loop_runs(l.len(), pos);
+        if runs.len() != 2 || runs[0].len() != runs[1].len() {
+            return Err(BRIDGE_EDGE_ERR.into());
+        }
+        let mut b_pos = runs.remove(1);
+        b_pos.reverse();
+        let a_pos = runs.remove(0);
+        // Chains the surface already joins (the two long sides of a strip) would only get its faces again.
+        let at = |i: usize| l[i % l.len()];
+        let faces_of = |a: u32, b: u32| topo.edge(a, b).map_or(&[][..], |e| &topo.edge_faces[e][..]);
+        let joined = a_pos.iter().zip(&b_pos).any(|(&i, &j)| {
+            faces_of(at(i), at(i + 1)) == faces_of(at(j), at(j + 1))
+                || faces_of(at(i), at(j + 1)).len() > 1
+                || faces_of(at(i + 1), at(j)).len() > 1
+        });
+        if joined {
+            return Err(BRIDGE_JOINED_ERR.into());
+        }
+        return Ok(BridgeEdgePlan { a: l.to_vec(), a_pos, b: l.to_vec(), b_pos });
+    }
     if hits.len() != 2 || hits[0].1.len() != hits[1].1.len() {
         return Err(BRIDGE_EDGE_ERR.into());
     }
@@ -5193,6 +5231,14 @@ fn bridge_edge_plan(pm: &PolyMesh, edges: &[(u32, u32)]) -> Result<BridgeEdgePla
 /// Check a `polyBridgeEdge` edge selection without changing the mesh.
 pub fn validate_bridge_edges(pm: &PolyMesh, edges: &[(u32, u32)]) -> Result<(), String> {
     bridge_edge_plan(pm, edges).map(|_| ())
+}
+
+/// Check a two-face `polyBridgeEdge` selection without changing the mesh.
+pub fn validate_bridge_faces(pm: &PolyMesh, faces: &[usize]) -> Result<(), String> {
+    match faces {
+        &[a, b] if a < pm.f.len() && b < pm.f.len() && pm.f[a].len() == pm.f[b].len() && !pm.f[a].iter().any(|v| pm.f[b].contains(v)) => Ok(()),
+        _ => Err(BRIDGE_FACE_ERR.into()),
+    }
 }
 
 /// Source/target centers and forward normals for the implicit guide curve.
@@ -5690,7 +5736,7 @@ fn bridge_partial(m: &mut PolyMesh, plan: &BridgeEdgePlan, opts: &BridgeOpts) {
             let v1l = bridge_layer_vert(m, &mut cache, &geom, a1, b1, l, steps, opts);
             let v0n = bridge_layer_vert(m, &mut cache, &geom, a0, b0, l + 1, steps, opts);
             let v1n = bridge_layer_vert(m, &mut cache, &geom, a1, b1, l + 1, steps, opts);
-            m.add_face(vec![v1l, v0l, v0n, v1n], None, None);
+            m.add_face(vec![v0l, v1l, v1n, v0n], None, None);
         }
     }
     let new_edges = bridge_new_edges(m, &old_edges);
@@ -5701,6 +5747,10 @@ fn bridge_partial(m: &mut PolyMesh, plan: &BridgeEdgePlan, opts: &BridgeOpts) {
 pub fn op_bridge_opts(pm: &PolyMesh, faces: Option<&[usize]>, edges: Option<&[(u32, u32)]>, opts: &BridgeOpts) -> PolyMesh {
     let mut m = pm.clone();
     if let Some(fs) = faces.filter(|f| f.len() == 2) {
+        // Checked before the faces are removed, so a re-evaluated bridge can't leave holes.
+        if validate_bridge_faces(pm, fs).is_err() {
+            return m;
+        }
         let a = pm.f[fs[0]].clone();
         let b = pm.f[fs[1]].clone();
         m = op_delete_faces_keep_verts(&m, fs);
@@ -6713,6 +6763,108 @@ mod tests {
         let mut v: Vec<_> = p.v[from..].iter().map(|q| ((q.x * 1000.0).round() as i32, (q.y * 1000.0).round() as i32, (q.z * 1000.0).round() as i32)).collect();
         v.sort_unstable();
         v
+    }
+
+    /// Directed edges must be unique: a repeat means two faces wind against each other.
+    fn assert_consistent_winding(p: &PolyMesh) {
+        let mut seen = HashSet::new();
+        for f in &p.f {
+            for i in 0..f.len() {
+                assert!(seen.insert((f[i], f[(i + 1) % f.len()])), "edge {}-{} is wound twice the same way", f[i], f[(i + 1) % f.len()]);
+            }
+        }
+    }
+
+    /// A `w` x `h` grid of unit quads in the XZ plane without the faces in `skip` (x, z).
+    fn grid_without(w: u32, h: u32, skip: &[(u32, u32)]) -> PolyMesh {
+        let v = (0..=h).flat_map(|z| (0..=w).map(move |x| DVec3::new(x as f64, 0.0, z as f64))).collect();
+        let id = |x: u32, z: u32| z * (w + 1) + x;
+        let f = (0..h)
+            .flat_map(|z| (0..w).map(move |x| (x, z)))
+            .filter(|c| !skip.contains(c))
+            .map(|(x, z)| vec![id(x, z), id(x, z + 1), id(x + 1, z + 1), id(x + 1, z)])
+            .collect();
+        PolyMesh::new(v, f)
+    }
+
+    #[test]
+    fn bridge_joins_two_chains_of_the_same_border() {
+        let linear = BridgeOpts { divisions: 0, ..Default::default() };
+        // The mouth of a U: the gap closes with one quad and no new vertices.
+        let u = grid_without(3, 2, &[(1, 1)]);
+        assert_eq!(u.boundary_loops().len(), 1);
+        let mouth = [(5, 9), (6, 10)];
+        let r = op_bridge_opts(&u, None, Some(&mouth), &linear);
+        assert_eq!((r.v.len(), r.f.len()), (u.v.len(), u.f.len() + 1));
+        assert_consistent_winding(&r);
+        assert!(r.face_normal(r.f.len() - 1).dot(u.face_normal(0)) > 0.999, "the new quad faces the same way as the surface");
+        assert_eq!(r.boundary_loops()[0].len(), 10, "only the outline is left open");
+
+        // Opposite sides of a 1x3 hole, three edges each, at every rotation of the vertex order,
+        // so that one of the chains also wraps past the loop's first vertex.
+        let hole = grid_without(3, 5, &[(1, 1), (1, 2), (1, 3)]);
+        let n = hole.v.len() as u32;
+        for shift in 0..n {
+            let mv = |v: u32| (v + shift) % n;
+            let mut pts = hole.v.clone();
+            for (i, p) in hole.v.iter().enumerate() {
+                pts[mv(i as u32) as usize] = *p;
+            }
+            let p = PolyMesh::new(pts, hole.f.iter().map(|f| f.iter().map(|&v| mv(v)).collect()).collect());
+            let sides: Vec<(u32, u32)> = [(5, 9), (9, 13), (13, 17), (6, 10), (10, 14), (14, 18)].iter().map(|&(a, b)| (mv(a), mv(b))).collect();
+            let r = op_bridge_opts(&p, None, Some(&sides), &linear);
+            assert_eq!((r.v.len(), r.f.len()), (15 + 9, 15), "shift {shift}: the hole is filled by three quads");
+            assert_consistent_winding(&r);
+            assert_eq!(r.boundary_loops().len(), 1, "shift {shift}: no hole left");
+        }
+
+        // Smooth bridges share the partial-chain path: points stay finite and inside the gap.
+        for divisions in [1, 3] {
+            let r = op_bridge_opts(&u, None, Some(&mouth), &BridgeOpts { divisions, curve_type: 1, ..Default::default() });
+            assert_eq!(r.f.len(), u.f.len() + divisions as usize + 1);
+            for q in &r.v[u.v.len()..] {
+                assert!(q.is_finite() && q.x > 1.0 && q.x < 2.0 && q.y.abs() < 1e-9 && q.z > 1.0 - 1e-9 && q.z < 2.0 + 1e-9, "stray point {q}");
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_rejects_selections_it_cannot_pair() {
+        let u = grid_without(3, 2, &[(1, 1)]);
+        let unchanged = |p: &PolyMesh, es: &[(u32, u32)], why: &str| {
+            assert!(validate_bridge_edges(p, es).is_err(), "{why}");
+            let r = op_bridge_opts(p, None, Some(es), &BridgeOpts::default());
+            assert_eq!((&r.v, &r.f), (&p.v, &p.f), "{why}: mesh must not change");
+        };
+        unchanged(&u, &[(0, 1), (1, 2)], "one connected chain");
+        unchanged(&u, &[(0, 1), (1, 2), (8, 9)], "chains of different length");
+        unchanged(&u, &[(0, 1), (2, 3), (8, 9), (10, 11)], "more than two chains");
+        let strip = grid_without(3, 1, &[]);
+        unchanged(&strip, &[(0, 1), (1, 2), (2, 3), (4, 5), (5, 6), (6, 7)], "the long sides of a strip");
+        unchanged(&grid_without(1, 1, &[]), &[(0, 1), (2, 3)], "two edges of one quad");
+        assert!(validate_bridge_edges(&strip, &[(0, 4), (3, 7)]).is_ok(), "the ends of a strip can close into a ring");
+        assert!(validate_bridge_faces(&strip, &[0, 1]).is_err(), "faces that share an edge");
+        // Two holes that touch at a vertex.
+        let pinched = grid_without(4, 4, &[(1, 1), (2, 2)]);
+        let border = border_edges(&pinched);
+        let covered: usize = pinched.boundary_loops().iter().map(|l| l.len()).sum();
+        assert!(covered < border.len(), "the border walk misses edges here");
+        unchanged(&pinched, &border, "edges the border walk cannot reach");
+        // Leaving out only the missed edge would bridge a pair the user did not select.
+        let loops = pinched.boundary_loops();
+        let walked = |l: &Vec<u32>| (0..l.len()).map(|i| epair(l[i], l[(i + 1) % l.len()])).collect::<Vec<_>>();
+        let reached: HashSet<(u32, u32)> = loops.iter().flat_map(walked).collect();
+        let missed = *border.iter().find(|&&(a, b)| !reached.contains(&epair(a, b))).unwrap();
+        let ends: Vec<(u32, u32)> = loops.iter().take(2).filter_map(|l| walked(l).into_iter().find(|&(a, b)| border.iter().any(|&(x, y)| epair(x, y) == epair(a, b)))).collect();
+        assert!(validate_bridge_edges(&pinched, &ends).is_ok());
+        unchanged(&pinched, &[ends[0], ends[1], missed], "one edge the border walk misses");
+        // Faces with different vertex counts used to be deleted without a bridge.
+        let mixed = PolyMesh::new(
+            vec![DVec3::ZERO, DVec3::X, DVec3::Y, DVec3::Z, DVec3::Z + DVec3::X, DVec3::Z + DVec3::X + DVec3::Y, DVec3::Z + DVec3::Y],
+            vec![vec![0, 1, 2], vec![3, 4, 5, 6]],
+        );
+        assert!(validate_bridge_faces(&mixed, &[0, 1]).is_err());
+        assert_eq!(op_bridge_opts(&mixed, Some(&[0, 1]), None, &BridgeOpts::default()).f, mixed.f);
     }
 
     #[test]
