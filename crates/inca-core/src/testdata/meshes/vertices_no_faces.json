@@ -1,0 +1,25 @@
+{
+  "v": [
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      1.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      1.0,
+      0.0
+    ]
+  ],
+  "f": [],
+  "uv": null,
+  "fm": null,
+  "softAngle": 60.0,
+  "edgeHard": null,
+  "displayEdges": null
+}
