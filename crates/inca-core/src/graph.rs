@@ -7,6 +7,7 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::anim::AnimCurve;
 use crate::mesh::PolyMesh;
@@ -103,7 +104,7 @@ pub struct DepNode {
     pub curve: Option<AnimCurve>,
     /// Evaluation cache for a construction-history op; never saved.
     #[serde(skip)]
-    pub mesh_out: Option<PolyMesh>,
+    pub mesh_out: Option<Arc<PolyMesh>>,
     /// Last evaluation error for a history op; never saved.
     #[serde(skip)]
     pub error: Option<String>,
@@ -187,27 +188,43 @@ pub struct Connection {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DepGraph {
-    pub nodes: IndexMap<String, DepNode>,
+    /// Shared with undo snapshots: `node_mut` copies a node on write (serde's `rc` feature stays off).
+    #[serde(serialize_with = "ser_nodes", deserialize_with = "de_nodes")]
+    pub nodes: IndexMap<String, Arc<DepNode>>,
     #[serde(default)]
     pub connections: Vec<Connection>,
 }
 
+fn ser_nodes<S: serde::Serializer>(m: &IndexMap<String, Arc<DepNode>>, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut out = s.serialize_map(Some(m.len()))?;
+    for (k, v) in m {
+        out.serialize_entry(k, &**v)?;
+    }
+    out.end()
+}
+
+fn de_nodes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IndexMap<String, Arc<DepNode>>, D::Error> {
+    let m = IndexMap::<String, DepNode>::deserialize(d)?;
+    Ok(m.into_iter().map(|(k, v)| (k, Arc::new(v))).collect())
+}
+
 impl DepGraph {
     pub fn node(&self, id: &str) -> Option<&DepNode> {
-        self.nodes.get(id)
+        self.nodes.get(id).map(|n| &**n)
     }
     pub fn node_mut(&mut self, id: &str) -> Option<&mut DepNode> {
-        self.nodes.get_mut(id)
+        self.nodes.get_mut(id).map(Arc::make_mut)
     }
     pub fn find(&self, name: &str) -> Option<&DepNode> {
-        self.nodes.values().find(|n| n.name == name)
+        self.nodes.values().find(|n| n.name == name).map(|n| &**n)
     }
     pub fn insert(&mut self, node: DepNode) {
-        self.nodes.insert(node.id.clone(), node);
+        self.nodes.insert(node.id.clone(), Arc::new(node));
     }
     pub fn remove(&mut self, id: &str) -> Option<DepNode> {
         self.connections.retain(|c| c.source.node != id && c.destination.node != id);
-        self.nodes.shift_remove(id)
+        self.nodes.shift_remove(id).map(|n| Arc::try_unwrap(n).unwrap_or_else(|a| (*a).clone()))
     }
     pub fn get(&self, plug: &PlugRef) -> Option<Value> {
         self.effective(plug).map(|(_, v)| v)

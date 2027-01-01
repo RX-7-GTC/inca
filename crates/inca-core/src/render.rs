@@ -327,7 +327,7 @@ impl RenderScene {
             let wm = s.world_matrix(&id);
             match &n.shape {
                 Shape::Mesh(m) => {
-                    let pm = if m.smooth_level > 0 { crate::mesh::subdivide(&m.mesh, settings.smooth_divisions.clamp(1, 4), true) } else { m.mesh.clone() };
+                    let pm = if m.smooth_level > 0 { std::sync::Arc::new(crate::mesh::subdivide(&m.mesh, settings.smooth_divisions.clamp(1, 4), true)) } else { std::sync::Arc::clone(&m.mesh) };
                     let nm = DMat4::from_mat3(glam::DMat3::from_mat4(wm).inverse().transpose());
                     let normals = pm.corner_normals();
                     let flip = wm.determinant() < 0.0;
